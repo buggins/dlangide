@@ -92,7 +92,7 @@ Baseline on 2026-11-28 with LDC 1.36.0 and DUB 1.36.0 on Linux (WSL2):
 | `dub test` | OK, "12 modules passed unittests" |
 
 Dependencies (`dub.json`):
-- `dlangui`: a version dependency from code.dlang.org, `"~>0.26.0"` (#629, PR #PR, 2026-12-04; `~>0.25.1` since #623, PR #624; `~>0.25.0` since #621; `~>0.24.0` since #617; `~>0.23.0` since #610, PR #612; `~>0.22.0` since #594, PR #595), also in
+- `dlangui`: a version dependency from code.dlang.org, `"~>0.26.0"` (#629, PR #631, 2026-12-04; `~>0.25.1` since #623, PR #624; `~>0.25.0` since #621; `~>0.24.0` since #617; `~>0.23.0` since #610, PR #612; `~>0.22.0` since #594, PR #595), also in
   `workspaces/tetris/dub.json`, `windows/makeicon.d` and the "DlangUI: hello world app" new-project template
   (`DUB_JSON_DLANGUI_HELLOWORLD` in `src/dlangide/ui/newproject.d`; it sat at `~>0.13.1` until PR #595). Before, it
   was a git dependency pinned to a release commit (#551 v0.19.0, #563 v0.20.0, #573 v0.21.0, #582 v0.21.1), because code.dlang.org listed only dlangui 0.13.1 until
