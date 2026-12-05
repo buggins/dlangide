@@ -75,6 +75,8 @@ class WorkspacePanel : DockWindow {
     bool selectItem(ProjectItem projectItem) {
         if (projectItem) {
             TreeItem item = _tree.findItemById(projectItem.filename);
+            if (!item && fillLibraryGroupOf(projectItem.filename))
+                item = _tree.findItemById(projectItem.filename); // a library file (#633)
             if (item) {
                 if (item.parent && !item.parent.isFullyExpanded)
                     _tree.items.toggleExpand(item.parent);
@@ -117,6 +119,9 @@ class WorkspacePanel : DockWindow {
     override protected Widget createBodyWidget() {
         _tree = new TreeWidget("wstree", ScrollBarMode.Auto, ScrollBarMode.Auto);
         _tree.layoutWidth(FILL_PARENT).layoutHeight(FILL_PARENT);
+        // rows drawn by one reused widget, only the visible ones: large workspaces have thousands of items (#633)
+        _tree.adapter = new TreeItemsAdapter();
+        _tree.childrenNeeded = &onTreeChildrenNeeded;
         _tree.selectionChange = &onTreeItemSelected;
         _tree.expandedChange.connect(&onTreeExpandedStateChange);
         _tree.fontSize = WIDGET_STYLE_CONSOLE ? 16 : makePointSize(12); // 16 px at 100% (#547)
@@ -246,42 +251,163 @@ class WorkspacePanel : DockWindow {
             item.collapse();
     }
 
-    /// "Standard Library" and "DUB Libraries" nodes of a project, collapsed unless saved expanded (#279)
+    /// a library group node (#633): the project, and the folders whose files it shows (for lookups and marks
+    /// while it is not filled)
+    protected static struct LibraryGroup {
+        Project project;
+        string[] folders;
+    }
+    /// the library group nodes by id; they get their children when first expanded, or when a file in them is
+    /// selected (#633)
+    protected LibraryGroup[string] _libraryGroups;
+    /// true when the saved selection was found in a library group while the tree is loaded: the other groups with
+    /// the same folders stay unfilled
+    protected bool _selectionGroupFilled;
+
+    /// "Standard Library" and "DUB Libraries" nodes of a project, collapsed unless saved expanded (#279); filled
+    /// when first expanded (#633: each project has its own, so a workspace of 10 projects had the standard library
+    /// and its DUB libraries ten times in the tree, also while collapsed)
     protected void addLibraryItems(TreeItem projectItem, Project project) {
+        string[] stdPaths = existingStandardLibraryPaths(project);
+        if (stdPaths.length)
+            addLibraryGroup(projectItem, project, stdPaths, project.filename ~ STDLIB_SUFFIX,
+                    "WORKSPACE_STANDARD_LIBRARY");
+        string[] depFolders;
+        foreach (dep; project.dependencies)
+            depFolders ~= dep.dir;
+        if (depFolders.length)
+            addLibraryGroup(projectItem, project, depFolders, project.filename ~ DUB_LIBRARIES_SUFFIX,
+                    "WORKSPACE_DUB_LIBRARIES");
+    }
+
+    /// ids of the library group nodes: the project file name and a suffix
+    protected enum STDLIB_SUFFIX = "#stdlib";
+    /// ditto
+    protected enum DUB_LIBRARIES_SUFFIX = "#dub";
+
+    /// the standard library folders of the project's compiler that exist
+    protected string[] existingStandardLibraryPaths(Project project) {
         import std.file : exists, isDir;
-        string[] stdPaths = standardLibraryPaths ? standardLibraryPaths(project) : null;
-        if (stdPaths.length) {
-            string id = project.filename ~ "#stdlib";
-            TreeItem lib = projectItem.newChild(id, UIString.fromId("WORKSPACE_STANDARD_LIBRARY"c).value, "folder");
-            lib.intParam = ProjectItemType.LibraryGroup;
-            foreach (path; stdPaths) {
-                if (!exists(path) || !isDir(path))
-                    continue;
-                auto folder = new ProjectFolder(path);
-                folder.project = project; // completion in its files uses the project's import paths
-                folder.readOnly = true;
-                folder.loadItems();
-                TreeItem f = lib.newChild(folder.filename, libraryFolderName(folder.filename), "folder");
-                f.intParam = ProjectItemType.SourceFolder;
-                f.objectParam = folder;
-                addProjectItems(f, folder);
-                restoreExpandedState(f, folder.filename);
-            }
-            restoreExpandedState(lib, id);
+        string[] res;
+        foreach (path; standardLibraryPaths ? standardLibraryPaths(project) : null)
+            if (exists(path) && isDir(path))
+                res ~= path;
+        return res;
+    }
+
+    protected void addLibraryGroup(TreeItem projectItem, Project project, string[] folders, string id,
+            string labelId) {
+        // lazy before it is in the tree: made lazy there, a new (expanded) item would be reported collapsed
+        auto group = new TreeItem(id, UIString.fromId(labelId).value, "folder");
+        group.intParam = ProjectItemType.LibraryGroup;
+        group.lazyChildren = true;
+        projectItem.addChild(group);
+        _libraryGroups[id] = LibraryGroup(project, folders);
+        // filled now if it holds the saved selection (the first such group only), so that it is selected again
+        string selected = _workspace ? _workspace.selectedWorkspaceItem : null;
+        if (!_selectionGroupFilled && selected.length && isInFolders(selected, folders)) {
+            _selectionGroupFilled = true;
+            fillLibraryGroup(group);
         }
-        Project[] deps = sortedDependencies(project);
-        if (deps.length) {
-            string id = project.filename ~ "#dub";
-            TreeItem libs = projectItem.newChild(id, UIString.fromId("WORKSPACE_DUB_LIBRARIES"c).value, "folder");
-            libs.intParam = ProjectItemType.LibraryGroup;
-            foreach (dep; deps) {
-                TreeItem d = libs.newChild(dep.filename, dep.originalName ~ " "d ~ toUTF32(dep.dependencyVersion), "project-d-dependency");
-                d.intParam = ProjectItemType.Project;
-                d.objectParam = dep;
-                addProjectItems(d, dep.items);
-                restoreExpandedState(d, dep.filename);
+        restoreExpandedState(group, id); // a saved expanded group is filled now
+    }
+
+    /// true if `filename` is in one of the folders (or below)
+    protected static bool isInFolders(string filename, string[] folders) {
+        import std.path : buildNormalizedPath, filenameCmp, isDirSeparator;
+        string fn = buildNormalizedPath(filename);
+        foreach (folder; folders) {
+            string dir = buildNormalizedPath(folder);
+            if (fn.length > dir.length && isDirSeparator(fn[dir.length]) && filenameCmp(fn[0 .. dir.length], dir) == 0)
+                return true;
+        }
+        return false;
+    }
+
+    unittest {
+        version (Windows) {
+            string[] folders = [`C:\D\dmd2\src\phobos`, `C:\dub\inilike\1.2.3\inilike\`];
+            assert(isInFolders(`C:\D\dmd2\src\phobos\std\array.d`, folders));
+            assert(isInFolders(`c:\d\DMD2\src\phobos\std\array.d`, folders)); // case-insensitive file names
+            assert(isInFolders(`C:/D/dmd2/src/phobos/std/array.d`, folders));
+            assert(isInFolders(`C:\dub\inilike\1.2.3\inilike\source\inilike\common.d`, folders));
+            assert(!isInFolders(`C:\D\dmd2\src\phobos2\std\array.d`, folders)); // a longer folder name
+            assert(!isInFolders(`C:\D\dmd2\src\phobos`, folders)); // the folder itself
+        } else {
+            string[] folders = ["/usr/include/dlang/dmd", "/home/u/.dub/packages/inilike/1.2.3/inilike/"];
+            assert(isInFolders("/usr/include/dlang/dmd/std/array.d", folders));
+            assert(isInFolders("/usr//include/dlang/./dmd/std/array.d", folders)); // normalized
+            assert(isInFolders("/home/u/.dub/packages/inilike/1.2.3/inilike/source/inilike/common.d", folders));
+            assert(!isInFolders("/usr/include/dlang/dmd2/std/array.d", folders)); // a longer folder name
+            assert(!isInFolders("/usr/include/dlang/dmd", folders)); // the folder itself
+            assert(!isInFolders("/usr/include/dlang/DMD/std/array.d", folders)); // case-sensitive file names
+        }
+        assert(!isInFolders("array.d", null));
+    }
+
+    /// fills a library group node when it is first expanded (#633)
+    protected void onTreeChildrenNeeded(TreeItems source, TreeItem item) {
+        if (item.intParam == ProjectItemType.LibraryGroup)
+            fillLibraryGroup(item);
+    }
+
+    /// adds the children of a library group node; its expanded state doesn't change
+    protected void fillLibraryGroup(TreeItem group) {
+        group.lazyChildren = false; // when not called for its first expand
+        LibraryGroup* g = group.id in _libraryGroups;
+        if (!g)
+            return;
+        if (group.id.endsWith(STDLIB_SUFFIX))
+            addStandardLibraryFolders(group, g.project, g.folders);
+        else
+            addDubLibraries(group, g.project);
+        applyMarks(); // marks of the new files, and of the group and its parents from them
+    }
+
+    /// fills the first unfilled library group, in tree order, that holds `filename`; false if none does
+    protected bool fillLibraryGroupOf(string filename) {
+        TreeItem found;
+        void walk(TreeItem item) {
+            if (found)
+                return;
+            if (item.intParam == ProjectItemType.LibraryGroup) {
+                if (LibraryGroup* g = item.id in _libraryGroups)
+                    if (item.lazyChildren && isInFolders(filename, g.folders))
+                        found = item;
+                return;
             }
-            restoreExpandedState(libs, id);
+            for (int i = 0; i < item.childCount; i++)
+                walk(item.child(i));
+        }
+        walk(_tree.items);
+        if (found)
+            fillLibraryGroup(found);
+        return found !is null;
+    }
+
+    /// the standard library folders, read now
+    protected void addStandardLibraryFolders(TreeItem group, Project project, string[] paths) {
+        foreach (path; paths) {
+            auto folder = new ProjectFolder(path);
+            folder.project = project; // completion in its files uses the project's import paths
+            folder.readOnly = true;
+            folder.loadItems();
+            TreeItem f = group.newChild(folder.filename, libraryFolderName(folder.filename), "folder");
+            f.intParam = ProjectItemType.SourceFolder;
+            f.objectParam = folder;
+            addProjectItems(f, folder);
+            restoreExpandedState(f, folder.filename);
+        }
+    }
+
+    /// the project's DUB packages
+    protected void addDubLibraries(TreeItem group, Project project) {
+        foreach (dep; sortedDependencies(project)) {
+            TreeItem d = group.newChild(dep.filename, dep.originalName ~ " "d ~ toUTF32(dep.dependencyVersion), "project-d-dependency");
+            d.intParam = ProjectItemType.Project;
+            d.objectParam = dep;
+            addProjectItems(d, dep.items);
+            restoreExpandedState(d, dep.filename);
         }
     }
 
@@ -483,6 +609,13 @@ class WorkspacePanel : DockWindow {
                 return m;
             }
             uint m = 0;
+            if (item.intParam == ProjectItemType.LibraryGroup && item.lazyChildren) {
+                // not filled: the marks of the files in its folders (#633)
+                if (LibraryGroup* g = item.id in _libraryGroups)
+                    foreach (fn, fm; _fileMarks)
+                        if (isInFolders(fn, g.folders))
+                            m |= fm;
+            }
             for (int i = 0; i < item.childCount; i++)
                 m |= walk(item.child(i));
             if (item !is _tree.items)
@@ -496,6 +629,8 @@ class WorkspacePanel : DockWindow {
         _tree.expandedChange.disconnect(&onTreeExpandedStateChange);
         _tree.selectionChange.disconnect(&onTreeItemSelected);
         _tree.clearAllItems();
+        _libraryGroups = null;
+        _selectionGroupFilled = false;
 
         if (_workspace) {
             TreeItem defaultItem = null;
