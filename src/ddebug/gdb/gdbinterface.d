@@ -17,8 +17,17 @@ abstract class ConsoleDebuggerInterface : DebuggerBase, TextWriter {
 
     protected ExternalProcessState runDebuggerProcess(string executable, string[]args, string dir) {
         _debuggerProcess = new ExternalProcess();
+        // posted from the reader thread after its last output, so it is handled after that output
+        _debuggerProcess.onStdoutFinished = delegate() {
+            postRequest(&onDebuggerOutputFinished);
+        };
         ExternalProcessState state = _debuggerProcess.run(executable, args, dir, this);
         return state;
+    }
+
+    /// the debugger's output ended: it exited or crashed; called on the debugger thread (#656). Not called after
+    /// `stop()`, nor while a program that inherited the debugger's stdout still runs.
+    protected void onDebuggerOutputFinished() {
     }
 
     private string[] _stdoutLines;
@@ -103,6 +112,8 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
     int sendCommand(string text, int id = 0) {
         ExternalProcessState state = _debuggerProcess.poll();
         if (state != ExternalProcessState.Running) {
+            if (!_stopRequested)
+                reportDebuggerEnded(); // it exited or crashed (#656)
             _stopRequested = true;
             return 0;
         }
@@ -272,6 +283,42 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         killTerminal();
         Log.d("Sending execution status");
         _callback.onProgramExecutionStatus(this, _status, _exitCode);
+    }
+
+    /// true once the end of the program was reported (`onDebugState(stopped)`)
+    private bool _exitReported;
+
+    private void reportProgramExited() {
+        _exitReported = true;
+        _callback.onDebugState(DebuggingState.stopped, StateChangeReason.exited, null, null);
+    }
+
+    /// the debugger exited or crashed while the session went on (mago-mi crashes at the program's exit without
+    /// rainers/mago#45): end the session as if the program had exited, or the IDE stays in the debugging state (#656)
+    override protected void onDebuggerOutputFinished() {
+        if (!_stopRequested)
+            reportDebuggerEnded();
+    }
+
+    /// the debugger process ended without a stop request: tell the user, end the session (#656)
+    private void reportDebuggerEnded() {
+        import std.format : format;
+        import core.time : msecs;
+        if (_exitReported)
+            return;
+        ExternalProcessState state = _debuggerProcess.poll();
+        // the output can end shortly before the process is reported as exited
+        for (int i = 0; i < 10 && state == ExternalProcessState.Running; i++) {
+            Thread.sleep(50.msecs);
+            state = _debuggerProcess.poll();
+        }
+        string msg = "Debugger process ended unexpectedly";
+        if (state == ExternalProcessState.Stopped)
+            msg ~= format(" (exit code %d, 0x%08X)", _debuggerProcess.result, cast(uint)_debuggerProcess.result);
+        Log.w(msg);
+        _callback.onDebuggerMessage(msg);
+        _exitCode = -1;
+        reportProgramExited();
     }
 
     bool _threadJoined = false;
@@ -549,20 +596,20 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             } else if (reason.equal("exited-normally")) {
                 _exitCode = 0;
                 Log.i("Program exited. Exit code ", _exitCode);
-                _callback.onDebugState(DebuggingState.stopped, StateChangeReason.exited, null, null);
+                reportProgramExited();
             } else if (reason.equal("exited")) {
                 _exitCode = params.getInt("exit-code");
                 Log.i("Program exited. Exit code ", _exitCode);
-                _callback.onDebugState(DebuggingState.stopped, StateChangeReason.exited, null, null);
+                reportProgramExited();
             } else if (reason.equal("exited-signalled")) {
                 _exitCode = -2; //params.getInt("exit-code");
                 string signalName = params.getString("signal-name");
                 string signalMeaning = params.getString("signal-meaning");
                 Log.i("Program exited by signal. Signal code: ", signalName, " Signal meaning: ", signalMeaning);
-                _callback.onDebugState(DebuggingState.stopped, StateChangeReason.exited, null, null);
+                reportProgramExited();
             } else {
                 _exitCode = -1;
-                _callback.onDebugState(DebuggingState.stopped, StateChangeReason.exited, null, null);
+                reportProgramExited();
             }
         } else {
 	        Log.e("unknown async type `", msgType, "`");

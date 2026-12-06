@@ -239,10 +239,12 @@ class BackgroundReaderBase : Thread {
 /// reader which sends output text to TextWriter (warning: call will be made from background thread)
 class BackgroundReader : BackgroundReaderBase {
     protected TextWriter _destination;
-    this(std.stdio.File f, TextWriter destination) {
+    protected void delegate() _onFinish;
+    this(std.stdio.File f, TextWriter destination, void delegate() onFinish = null) {
         super(f);
         assert(destination);
         _destination = destination;
+        _onFinish = onFinish;
     }
     override protected void sendResult(dstring text) {
         // override to deal with ready data
@@ -251,6 +253,9 @@ class BackgroundReader : BackgroundReaderBase {
     override protected void handleFinish() {
         // remove link to destination to help GC
         _destination = null;
+        if (_onFinish)
+            _onFinish();
+        _onFinish = null;
     }
 }
 
@@ -271,6 +276,9 @@ class ExternalProcess {
     protected int _result;
 
     @property ExternalProcessState state() { return _state; }
+    /// called on the reader thread after the last output of the process, when its stdout ends (it exited, crashed
+    /// or closed it); set before `run()`. Not before a child process that inherited the pipe exits too.
+    void delegate() onStdoutFinished;
     /// returns process result for stopped process
     @property int result() { return _result; }
 
@@ -311,7 +319,7 @@ class ExternalProcess {
             _pipes = pipeProcess(params, redirect, _env, Config.suppressConsole, _workDir);
             _state = ExternalProcessState.Running;
             // start readers
-            _stdoutReader = new BackgroundReader(_pipes.stdout, _stdout);
+            _stdoutReader = new BackgroundReader(_pipes.stdout, _stdout, onStdoutFinished);
             _stdoutReader.start();
             if (_stderr) {
                 _stderrReader = new BackgroundReader(_pipes.stderr, _stderr);
@@ -397,10 +405,36 @@ class ExternalProcess {
         if (_state == ExternalProcessState.Error || _state == ExternalProcessState.None || _state == ExternalProcessState.Stopped)
             return _state;
         if (_state == ExternalProcessState.Running) {
-            std.process.kill(_pipes.pid);
+            // the process may have exited already: on Windows, killing it then throws "Access is denied" (#656)
+            if (exitedNoWait())
+                return _state;
+            try {
+                std.process.kill(_pipes.pid);
+            } catch (ProcessException e) {
+                // it exited after the check
+                Log.w("Cannot kill ", _program, ": ", e.msg);
+                exitedNoWait();
+                return _state;
+            }
             _state = ExternalProcessState.Stopping;
         }
         return _state;
+    }
+
+    /// true if the process has exited: sets the state and the result. Unlike `poll()`, doesn't wait for the output
+    /// readers, which a child process still holding the pipes (a compiler started by dub) can keep running.
+    private bool exitedNoWait() {
+        try {
+            auto pstate = std.process.tryWait(_pipes.pid);
+            if (pstate.terminated) {
+                _state = ExternalProcessState.Stopped;
+                _result = pstate.status;
+                return true;
+            }
+        } catch (Exception e) {
+            Log.e("Exception while checking process ", _program, ": ", e.msg);
+        }
+        return false;
     }
 
     bool write(string data) {
@@ -414,4 +448,25 @@ class ExternalProcess {
             return true;
         }
     }
+}
+
+// kill() after the process has exited, before poll() noticed it (#656): on Windows std.process.kill() then throws
+// "Access is denied"; kill() must return the stopped state instead
+unittest {
+    import core.time : msecs;
+    static class NullWriter : TextWriter {
+        override void writeText(dstring text) {}
+    }
+    version (Windows)
+        string[] cmd = ["cmd.exe", "/c", "exit 3"];
+    else
+        string[] cmd = ["sh", "-c", "exit 3"];
+    auto process = new ExternalProcess();
+    assert(process.run(cmd[0], cmd[1 .. $], ".", new NullWriter()) == ExternalProcessState.Running);
+    // wait for the exit without poll(), so that the state stays Running
+    for (int i = 0; i < 200 && !std.process.tryWait(process._pipes.pid).terminated; i++)
+        Thread.sleep(50.msecs);
+    assert(process.state == ExternalProcessState.Running);
+    assert(process.kill() == ExternalProcessState.Stopped);
+    assert(process.result == 3);
 }
