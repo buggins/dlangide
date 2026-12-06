@@ -340,7 +340,11 @@ class WorkspacePanel : DockWindow {
             assert(isInFolders("/home/u/.dub/packages/inilike/1.2.3/inilike/source/inilike/common.d", folders));
             assert(!isInFolders("/usr/include/dlang/dmd2/std/array.d", folders)); // a longer folder name
             assert(!isInFolders("/usr/include/dlang/dmd", folders)); // the folder itself
-            assert(!isInFolders("/usr/include/dlang/DMD/std/array.d", folders)); // case-sensitive file names
+            // file names as std.path.filenameCmp compares them: case-insensitive on macOS (#644)
+            version (OSX)
+                assert(isInFolders("/usr/include/dlang/DMD/std/array.d", folders));
+            else
+                assert(!isInFolders("/usr/include/dlang/DMD/std/array.d", folders));
         }
         assert(!isInFolders("array.d", null));
     }
