@@ -4,7 +4,7 @@ The 32-bit counterpart of [`../x86_64`](../x86_64/README.md), copied next to `dl
 
 | File | What | Source | License |
 | --- | --- | --- | --- |
-| `mago-mi.exe` | mago debugger with the GDB/MI front end, 32-bit | [rainers/mago](https://github.com/rainers/mago) master 4ef834a + [rainers/mago#41](https://github.com/rainers/mago/pull/41) | Apache 2.0, `mago-LICENSE.txt`, `mago-NOTICE.txt`; udis86 (linked in): BSD, `udis86-LICENSE.txt` |
+| `mago-mi.exe` | mago debugger with the GDB/MI front end, 32-bit | [rainers/mago](https://github.com/rainers/mago) master 11ccc70 + branch [`mago-mi-var-children`](https://github.com/buggins/mago/tree/mago-mi-var-children) of buggins/mago (variable objects with children and commands for watch expressions, [rainers/mago#42](https://github.com/rainers/mago/pull/42), not merged yet) | Apache 2.0, `mago-LICENSE.txt`, `mago-NOTICE.txt`; udis86 (linked in): BSD, `udis86-LICENSE.txt` |
 | `MagoRemote.exe` | 64-bit agent: the 32-bit mago-mi debugs 64-bit programs through it | same build, x64 | same |
 | `msdia140.dll` | Microsoft Debug Interface Access (DIA) 14.51.36256.0, x86: reads PDB debug info | Visual Studio 2026, `DIA SDK\bin` | Microsoft distributable code ([Visual Studio 2026 redistribution list](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution)) |
 
@@ -12,11 +12,11 @@ mago-mi loads `msdia140.dll` from its own folder and finds `MagoRemote.exe` next
 
 ## Supported programs
 
-32-bit (DMD `-m32`) and 64-bit programs built with `-g` by DMD or LDC: breakpoints, stepping, call stack, threads, locals and parameters with D-formatted values. 64-bit programs run under the `MagoRemote.exe` agent.
+32-bit (DMD `-m32`) and 64-bit programs built with `-g` by DMD or LDC: breakpoints, stepping, call stack, threads, locals and parameters with D-formatted values; structs, classes and arrays expand in the Variables panel (#639). 64-bit programs run under the `MagoRemote.exe` agent.
 
 ## Building
 
-Built 2026-11-11 with Visual Studio 2026 (toolset v145) and the Visual Studio SDK, as upstream's CI does:
+Built 2026-12-06 with Visual Studio 2026 (toolset v145) and the Visual Studio SDK, as upstream's CI does:
 
 ```
 msbuild "/p:Configuration=Release StaticDE;Platform=Win32;PlatformToolset=v145" /target:MagoMI\mago-mi MagoDbg_2010.sln

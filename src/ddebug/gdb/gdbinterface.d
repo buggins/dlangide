@@ -803,11 +803,16 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                             Log.d("Setting variables for current thread top frame");
                             resetVariableObjects(variables);
                             _callback.onDebugContextInfo(_currentState.clone(), _threadId, _frameId);
-                            // then their types and numbers of children, from variable objects; mago-mi reports no
-                            // children (#639), and each -var-create takes it about 0.1 s: none for it
-                            if (!isMagoDebugger) {
-                                ulong generation = variables.generation;
+                            // then their types and numbers of children, from variable objects (mago-mi: since #639;
+                            // none after an older build reported no children: it would only make each stop slower)
+                            ulong generation = variables.generation;
+                            if (!_noVariableChildren)
                                 createVariableObjects(_threadId, _frameId, variables, delegate() {
+                                    if (isMagoDebugger && reportsNoChildren(variables.variables)) {
+                                        Log.w("mago-mi reports no children of variables (an older build): "
+                                            ~ "no more variable objects in this session (#639)");
+                                        _noVariableChildren = true;
+                                    }
                                     if (generation != _varGeneration)
                                         return;
                                     DebugVariable[] copies;
@@ -815,7 +820,6 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                                         copies ~= new DebugVariable(v);
                                     _callback.onVariableInfo(generation, copies);
                                 });
-                            }
                         }
                     }
                 }
@@ -842,6 +846,8 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
     private string[] _rootVarObjects;
     /// increased when the variables are replaced: children requests for older ones are not answered
     private ulong _varGeneration;
+    /// true after the debugger reported no children for compound values (an older mago-mi, #639)
+    private bool _noVariableChildren;
 
     /// deletes the variable objects of the previous variables, starts a new generation for `variables` and sets
     /// their ids
@@ -938,14 +944,16 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             return;
         }
         VarObjInfo info = *p;
-        if (isDDynamicArrayType(info.type))
+        // GDB lists a dynamic array as its length and pointer; mago-mi lists its elements (#639)
+        if (isDDynamicArrayType(info.type) && !isMagoDebugger)
             submitRequest(new ArrayLengthRequest(threadId, frame, id, info));
         else
             submitRequest(new VarListChildrenRequest(threadId, frame, id, info.varObj, info.expr, false));
     }
 
     /// `-var-list-children` of a variable: the children get variable objects, compound values are read with
-    /// `-data-evaluate-expression` (GDB lists them as "{...}"), then the children are sent
+    /// `-data-evaluate-expression` (GDB lists them as "{...}"; mago-mi's values are complete), then the children
+    /// are sent
     class VarListChildrenRequest : GDBRequest {
         private ulong _threadId;
         private int _frameId;
@@ -993,7 +1001,8 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 v.numChildren = shownChildCount(c.type, c.numChild);
                 _varObjects[v.id] = VarObjInfo(c.name, expr, c.type);
                 children ~= v;
-                if (expr && toEvaluate.length < MAX_EVALUATED_CHILDREN && (c.value == "{...}" || isDStringType(c.type) || (c.numChild > 0 && c.value.startsWith("[")))) {
+                // mago-mi's values are complete (#639)
+                if (expr && !isMagoDebugger && toEvaluate.length < MAX_EVALUATED_CHILDREN && (c.value == "{...}" || isDStringType(c.type) || (c.numChild > 0 && c.value.startsWith("[")))) {
                     toEvaluate ~= v;
                     exprs ~= expr;
                 }
