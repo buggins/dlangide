@@ -132,6 +132,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             _ide.statusLine.setStatusText(trMsg("MSG_STATUS_RUNNING"));
             _ide.window.update();
         } else if (state == DebuggingState.paused) {
+            if (_watchPanel)
+                _watchPanel.newStop(); // before the variables of this stop arrive
             updateLocation(location);
             //_ide.logPanel.logLine("Program is paused.");
             if (reason == StateChangeReason.exception)
@@ -199,6 +201,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
                 return true;
             case IDEActions.DebugRestart:
                 _currentThreadId = 0;
+                if (_watchPanel)
+                    _watchPanel.resetStops(); // the values of the old run aren't compared with the new one
                 _debugger.execRestart();
                 return true;
             default:

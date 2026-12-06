@@ -2,7 +2,7 @@ module dlangide.ui.watchpanel;
 
 import dlangui;
 
-import std.string : format;
+import std.string : format, indexOf;
 import std.utf : toUTF32;
 import ddebug.common.debugger;
 
@@ -24,8 +24,14 @@ struct VariableItemsUpdate {
     in `expandedIds`) is expanded again if `parentShown`. The children of a variable whose number of children is
     not known yet (-1) are left as they are. A selection below `parent` is cleared when items are reordered: the
     caller restores it by id.
+
+    Values that differ from `previousValues` (by id; the values received at the previous stop for the same place)
+    are marked with `GridCellFlag.Changed` (#638). Not marked: variables without a previous value, values not read
+    (`{...}`, either one), and ids with `#` (locals with the same name, numbered by their order). Values are
+    compared as the debugger prints them: a change past GDB's print limit (200 elements, then "...") isn't marked.
 */
-VariableItemsUpdate updateVariableItems(TreeItem parent, DebugVariable[] vars, bool[string] expandedIds, bool parentShown) {
+VariableItemsUpdate updateVariableItems(TreeItem parent, DebugVariable[] vars, bool[string] expandedIds, bool parentShown,
+        const dstring[string] previousValues = null) {
     VariableItemsUpdate res;
     TreeItem[string] existing;
     for (int i = 0; i < parent.childCount; i++)
@@ -35,13 +41,19 @@ VariableItemsUpdate updateVariableItems(TreeItem parent, DebugVariable[] vars, b
     foreach (i, v; vars) {
         TreeItem* p = v.id in existing;
         TreeGridItem item = p ? cast(TreeGridItem)*p : null;
+        dstring value = toUTF32(v.value);
+        const(dstring)* previous = v.id in previousValues;
+        bool changed = previous && *previous != value && *previous != NOT_READ_VALUE && value != NOT_READ_VALUE
+            && v.id.indexOf('#') < 0;
+        uint flags = changed ? GridCellFlag.Changed : 0;
+        TreeGridCell[] cells = [TreeGridCell(""d), TreeGridCell(value, flags), TreeGridCell(toUTF32(v.type))];
         if (item) {
             existing.remove(v.id);
             item.text = toUTF32(v.name);
-            item.setCellTexts([""d, toUTF32(v.value), toUTF32(v.type)]);
         } else {
-            item = new TreeGridItem(v.id, toUTF32(v.name), [""d, toUTF32(v.value), toUTF32(v.type)]);
+            item = new TreeGridItem(v.id, toUTF32(v.name));
         }
+        item.cells = cells;
         if (sameOrder && parent.child(cast(int)i) !is item)
             sameOrder = false;
         items ~= item;
@@ -80,6 +92,27 @@ VariableItemsUpdate updateVariableItems(TreeItem parent, DebugVariable[] vars, b
     return res;
 }
 
+/// GDB's value of a compound child that wasn't read
+private enum NOT_READ_VALUE = "{...}"d;
+
+/// the generation of a window after a new stop until the stop's variables arrive: replies to older requests don't match
+private enum ulong NO_GENERATION = ulong.max;
+
+/// clears the changed marks of the values below `parent` (#638)
+void clearChangedMarks(TreeItem parent) {
+    for (int i = 0; i < parent.childCount; i++) {
+        TreeItem child = parent.child(i);
+        if (auto gridItem = cast(TreeGridItem)child) {
+            TreeGridCell value = gridItem.cell(1);
+            if (value.flags & GridCellFlag.Changed) {
+                value.flags &= ~GridCellFlag.Changed;
+                gridItem.setCell(1, value);
+            }
+        }
+        clearChangedMarks(child);
+    }
+}
+
 /// the variables of a stack frame as a tree (#637): Name (the tree), Value, Type
 class VariablesWindow : TreeGridWidget {
     /// called to request the children of a variable (`DebugVariable.id`) of the variables of a generation
@@ -92,6 +125,13 @@ class VariablesWindow : TreeGridWidget {
     protected bool[string] _requestedIds;
     /// true while the window updates its items: their expanded states change, not the user's choices
     protected bool _updating;
+    /// where the variables shown are from (thread, function, stack depth; null if not known): values are compared
+    /// within the same place only (#638)
+    protected string _place;
+    /// the values received at the current stop, by place and id (#638)
+    protected dstring[string][string] _stopValues;
+    /// the values received at the previous stop, by place and id: the values that differ are marked (#638)
+    protected dstring[string][string] _previousValues;
 
     this(string ID = null) {
         super(ID);
@@ -125,11 +165,39 @@ class VariablesWindow : TreeGridWidget {
             childrenRequested(_generation, id);
     }
 
-    void setFrame(DebugFrame frame) {
+    /**
+        The program stopped again (#638): the values received since the previous stop are the ones the values of
+        this stop are compared with, and the marks of the previous stop are cleared. Replies to requests of the
+        previous stop are ignored from now on. Stops are told apart by the paused state, which arrives before the
+        stop's variables: the debugger lists them before it runs the next step command.
+    */
+    void newStop() {
+        _previousValues = _stopValues;
+        _stopValues = null;
+        _generation = NO_GENERATION;
+        _requestedIds = null;
+        clearChangedMarks(items);
+    }
+
+    /// the program is started again (#638): nothing to compare the values of its first stop with, and replies to
+    /// requests of the old run are ignored
+    void resetStops() {
+        newStop();
+        _previousValues = null;
+    }
+
+    /**
+        Shows the variables of a frame. `place` tells where they are from (thread, function, stack depth; null if
+        not known): the values that differ from the ones received for the same place at the previous stop are
+        marked until the next stop (#638), also when another frame is selected in between.
+    */
+    void setFrame(DebugFrame frame, string place = null) {
         DebugVariable[] vars = frame && frame.locals ? frame.locals.variables : null;
         ulong generation = frame && frame.locals ? frame.locals.generation : 0;
-        if (generation != _generation)
+        if (generation != _generation) {
             _requestedIds = null;
+            _place = place;
+        }
         _generation = generation;
         update(items, vars, true);
     }
@@ -156,7 +224,12 @@ class VariablesWindow : TreeGridWidget {
         _updating = true;
         scope(exit)
             _updating = false;
-        VariableItemsUpdate res = updateVariableItems(parent, vars, _expandedIds, parentShown);
+        const(dstring[string])* previous = _place ? _place in _previousValues : null;
+        VariableItemsUpdate res = updateVariableItems(parent, vars, _expandedIds, parentShown,
+            previous ? *previous : null);
+        if (_place)
+            foreach (v; vars)
+                _stopValues[_place][v.id] = toUTF32(v.value);
         foreach (item; res.toExpand)
             item.expand(); // a lazy item: requests its children
         foreach (item; res.toRefresh)
@@ -301,8 +374,23 @@ class WatchPanel : DockWindow {
                 }
             }
         }
-        _locals.setFrame(_frame);
-        _autos.setFrame(_frame);
+        // values are compared at stops in the same thread, function and stack depth (#638)
+        string place = _frame ? format("%s %s %s", _currentThreadId, _frame.func, _selectedThread.length - _currentFrame)
+            : null;
+        _locals.setFrame(_frame, place);
+        _autos.setFrame(_frame, place);
+    }
+
+    /// the program stopped again: changed values are marked compared with the previous stop (#638)
+    void newStop() {
+        _locals.newStop();
+        _autos.newStop();
+    }
+
+    /// the program is started again: its first stop has nothing to compare with (#638)
+    void resetStops() {
+        _locals.resetStops();
+        _autos.resetStops();
     }
 
     /// called to request the children of a variable of the current frame (#637)
@@ -494,4 +582,125 @@ unittest {
     w.setFrame(frame(6, v("p", -1)));
     w.onVariableInfo(6, [v("p", 2)]);
     assert(requests == ["p", "p", "p", "p", "p"]);
+}
+
+// changed values are marked compared with the values received for the same place at the previous stop (#638)
+unittest {
+    import dlangui.widgets.styles : currentTheme, createDefaultTheme;
+    bool themeCreated = currentTheme is null;
+    if (themeCreated)
+        currentTheme = createDefaultTheme();
+    scope(exit)
+        if (themeCreated)
+            currentTheme = null;
+    DebugVariable v(string id, string value, int numChildren = 0) {
+        auto res = new DebugVariable();
+        res.id = id;
+        res.name = id;
+        res.value = value;
+        res.numChildren = numChildren;
+        return res;
+    }
+    DebugFrame frame(ulong generation, DebugVariable[] vars...) {
+        auto f = new DebugFrame();
+        f.locals = new DebugVariableList();
+        f.locals.generation = generation;
+        f.locals.variables = vars.dup;
+        return f;
+    }
+    auto w = new VariablesWindow();
+    scope(exit) destroy(w);
+    w.childrenRequested = delegate(ulong generation, string id) {};
+    uint flags(string id) { return (cast(TreeGridItem)w.items.findItemById(id)).cell(1).flags; }
+    bool changed(string id) { return (flags(id) & GridCellFlag.Changed) != 0; }
+
+    enum A = "1 main 1", B = "1 f 2", C = "2 g 1";
+    // stop 1 in A: nothing to compare with
+    w.newStop();
+    w.setFrame(frame(1, v("a", "1"), v("p", "{x = 1, y = 2}", 2), v("q", "{...}", 1), v("d#2", "1")), A);
+    assert(!changed("a") && !changed("p") && !changed("q") && !changed("d#2"));
+    w.items.toggleExpand(w.items.findItemById("p"));
+    w.onVariableChildren(1, "p", [v("p.x", "1"), v("p.y", "2")]);
+    assert(!changed("p.x"));
+    // another frame selected (B) and back to A in the same stop: still nothing to compare with
+    w.setFrame(frame(2, v("a", "100")), B);
+    assert(!changed("a"));
+    w.setFrame(frame(3, v("a", "1"), v("p", "{x = 1, y = 2}", 2), v("q", "{...}", 1), v("d#2", "1")), A);
+    w.onVariableChildren(3, "p", [v("p.x", "1"), v("p.y", "2")]); // p is expanded again
+    assert(!changed("a") && !changed("p.x"));
+
+    // stop 2 in A: changed values marked, also in the children read again
+    w.newStop();
+    w.setFrame(frame(4, v("a", "2"), v("p", "{x = 5, y = 2}", 2), v("q", "{x = 3}", 1), v("d#2", "2"), v("b", "7")), A);
+    assert(changed("a") && changed("p"));
+    assert(!changed("q")); // not read at the previous stop
+    assert(!changed("d#2")); // numbered by order: maybe another variable
+    assert(!changed("b")); // new
+    w.onVariableChildren(4, "p", [v("p.x", "5"), v("p.y", "2")]);
+    assert(changed("p.x") && !changed("p.y"));
+    // the types and numbers of children of the same stop: still marked
+    w.onVariableInfo(4, [v("a", "2"), v("p", "{x = 5, y = 2}", 2), v("q", "{x = 3}", 1), v("d#2", "2"), v("b", "7")]);
+    assert(changed("a") && changed("p") && !changed("b"));
+    // another frame selected: compared with its own values of the previous stop; a place not seen: nothing marked
+    w.setFrame(frame(5, v("a", "101")), B);
+    assert(changed("a"));
+    w.setFrame(frame(6, v("a", "1")), C);
+    assert(!changed("a"));
+    // back to A in the same stop: marked as before
+    w.setFrame(frame(7, v("a", "2"), v("p", "{x = 5, y = 2}", 2), v("q", "{x = 3}", 1), v("d#2", "2"), v("b", "7")), A);
+    assert(changed("a") && changed("p"));
+    w.onVariableChildren(7, "p", [v("p.x", "5"), v("p.y", "2")]);
+    assert(changed("p.x"));
+
+    // a new stop clears the marks at once, also of children not read again yet
+    w.newStop();
+    assert(!changed("a") && !changed("p") && !changed("p.x"));
+    // stop 3: q not read now
+    w.setFrame(frame(8, v("a", "2"), v("p", "{x = 5, y = 2}", 2), v("q", "{...}", 1), v("b", "7")), A);
+    assert(!changed("a") && !changed("q"));
+    w.onVariableChildren(8, "p", [v("p.x", "5"), v("p.y", "2")]);
+    assert(!changed("p.x"));
+
+    // stop 4: p changed, but its children aren't received (the old ones stay shown)
+    w.newStop();
+    w.setFrame(frame(9, v("a", "2"), v("p", "{x = 7, y = 2}", 2)), A);
+    assert(changed("p") && !changed("p.x"));
+    // stop 5: compared with the values received at stop 4 only, not with the old children shown then
+    w.newStop();
+    w.setFrame(frame(10, v("a", "2"), v("p", "{x = 7, y = 2}", 2)), A);
+    w.onVariableChildren(10, "p", [v("p.x", "7"), v("p.y", "2")]);
+    assert(!changed("p") && !changed("p.x"));
+
+    // replies to requests of the previous stop that arrive after the new stop began: ignored
+    w.newStop();
+    w.onVariableChildren(10, "p", [v("p.x", "9"), v("p.y", "2")]);
+    w.onVariableInfo(10, [v("a", "9"), v("p", "{x = 9, y = 2}", 2)]);
+    assert((cast(TreeGridItem)w.items.findItemById("p.x")).cell(1).text.value == "7"d);
+    assert((cast(TreeGridItem)w.items.findItemById("a")).cell(1).text.value == "2"d);
+    w.setFrame(frame(11, v("a", "2"), v("p", "{x = 1, y = 2}", 2)), A); // p's children aren't received
+    w.newStop();
+    w.setFrame(frame(12, v("a", "2"), v("p", "{x = 1, y = 2}", 2)), A);
+    w.onVariableChildren(12, "p", [v("p.x", "1"), v("p.y", "2")]);
+    assert(!changed("p.x")); // the late 9 wasn't kept as a value of the previous stop
+
+    // the program started again: its first stop isn't compared with the old run
+    w.newStop();
+    w.setFrame(frame(13, v("a", "3"), v("p", "{x = 1, y = 2}", 2)), A);
+    assert(changed("a"));
+    w.resetStops();
+    assert(!changed("a"));
+    w.onVariableInfo(13, [v("a", "4"), v("p", "{x = 1, y = 2}", 2)]); // a late reply of the old run
+    assert((cast(TreeGridItem)w.items.findItemById("a")).cell(1).text.value == "3"d);
+    w.setFrame(frame(14, v("a", "0"), v("p", "{x = 1, y = 2}", 2)), A);
+    assert(!changed("a"));
+    w.newStop();
+    w.setFrame(frame(15, v("a", "1"), v("p", "{x = 1, y = 2}", 2)), A);
+    assert(changed("a")); // compared with the new run's first stop
+
+    // a place that isn't known: nothing marked
+    w.newStop();
+    w.setFrame(frame(21, v("a", "5")), null);
+    w.newStop();
+    w.setFrame(frame(22, v("a", "6")), null);
+    assert(!changed("a"));
 }
