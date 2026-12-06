@@ -49,6 +49,18 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         _watchPanel.updateDebugInfo(info, threadId, frameId);
     }
 
+    /// the children of a variable (#637)
+    void onVariableChildren(ulong generation, string id, DebugVariable[] children) {
+        if (_watchPanel)
+            _watchPanel.onVariableChildren(generation, id, children);
+    }
+
+    /// the locals with their types and numbers of children (#637)
+    void onVariableInfo(ulong generation, DebugVariable[] variables) {
+        if (_watchPanel)
+            _watchPanel.onVariableInfo(generation, variables);
+    }
+
     void onStackFrameSelected(ulong threadId, int frame) {
         Log.d("Stack frame selected threadId=", threadId, " frameId=", frame);
         if (_debugInfo) {
@@ -227,6 +239,9 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         _ide.dockHost.layoutPriority = [DockAlignment.Bottom, DockAlignment.Top, DockAlignment.Left, DockAlignment.Right];
         _watchPanel = new WatchPanel("watch");
         _watchPanel.dockAlignment = DockAlignment.Bottom;
+        _watchPanel.variableChildrenRequested = delegate(ulong threadId, int frame, ulong generation, string id) {
+            _debugger.requestVariableChildren(threadId, frame, generation, id);
+        };
         _ide.dockHost.addDockedWindow(_watchPanel);
         _stackPanel = new StackPanel("stack");
         _stackPanel.dockAlignment = DockAlignment.Right;

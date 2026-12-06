@@ -4,7 +4,7 @@ import dlangui.core.logger;
 import std.utf;
 import std.conv : to;
 import std.array : empty;
-import std.algorithm : startsWith, equal;
+import std.algorithm : startsWith, endsWith, equal;
 import std.string : format;
 import ddebug.common.debugger;
 
@@ -132,6 +132,84 @@ DebugVariable parseVariable(MIValue params) {
     return res;
 }
 
+/// a GDB/MI variable object: a `-var-create` result or a child of `-var-list-children` (#637)
+struct MIVarObj {
+    /// the variable object's name in GDB
+    string name;
+    /// the child's expression relative to its parent: a field name, an index, `*name` for a pointer target
+    string exp;
+    int numChild;
+    string value;
+    string type;
+}
+
+/// parses a variable object from a `-var-create` result or a `child={...}` map
+MIVarObj parseVarObj(MIValue v) {
+    MIVarObj res;
+    if (!v)
+        return res;
+    res.name = v.getString("name");
+    res.exp = v.getString("exp");
+    res.numChild = v.getInt("numchild");
+    res.value = v.getString("value");
+    res.type = v.getString("type");
+    return res;
+}
+
+/// parses the children of a `-var-list-children` result
+MIVarObj[] parseVarChildren(MIValue params) {
+    MIVarObj[] res;
+    MIValue list = params ? params["children"] : null;
+    if (!list || !list.isList)
+        return res;
+    for (int i = 0; i < list.length; i++) {
+        MIValue item = list[i];
+        if (item && item.isKeyValue)
+            item = item.value; // child={...}
+        if (item && item.isMap)
+            res ~= parseVarObj(item);
+    }
+    return res;
+}
+
+private string withoutSpaces(string type) {
+    import std.array : replace;
+    return type.replace(" ", "");
+}
+
+/// true for D string types (string, wstring, dstring, char arrays): shown as text, not as length and pointer
+bool isDStringType(string type) {
+    string t = withoutSpaces(type);
+    return t == "string" || t == "wstring" || t == "dstring" || t.endsWith("char[]") || t.endsWith("char)[]");
+}
+
+/// true for D dynamic arrays other than strings (`int[]`, `P[]`), which GDB shows as length and pointer
+bool isDDynamicArrayType(string type) {
+    string t = withoutSpaces(type);
+    return t.endsWith("[]") && !isDStringType(type);
+}
+
+unittest {
+    assert(isDStringType("string") && isDStringType("dstring") && isDStringType("char []"));
+    assert(isDStringType("immutable(char)[]") && isDStringType("const(wchar)[]"));
+    assert(!isDStringType("int []") && !isDStringType("char") && !isDStringType("char[4]") && !isDStringType("int[string]"));
+    assert(isDDynamicArrayType("int []") && isDDynamicArrayType("t2.P[]") && isDDynamicArrayType("int[][]"));
+    assert(!isDDynamicArrayType("string") && !isDDynamicArrayType("char []") && !isDDynamicArrayType("immutable(char)[]"));
+    assert(!isDDynamicArrayType("int [4]") && !isDDynamicArrayType("int[string]"));
+    // a -var-list-children result
+    MIValue params = parseMI(`numchild="2",children=[child={name="var4.topLeft",exp="topLeft",numchild="2",value="{...}",`
+        ~ `type="t.P",thread-id="1"},child={name="var4.n",exp="n",numchild="0",value="3",type="int",thread-id="1"}],has_more="0"`);
+    MIVarObj[] c = parseVarChildren(params);
+    assert(c.length == 2 && c[0] == MIVarObj("var4.topLeft", "topLeft", 2, "{...}", "t.P"));
+    assert(c[1] == MIVarObj("var4.n", "n", 0, "3", "int"));
+    assert(parseVarObj(parseMI(`name="var1",numchild="0",value="3",type="int",thread-id="1",has_more="0"`))
+        == MIVarObj("var1", null, 0, "3", "int"));
+    assert(parseVarChildren(parseMI(`numchild="0",has_more="0"`)).length == 0);
+    // names with underscores and digits
+    MIValue path = parseMI(`path_expr="(c)->vals",has_more="1",x2="3"`);
+    assert(path && path.getString("path_expr") == "(c)->vals" && path.getInt("has_more") == 1 && path.getInt("x2") == 3);
+}
+
 DebugThreadList parseThreadList(MIValue params) {
     if (!params)
         return null;
@@ -205,7 +283,8 @@ string parseIdent(ref string s) {
     int len = 0;
     for(; len < s.length; len++) {
         char ch = s[len];
-        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '-'))
+        // MI variable names: has_more, path_expr (#637)
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '-' || ch == '_' || (len > 0 && ch >= '0' && ch <= '9')))
             break;
     }
     if (len > 0) {
