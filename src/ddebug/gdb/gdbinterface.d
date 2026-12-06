@@ -674,6 +674,47 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         }
     }
 
+    /// true if the program runs in the IDE terminal's pseudo console through mago-mi (#508)
+    @property bool usesTerminalPseudoConsole() {
+        version (Windows) {
+            import ddebug.common.conpty : isPseudoConsoleDevice;
+            return isMagoDebugger && isPseudoConsoleDevice(externalTerminalTty);
+        } else {
+            return false;
+        }
+    }
+
+    /// asks mago-mi for its features; if it supports pseudo consoles, sets the tty request to the terminal's pipes
+    class TerminalFeaturesRequest : GDBInitRequest {
+        private GDBInitRequest _tty;
+        this(GDBInitRequest tty) {
+            super("-list-features", false);
+            _tty = tty;
+        }
+        override void onResult() {
+            version (Windows) {
+                import ddebug.common.conpty : findPseudoConsoleHost, PseudoConsoleHost;
+                if (!hasMIFeature(params, "pseudo-console")) {
+                    Log.i("mago-mi doesn't support pseudo consoles: the program gets a console window");
+                } else if (PseudoConsoleHost host = findPseudoConsoleHost(externalTerminalTty)) {
+                    string error;
+                    string spec = host.openDebuggerConsole(error);
+                    if (spec.empty)
+                        Log.e("Cannot create the pipes of the terminal's pseudo console: ", error);
+                    else
+                        _tty.command = "-inferior-tty-set " ~ quoteMIString("pseudo-console:" ~ spec);
+                }
+            }
+            super.onResult();
+        }
+    }
+
+    /// a quoted MI c-string
+    static string quoteMIString(string s) {
+        import std.array : replace;
+        return "\"" ~ s.replace(`\`, `\\`).replace(`"`, `\"`) ~ "\"";
+    }
+
     void initRequestsCompleted(bool successful = true) {
         Log.d("Init sequence complection result: ", successful);
         if (successful) {
@@ -694,7 +735,14 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         initRequestsWarnings = 0;
         finishedInitRequests = 0;
         submitRequest(new GDBInitRequest("-environment-cd " ~ quotePathIfNeeded(_executableWorkingDir), true));
-        if (externalTerminalTty)
+        if (usesTerminalPseudoConsole) {
+            // mago-mi creates the program and its pseudo console on the terminal's pipes if it supports it (#508),
+            // else the program gets a console window; the tty request is sent after the features are known, and
+            // before -file-exec-and-symbols, which launches the program
+            auto tty = new GDBInitRequest("-inferior-tty-set external-console", true);
+            submitRequest(new TerminalFeaturesRequest(tty));
+            submitRequest(tty);
+        } else if (externalTerminalTty)
             submitRequest(new GDBInitRequest("-inferior-tty-set " ~ quotePathIfNeeded(externalTerminalTty), true));
         
         submitRequest(new GDBInitRequest("-gdb-set breakpoint pending on", false));

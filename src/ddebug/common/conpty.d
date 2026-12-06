@@ -4,6 +4,8 @@
 
     The IDE terminal (`dlangide.ui.terminal.TerminalDevice`) registers itself as a `PseudoConsoleHost` under its
     device name; `ProgramExecutionNoDebug` looks the host up by the tty name it is given and starts the program in it.
+    When debugging with mago-mi, the debugger creates the program and its pseudo console: the terminal only creates
+    two named pipes for it (`PseudoConsolePipes`, #508).
 */
 module ddebug.common.conpty;
 
@@ -30,6 +32,25 @@ interface PseudoConsoleHost {
         Returns a process handle owned by the caller (close it with CloseHandle), or null with an error message.
     */
     HANDLE startProcess(string[] args, string workingDir, out string error);
+
+    /**
+        Creates the named pipes of a pseudo console that a debugger creates for the program it launches (mago-mi,
+        #508); the console's output goes to this host. Returns "COLSxROWS;INPUT-PIPE;OUTPUT-PIPE", or null with an
+        error message.
+    */
+    string openDebuggerConsole(out string error);
+}
+
+/// what a terminal shows: a program it started in a pseudo console, or the pipes of a debugger's pseudo console
+interface TerminalConsole {
+    /// send keyboard input (UTF-8, VT key sequences) to the program
+    void write(string data);
+    /// change console size in character cells
+    void resize(short cols, short rows);
+    /// true while input can be sent
+    @property bool running();
+    /// stop using the console, end the program if the terminal started it
+    void close();
 }
 
 private __gshared PseudoConsoleHost[string] _hosts;
@@ -127,7 +148,7 @@ string windowsCommandLine(string[] args) {
     The reader thread delivers the VT output until the pipe is closed; the waiter thread closes the console
     when the process exits. Output keeps being read meanwhile: ClosePseudoConsole can block until it is drained.
 */
-class PseudoConsoleSession {
+class PseudoConsoleSession : TerminalConsole {
     private HPCON _hpc;
     private HANDLE _inWrite;   // input written by the IDE
     private HANDLE _outRead;   // VT output read by the IDE
@@ -279,6 +300,163 @@ class PseudoConsoleSession {
         if (_process) {
             CloseHandle(_process);
             _process = null;
+        }
+    }
+}
+
+private enum PIPE_REJECT_REMOTE_CLIENTS_ = 0x00000008;
+private enum ERROR_PIPE_CONNECTED_ = 535;
+private enum ERROR_NO_DATA_ = 232;
+private extern (Windows) nothrow @nogc alias PFN_CancelSynchronousIo = BOOL function(HANDLE hThread);
+
+/**
+    The IDE's side of a pseudo console that a debugger creates (mago-mi `-inferior-tty-set pseudo-console:...`, #508):
+    two named pipes. The debugger opens them when it launches the program, and closes the console when the program
+    has ended; the reader thread delivers the screen (VT sequences) until then.
+*/
+class PseudoConsolePipes : TerminalConsole {
+    private HANDLE _input = INVALID_HANDLE_VALUE;  // keyboard input written by the IDE
+    private HANDLE _output = INVALID_HANDLE_VALUE; // screen read by the IDE
+    private Thread _reader;
+    private HANDLE _readerThread; // for close() to cancel a blocking connect or read
+    private void delegate(string data) _onOutput;
+    private shared bool _inputConnected;
+    private shared bool _outputEnded;
+    private shared bool _closed;
+
+    /// output callback is called from the reader thread
+    this(void delegate(string data) onOutput) {
+        _onOutput = onOutput;
+    }
+
+    /// creates the pipes; returns "COLSxROWS;INPUT-PIPE;OUTPUT-PIPE", or null with an error message
+    string open(short cols, short rows, out string error) {
+        import std.format : format;
+        import std.uuid : randomUUID;
+        import std.utf : toUTF16z;
+        string base = `\\.\pipe\dlangide-conpty-` ~ randomUUID().toString;
+        string inputName = base ~ "-in";
+        string outputName = base ~ "-out";
+        enum DWORD mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS_;
+        _input = CreateNamedPipeW(inputName.toUTF16z, PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE, mode,
+            1, 4096, 4096, 0, null);
+        if (_input != INVALID_HANDLE_VALUE)
+            _output = CreateNamedPipeW(outputName.toUTF16z, PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE, mode,
+                1, 4096, 4096, 0, null);
+        if (_input == INVALID_HANDLE_VALUE || _output == INVALID_HANDLE_VALUE) {
+            error = format("cannot create pipes for the pseudo console (error %d)", GetLastError());
+            closeHandles();
+            return null;
+        }
+        Thread reader = new Thread(&readerProc);
+        reader.isDaemon = true;
+        synchronized (this)
+            _reader = reader;
+        reader.start();
+        return format("%dx%d;%s;%s", cols, rows, inputName, outputName);
+    }
+
+    /// send keyboard input (UTF-8, VT key sequences) to the program; dropped until the debugger opened the pipe
+    void write(string data) {
+        import core.atomic : atomicLoad;
+        // close() must not close the handle during a write (UI thread and debugger thread)
+        synchronized (this) {
+            if (atomicLoad(_closed) || !atomicLoad(_inputConnected))
+                return;
+            while (data.length) {
+                DWORD written = 0;
+                if (!WriteFile(_input, data.ptr, cast(DWORD)data.length, &written, null) || !written)
+                    break;
+                data = data[written .. $];
+            }
+        }
+    }
+
+    /// the debugger owns the console: not resized
+    void resize(short cols, short rows) {
+    }
+
+    /// true while the debugger's console is connected
+    @property bool running() {
+        import core.atomic : atomicLoad;
+        return !atomicLoad(_closed) && atomicLoad(_inputConnected) && !atomicLoad(_outputEnded);
+    }
+
+    /// closes the pipes; the reader thread is stopped first if it still waits for the debugger or reads
+    void close() {
+        import core.atomic : cas;
+        import core.time : msecs;
+        if (!cas(&_closed, false, true))
+            return;
+        Thread reader;
+        synchronized (this)
+            reader = _reader;
+        if (reader) {
+            HMODULE k32 = GetModuleHandleA("kernel32.dll");
+            auto cancel = k32 ? cast(PFN_CancelSynchronousIo)GetProcAddress(k32, "CancelSynchronousIo") : null;
+            // the reader may enter a blocking call after a cancel: repeat until it has ended
+            for (int i = 0; i < 200 && reader.isRunning; i++) {
+                HANDLE thread;
+                synchronized (this)
+                    thread = _readerThread;
+                if (thread && cancel)
+                    cancel(thread);
+                Thread.sleep(10.msecs);
+            }
+            if (reader.isRunning) {
+                // it may still use the handles: leave them
+                Log.w("pseudo console pipes: the reader thread doesn't end");
+                return;
+            }
+        }
+        closeHandles();
+    }
+
+    private void readerProc() {
+        import core.atomic : atomicLoad, atomicStore;
+        HANDLE self;
+        if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self, 0, FALSE,
+                DUPLICATE_SAME_ACCESS)) {
+            synchronized (this)
+                _readerThread = self;
+        }
+        scope(exit) atomicStore(_outputEnded, true);
+        // the debugger opens the input pipe first, then the output pipe
+        if (atomicLoad(_closed) || !connect(_output) || atomicLoad(_closed) || !connect(_input))
+            return;
+        atomicStore(_inputConnected, true);
+        char[4096] buf;
+        for (;;) {
+            DWORD n = 0;
+            if (!ReadFile(_output, buf.ptr, cast(DWORD)buf.length, &n, null) || n == 0)
+                break; // the console is closed, or close() cancelled the read
+            if (_onOutput && !atomicLoad(_closed))
+                _onOutput(buf[0 .. n].idup);
+        }
+    }
+
+    /// waits for the debugger to open the pipe; ERROR_NO_DATA: it has already closed it, the data can still be read
+    private static bool connect(HANDLE pipe) {
+        if (ConnectNamedPipe(pipe, null))
+            return true;
+        DWORD err = GetLastError();
+        return err == ERROR_PIPE_CONNECTED_ || err == ERROR_NO_DATA_;
+    }
+
+    private void closeHandles() {
+        synchronized (this) {
+            if (_input != INVALID_HANDLE_VALUE) {
+                CloseHandle(_input);
+                _input = INVALID_HANDLE_VALUE;
+            }
+            if (_output != INVALID_HANDLE_VALUE) {
+                CloseHandle(_output);
+                _output = INVALID_HANDLE_VALUE;
+            }
+            if (_readerThread) {
+                CloseHandle(_readerThread);
+                _readerThread = null;
+            }
         }
     }
 }

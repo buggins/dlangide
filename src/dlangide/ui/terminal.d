@@ -578,6 +578,8 @@ class TerminalWidget : WidgetGroup, OnScrollHandler {
     protected ScrollBar _verticalScrollBar;
     protected TerminalContent _content;
     protected TerminalDevice _device;
+    /// called on the UI thread when a debugger runs its program in this terminal (mago-mi, #508)
+    void delegate() onDebuggerConsoleOpened;
     this() {
         this(null);
     }
@@ -603,6 +605,16 @@ class TerminalWidget : WidgetGroup, OnScrollHandler {
                             write(data);
                             w.update(true);
                         }
+                    });
+                }
+            };
+            _device.onDebuggerConsoleOpened = delegate() {
+                import dlangui.platforms.common.platform;
+                Window w = window;
+                if (w) {
+                    w.executeInUiThread(delegate() {
+                        if (w.isChild(_this) && onDebuggerConsoleOpened)
+                            onDebuggerConsoleOpened();
                     });
                 }
             };
@@ -1235,11 +1247,14 @@ interface TerminalInputHandler {
 
 class TerminalDevice : Thread {
     Signal!TerminalInputHandler onBytesRead;
+    /// called on the debugger's thread when a debugger gets this terminal's pseudo console pipes (#508)
+    void delegate() onDebuggerConsoleOpened;
     version (Windows) {
         import core.sys.windows.windows;
         import ddebug.common.conpty;
-        /// the program run currently attached to this terminal: a pseudo console per run (#507)
-        private PseudoConsoleSession _session;
+        /// the program run currently attached to this terminal: a pseudo console per run (#507), or the pipes of
+        /// a pseudo console mago-mi created for the program it debugs (#508)
+        private TerminalConsole _session;
         private ConPtyHost _host;
         private short _cols = 80;
         private short _rows = 25;
@@ -1251,6 +1266,50 @@ class TerminalDevice : Thread {
             HANDLE startProcess(string[] args, string workingDir, out string error) {
                 return _device.startProcess(args, workingDir, error);
             }
+            string openDebuggerConsole(out string error) {
+                return _device.openDebuggerConsole(error);
+            }
+        }
+
+        /// replaces the console shown in this terminal, closes the old one; false (and the new one is closed) if
+        /// the terminal is closed
+        private bool setSession(TerminalConsole session) {
+            TerminalConsole old;
+            bool accepted;
+            synchronized (this) {
+                accepted = !closed;
+                if (accepted) {
+                    old = _session;
+                    _session = session;
+                }
+            }
+            if (!accepted)
+                session.close();
+            if (old)
+                old.close();
+            return accepted;
+        }
+
+        private string openDebuggerConsole(out string error) {
+            if (closed) {
+                error = "terminal is closed";
+                return null;
+            }
+            PseudoConsolePipes pipes = new PseudoConsolePipes(delegate(string data) {
+                if (!closed && onBytesRead.assigned)
+                    onBytesRead(data);
+            });
+            string spec = pipes.open(_cols, _rows, error);
+            if (spec.length == 0)
+                return null;
+            // the terminal can be closed on the UI thread meanwhile
+            if (!setSession(pipes)) {
+                error = "terminal is closed";
+                return null;
+            }
+            if (onDebuggerConsoleOpened)
+                onDebuggerConsoleOpened();
+            return spec;
         }
 
         private HANDLE startProcess(string[] args, string workingDir, out string error) {
@@ -1258,17 +1317,14 @@ class TerminalDevice : Thread {
                 error = "terminal is closed";
                 return null;
             }
-            PseudoConsoleSession old;
             PseudoConsoleSession session = new PseudoConsoleSession(delegate(string data) {
                 if (!closed && onBytesRead.assigned)
                     onBytesRead(data);
             });
-            synchronized (this) {
-                old = _session;
-                _session = session;
+            if (!setSession(session)) {
+                error = "terminal is closed";
+                return null;
             }
-            if (old)
-                old.close();
             return session.start(args, workingDir, _cols, _rows, error);
         }
     } else {
@@ -1303,7 +1359,7 @@ class TerminalDevice : Thread {
                 return;
             _cols = cast(short)cols;
             _rows = cast(short)rows;
-            PseudoConsoleSession session;
+            TerminalConsole session;
             synchronized (this)
                 session = _session;
             if (session)
@@ -1342,7 +1398,7 @@ class TerminalDevice : Thread {
         if (closed || !started)
             return false;
         version (Windows) {
-            PseudoConsoleSession session;
+            TerminalConsole session;
             synchronized (this)
                 session = _session;
             if (!session || !session.running)
@@ -1365,7 +1421,7 @@ class TerminalDevice : Thread {
             return;
         version (Windows) {
             unregisterPseudoConsoleHost(_name);
-            PseudoConsoleSession session;
+            TerminalConsole session;
             synchronized (this) {
                 session = _session;
                 _session = null;

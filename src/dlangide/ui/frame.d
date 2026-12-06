@@ -307,10 +307,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         string workingDirectory = project.workingDirectory;
         string tty = _logPanel.terminalDeviceName;
         version(Windows) {
-            import ddebug.common.conpty : isPseudoConsoleDevice;
-            // mago-mi can't run the program in the terminal's pseudo console yet (#508): it gets a console window,
-            // also when there is no internal terminal (no pseudo console before Windows 10 1809)
-            if (program.isMagoDebugger && (project.runInExternalConsole || tty.empty || isPseudoConsoleDevice(tty)))
+            // mago-mi runs the program in the terminal's pseudo console if it supports it (GDBInterface asks it,
+            // #508), else in a console window; without an internal terminal (no pseudo console before Windows 10
+            // 1809) the program gets a console window
+            if (program.isMagoDebugger && (project.runInExternalConsole || tty.empty))
                 tty = "external-console";
             else if (project.runInExternalConsole)
                 tty = null; // a console program started by the IDE gets its own console window
@@ -329,7 +329,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         if (!tty.empty) {
             Log.d("Terminal window device name: ", tty);
             program.setTerminalTty(tty);
-            if (tty != "external-console")
+            // with mago-mi, the Output panel activates the terminal when mago-mi uses it (#508)
+            if (tty != "external-console" && !program.isMagoDebugger)
                 _logPanel.activateTerminalTab(true);
         } else
             program.setTerminalExecutable(externalConsoleExecutable);

@@ -182,6 +182,31 @@ private string withoutSpaces(string type) {
     return type.replace(" ", "");
 }
 
+/// true if the result of `-list-features` (`features=[...]`) lists the feature
+bool hasMIFeature(MIValue params, string feature) {
+    if (!params)
+        return false;
+    MIValue features = params["features"];
+    if (!features || !features.isList)
+        return false;
+    for (int i = 0; i < features.length; i++)
+        if (features.getString(i) == feature)
+            return true;
+    return false;
+}
+
+unittest {
+    MIValue magoFeatures = parseMI(`features=["frozen - varobjs","pending - breakpoints","thread-info","pseudo-console"]`);
+    assert(hasMIFeature(magoFeatures, "pseudo-console"));
+    assert(hasMIFeature(magoFeatures, "thread-info"));
+    assert(!hasMIFeature(magoFeatures, "pseudo"));
+    // an older mago-mi
+    assert(!hasMIFeature(parseMI(`features=["frozen - varobjs","pending - breakpoints","thread-info"]`), "pseudo-console"));
+    assert(!hasMIFeature(parseMI(`features=[]`), "pseudo-console"));
+    assert(!hasMIFeature(parseMI(`msg="unknown command"`), "pseudo-console"));
+    assert(!hasMIFeature(null, "pseudo-console"));
+}
+
 /**
     true if variable objects report no children for compound values (structs, classes, non-empty arrays): a mago-mi
     from before variable objects with children (#639). Locals with the same name (ids with `#`) have no variable
