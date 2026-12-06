@@ -162,6 +162,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         executeInUiThread(delegate() {
                 Log.d("onProgramExecutionStatus process: ", process.executableFile, " status: ", status, " exitCode: ", exitCode);
                 _execution = null;
+                requestActionsUpdate(); // Stop disabled, Run and Debug enabled again (#647)
                 // TODO: update state
                 switch(status) {
                     case ExecutionStatus.Error:
@@ -232,6 +233,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 break;
         }
         _statusLine.setBackgroundOperationStatus(null, null);
+        requestActionsUpdate(); // Stop disabled, Run and Debug enabled again (#647)
     }
 
     DebuggerUIHandler _debugHandler;

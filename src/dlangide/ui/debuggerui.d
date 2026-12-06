@@ -123,6 +123,9 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     void onDebugState(DebuggingState state, StateChangeReason reason, DebugFrame location, Breakpoint bp) {
         Log.d("onDebugState: ", state, " reason=", reason);
         _state = state;
+        // the toolbar asks for the action states (Continue, steps, Stop) only when an update is requested (#647);
+        // window.update() handles the request: below, or after this UI thread event for stopped
+        _ide.requestActionsUpdate();
         if (state == DebuggingState.stopped) {
             _ide.logPanel.logLine(trMsg("MSG_PROGRAM_STOPPED"));
             _ide.statusLine.setStatusText(trMsg("MSG_STATUS_STOPPED"));
