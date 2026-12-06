@@ -320,13 +320,16 @@ class PseudoConsolePipes : TerminalConsole {
     private Thread _reader;
     private HANDLE _readerThread; // for close() to cancel a blocking connect or read
     private void delegate(string data) _onOutput;
+    private void delegate() _onConnected;
     private shared bool _inputConnected;
     private shared bool _outputEnded;
     private shared bool _closed;
 
-    /// output callback is called from the reader thread
-    this(void delegate(string data) onOutput) {
+    /// both callbacks are called from the reader thread; onConnected once the debugger has opened both pipes: mago-mi
+    /// with an agent that has no pseudo consoles never opens them, the program gets a console window then
+    this(void delegate(string data) onOutput, void delegate() onConnected = null) {
         _onOutput = onOutput;
+        _onConnected = onConnected;
     }
 
     /// creates the pipes; returns "COLSxROWS;INPUT-PIPE;OUTPUT-PIPE", or null with an error message
@@ -425,6 +428,14 @@ class PseudoConsolePipes : TerminalConsole {
         if (atomicLoad(_closed) || !connect(_output) || atomicLoad(_closed) || !connect(_input))
             return;
         atomicStore(_inputConnected, true);
+        if (_onConnected && !atomicLoad(_closed)) {
+            try {
+                _onConnected();
+            } catch (Exception e) {
+                // the output must still be read, or the program blocks when the pipe buffer is full
+                Log.e("pseudo console pipes: connect callback failed: ", e.msg);
+            }
+        }
         char[4096] buf;
         for (;;) {
             DWORD n = 0;
