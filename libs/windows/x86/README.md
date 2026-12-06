@@ -4,7 +4,7 @@ The 32-bit counterpart of [`../x86_64`](../x86_64/README.md), copied next to `dl
 
 | File | What | Source | License |
 | --- | --- | --- | --- |
-| `mago-mi.exe` | mago debugger with the GDB/MI front end, 32-bit | [rainers/mago](https://github.com/rainers/mago) master 11ccc70 + branch [`mago-mi-var-children`](https://github.com/buggins/mago/tree/mago-mi-var-children) of buggins/mago (variable objects with children and commands for watch expressions, [rainers/mago#42](https://github.com/rainers/mago/pull/42), not merged yet) | Apache 2.0, `mago-LICENSE.txt`, `mago-NOTICE.txt`; udis86 (linked in): BSD, `udis86-LICENSE.txt` |
+| `mago-mi.exe` | mago debugger with the GDB/MI front end, 32-bit | [rainers/mago](https://github.com/rainers/mago) master 11ccc70 + two branches of buggins/mago, not merged yet: [`mago-mi-var-children`](https://github.com/buggins/mago/tree/mago-mi-var-children) (variable objects with children and commands for watch expressions, [rainers/mago#42](https://github.com/rainers/mago/pull/42)) and [`mago-mi-run-state`](https://github.com/buggins/mago/tree/mago-mi-run-state) (running state and `^running` before the program runs, [rainers/mago#43](https://github.com/rainers/mago/pull/43)) | Apache 2.0, `mago-LICENSE.txt`, `mago-NOTICE.txt`; udis86 (linked in): BSD, `udis86-LICENSE.txt` |
 | `MagoRemote.exe` | 64-bit agent: the 32-bit mago-mi debugs 64-bit programs through it | same build, x64 | same |
 | `msdia140.dll` | Microsoft Debug Interface Access (DIA) 14.51.36256.0, x86: reads PDB debug info | Visual Studio 2026, `DIA SDK\bin` | Microsoft distributable code ([Visual Studio 2026 redistribution list](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution)) |
 

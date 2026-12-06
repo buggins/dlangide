@@ -4,7 +4,7 @@ DlangIDE uses `mago-mi.exe` on Windows to debug D programs: it speaks the GDB/MI
 
 | File | What | Source | License |
 | --- | --- | --- | --- |
-| `mago-mi.exe` | mago debugger with the GDB/MI front end, 64-bit | [rainers/mago](https://github.com/rainers/mago) master 11ccc70 + branch [`mago-mi-var-children`](https://github.com/buggins/mago/tree/mago-mi-var-children) of buggins/mago (variable objects with children and commands for watch expressions, [rainers/mago#42](https://github.com/rainers/mago/pull/42), not merged yet) | Apache 2.0, `mago-LICENSE.txt`, `mago-NOTICE.txt` |
+| `mago-mi.exe` | mago debugger with the GDB/MI front end, 64-bit | [rainers/mago](https://github.com/rainers/mago) master 11ccc70 + two branches of buggins/mago, not merged yet: [`mago-mi-var-children`](https://github.com/buggins/mago/tree/mago-mi-var-children) (variable objects with children and commands for watch expressions, [rainers/mago#42](https://github.com/rainers/mago/pull/42)) and [`mago-mi-run-state`](https://github.com/buggins/mago/tree/mago-mi-run-state) (running state and `^running` before the program runs, [rainers/mago#43](https://github.com/rainers/mago/pull/43)) | Apache 2.0, `mago-LICENSE.txt`, `mago-NOTICE.txt` |
 | `udis86.dll` | x86/x64 disassembler used by mago | same build | BSD, `udis86-LICENSE.txt` |
 | `msdia140.dll` | Microsoft Debug Interface Access (DIA) 14.51.36256.0, x64: reads PDB debug info | Visual Studio 2026, `DIA SDK\bin\amd64` | Microsoft distributable code ([Visual Studio 2026 redistribution list](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution)) |
 
