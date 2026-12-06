@@ -797,17 +797,398 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 if (_currentState) {
                     if (DebugThread currentThread = _currentState.findThread(_threadId)) {
                         if (currentThread.length > 0) {
-                            if (_frameId > currentThread.length)
+                            if (_frameId >= currentThread.length)
                                 _frameId = 0;
-                            if (_frameId < currentThread.length)
-                                currentThread[_frameId].locals = variables;
+                            currentThread[_frameId].locals = variables;
                             Log.d("Setting variables for current thread top frame");
+                            resetVariableObjects(variables);
                             _callback.onDebugContextInfo(_currentState.clone(), _threadId, _frameId);
+                            // then their types and numbers of children, from variable objects; mago-mi reports no
+                            // children (#639), and each -var-create takes it about 0.1 s: none for it
+                            if (!isMagoDebugger) {
+                                ulong generation = variables.generation;
+                                createVariableObjects(_threadId, _frameId, variables, delegate() {
+                                    if (generation != _varGeneration)
+                                        return;
+                                    DebugVariable[] copies;
+                                    foreach (v; variables.variables)
+                                        copies ~= new DebugVariable(v);
+                                    _callback.onVariableInfo(generation, copies);
+                                });
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    // Variables as a tree (#637): a GDB/MI variable object for each local of the frame shown, created when its
+    // variables are listed (the previous ones are deleted); their children get variable objects when requested.
+
+    /// the most children listed for a variable; more are shown as one "..." item
+    enum MAX_VARIABLE_CHILDREN = 1000;
+    /// children whose full values are read (one command each, at every stop while expanded); the others show `{...}`
+    enum MAX_EVALUATED_CHILDREN = 100;
+
+    private static struct VarObjInfo {
+        string varObj; // the variable object's name in GDB
+        string expr;   // a D expression for its value, null if there is none (base class parts)
+        string type;
+    }
+    /// variable objects of the current variables, by `DebugVariable.id`
+    private VarObjInfo[string] _varObjects;
+    /// variable objects created with -var-create: deleting them deletes their children
+    private string[] _rootVarObjects;
+    /// increased when the variables are replaced: children requests for older ones are not answered
+    private ulong _varGeneration;
+
+    /// deletes the variable objects of the previous variables, starts a new generation for `variables` and sets
+    /// their ids
+    private void resetVariableObjects(DebugVariableList variables) {
+        foreach (name; _rootVarObjects)
+            submitRequest("-var-delete " ~ name);
+        _rootVarObjects = null;
+        _varObjects = null;
+        _varGeneration++;
+        variables.generation = _varGeneration;
+        bool[string] ids;
+        foreach (v; variables.variables) {
+            v.numChildren = -1; // known from its variable object
+            // the same name twice: locals of two scopes, e.g. two foreach loops, in a build without lexical blocks
+            v.id = v.name;
+            for (int n = 2; v.id in ids; n++)
+                v.id = v.name ~ "#" ~ to!string(n);
+            ids[v.id] = true;
+        }
+    }
+
+    /// creates variable objects for the locals of a frame (after `resetVariableObjects`): sets their types and
+    /// numbers of children, then calls `done`
+    private void createVariableObjects(ulong threadId, int frameId, DebugVariableList variables, void delegate() done) {
+        size_t pending = variables.variables.length;
+        if (!pending) {
+            done();
+            return;
+        }
+        bool[string] duplicates = duplicateNames(variables.variables);
+        foreach (v; variables.variables) {
+            if (v.name in duplicates) {
+                // -var-create finds one of them by name, maybe the other one: shown without type and children
+                v.numChildren = 0;
+                pending--;
+                continue;
+            }
+            submitRequest(new VarCreateRequest(threadId, frameId, v, delegate() {
+                if (--pending == 0)
+                    done();
+            }));
+        }
+        if (!pending)
+            done();
+    }
+
+    /// the number of children shown for a variable object: strings are shown as text
+    private static int shownChildCount(string type, int numChild) {
+        return isDStringType(type) ? 0 : numChild;
+    }
+
+    /// `-var-create` for a local of the frame
+    class VarCreateRequest : GDBRequest {
+        private DebugVariable _var;
+        private void delegate() _done;
+        private ulong _generation;
+        this(ulong threadId, int frameId, DebugVariable var, void delegate() done) {
+            _var = var;
+            _done = done;
+            _generation = _varGeneration;
+            command = "-var-create" ~ threadFrameParams(threadId, frameId) ~ " - * " ~ quoteMIExpr(var.name);
+        }
+        override void onResult() {
+            MIVarObj obj = parseVarObj(params);
+            if (obj.name.length) {
+                if (_generation == _varGeneration) {
+                    _rootVarObjects ~= obj.name;
+                    _varObjects[_var.id] = VarObjInfo(obj.name, _var.name, obj.type);
+                    _var.numChildren = shownChildCount(obj.type, obj.numChild);
+                    if (_var.type.empty)
+                        _var.type = obj.type;
+                } else {
+                    submitRequest("-var-delete " ~ obj.name);
+                }
+            }
+            if (_var.numChildren < 0)
+                _var.numChildren = 0;
+            _done();
+        }
+        override void onError() {
+            _var.numChildren = 0;
+            _done();
+        }
+        override void onOtherResult() { onError(); }
+    }
+
+    /// request the children of a variable (#637)
+    void requestVariableChildren(ulong threadId, int frame, ulong generation, string id) {
+        if (generation != _varGeneration)
+            return; // the variables were replaced: the requester has newer ones
+        VarObjInfo* p = id in _varObjects;
+        if (!p) {
+            _callback.onVariableChildren(generation, id, null);
+            return;
+        }
+        VarObjInfo info = *p;
+        if (isDDynamicArrayType(info.type))
+            submitRequest(new ArrayLengthRequest(threadId, frame, id, info));
+        else
+            submitRequest(new VarListChildrenRequest(threadId, frame, id, info.varObj, info.expr, false));
+    }
+
+    /// `-var-list-children` of a variable: the children get variable objects, compound values are read with
+    /// `-data-evaluate-expression` (GDB lists them as "{...}"), then the children are sent
+    class VarListChildrenRequest : GDBRequest {
+        private ulong _threadId;
+        private int _frameId;
+        private ulong _generation;
+        private string _id;
+        private string _expr;
+        private bool _elements;
+        /// true if the array has more elements than listed (a dynamic array's artificial array is shortened)
+        bool forceMore;
+        /// `elements`: the children are the elements of an array (artificial for a dynamic array)
+        this(ulong threadId, int frameId, string id, string varObj, string expr, bool elements) {
+            _threadId = threadId;
+            _frameId = frameId;
+            _generation = _varGeneration;
+            _id = id;
+            _expr = expr;
+            _elements = elements;
+            command = "-var-list-children --all-values " ~ varObj ~ " 0 " ~ to!string(MAX_VARIABLE_CHILDREN);
+        }
+        override void onResult() {
+            if (_generation != _varGeneration)
+                return;
+            DebugVariable[] children;
+            DebugVariable[] toEvaluate;
+            string[] exprs;
+            foreach (c; parseVarChildren(params)) {
+                auto v = new DebugVariable();
+                string expr;
+                if (_elements || isIndex(c.exp)) {
+                    v.name = "[" ~ c.exp ~ "]";
+                    v.id = _id ~ v.name;
+                    // GDB's D expressions index dynamic arrays of structs only through their pointer
+                    if (_expr)
+                        expr = operandExpr(_expr) ~ (_elements ? ".ptr[" : "[") ~ c.exp ~ "]";
+                } else {
+                    v.name = c.exp;
+                    v.id = _id ~ "." ~ c.exp;
+                    if (_expr && c.exp.startsWith("*"))
+                        expr = "*" ~ operandExpr(_expr);
+                    else if (_expr && isIdentifier(c.exp))
+                        expr = operandExpr(_expr) ~ "." ~ c.exp;
+                }
+                v.type = c.type;
+                v.value = c.value;
+                v.numChildren = shownChildCount(c.type, c.numChild);
+                _varObjects[v.id] = VarObjInfo(c.name, expr, c.type);
+                children ~= v;
+                if (expr && toEvaluate.length < MAX_EVALUATED_CHILDREN && (c.value == "{...}" || isDStringType(c.type) || (c.numChild > 0 && c.value.startsWith("[")))) {
+                    toEvaluate ~= v;
+                    exprs ~= expr;
+                }
+            }
+            if (forceMore || (params && params.getInt("has_more"))) {
+                auto more = new DebugVariable();
+                more.name = "...";
+                more.id = _id ~ "[...]";
+                children ~= more;
+            }
+            ulong generation = _generation;
+            string id = _id;
+            size_t pending = toEvaluate.length;
+            if (!pending) {
+                _callback.onVariableChildren(generation, id, children);
+                return;
+            }
+            foreach (i, v; toEvaluate) {
+                submitRequest(new EvaluateValueRequest(_threadId, _frameId, exprs[i], v, delegate() {
+                    if (--pending == 0)
+                        _callback.onVariableChildren(generation, id, children);
+                }));
+            }
+        }
+        override void onError() {
+            if (_generation == _varGeneration)
+                _callback.onVariableChildren(_generation, _id, null);
+        }
+        override void onOtherResult() { onError(); }
+    }
+
+    /// `-data-evaluate-expression` for the value of a variable
+    class EvaluateValueRequest : GDBRequest {
+        private DebugVariable _var;
+        private void delegate() _done;
+        this(ulong threadId, int frameId, string expr, DebugVariable var, void delegate() done) {
+            _var = var;
+            _done = done;
+            command = "-data-evaluate-expression" ~ threadFrameParams(threadId, frameId) ~ " " ~ quoteMIExpr(expr);
+        }
+        override void onResult() {
+            string value = params ? params.getString("value") : null;
+            if (value.length)
+                _var.value = value;
+            _done();
+        }
+        override void onError() { _done(); }
+        override void onOtherResult() { _done(); }
+    }
+
+    /// the elements of a D dynamic array, which GDB shows as length and pointer: reads the length, then lists the
+    /// elements of an artificial array `*(ptr)@length` (created in C mode: GDB's D expressions have no `@`)
+    class ArrayLengthRequest : GDBRequest {
+        private ulong _threadId;
+        private int _frameId;
+        private ulong _generation;
+        private string _id;
+        private VarObjInfo _info;
+        this(ulong threadId, int frameId, string id, VarObjInfo info) {
+            _threadId = threadId;
+            _frameId = frameId;
+            _generation = _varGeneration;
+            _id = id;
+            _info = info;
+            command = "-var-list-children --all-values " ~ info.varObj;
+        }
+        override void onResult() {
+            if (_generation != _varGeneration)
+                return;
+            ulong length = 0;
+            foreach (c; parseVarChildren(params))
+                if (c.exp == "length")
+                    length = parseULong(c.value);
+            if (!length) {
+                _callback.onVariableChildren(_generation, _id, null);
+                return;
+            }
+            submitRequest(new ArrayPathRequest(_threadId, _frameId, _id, _info, length));
+        }
+        override void onError() {
+            if (_generation == _varGeneration)
+                _callback.onVariableChildren(_generation, _id, null);
+        }
+        override void onOtherResult() { onError(); }
+    }
+
+    /// the C expression of a dynamic array's variable object, for its artificial array
+    class ArrayPathRequest : GDBRequest {
+        private ulong _threadId;
+        private int _frameId;
+        private ulong _generation;
+        private string _id;
+        private VarObjInfo _info;
+        private ulong _length;
+        this(ulong threadId, int frameId, string id, VarObjInfo info, ulong length) {
+            _threadId = threadId;
+            _frameId = frameId;
+            _generation = _varGeneration;
+            _id = id;
+            _info = info;
+            _length = length;
+            command = "-var-info-path-expression " ~ info.varObj;
+        }
+        override void onResult() {
+            if (_generation != _varGeneration)
+                return;
+            string path = params ? params.getString("path_expr") : null;
+            if (path.empty) {
+                _callback.onVariableChildren(_generation, _id, null);
+                return;
+            }
+            ulong count = _length < MAX_VARIABLE_CHILDREN ? _length : MAX_VARIABLE_CHILDREN;
+            auto create = new ArrayCreateRequest(_threadId, _frameId, _id, _info.expr,
+                "*(" ~ path ~ ").ptr@" ~ to!string(count), count < _length);
+            if (_gdbLanguage)
+                submitInCLanguage(create);
+            else
+                submitRequest(new ShowLanguageRequest(create));
+        }
+        override void onError() {
+            if (_generation == _varGeneration)
+                _callback.onVariableChildren(_generation, _id, null);
+        }
+        override void onOtherResult() { onError(); }
+    }
+
+    /// GDB's language setting ("auto", "d"), read before the first switch to C, which is undone with it
+    private string _gdbLanguage;
+
+    /// submits a request between switching GDB's language to C and back
+    private void submitInCLanguage(GDBRequest request) {
+        submitRequest("-gdb-set language c");
+        submitRequest(request);
+        submitRequest("-gdb-set language " ~ _gdbLanguage);
+    }
+
+    /// reads GDB's language setting, then submits a request in C
+    class ShowLanguageRequest : GDBRequest {
+        private GDBRequest _request;
+        this(GDBRequest request) {
+            _request = request;
+            command = "-gdb-show language";
+        }
+        override void onResult() {
+            // "auto; currently d" or "d"
+            string value = params ? params.getString("value") : null;
+            _gdbLanguage = value.startsWith("auto") || value.empty ? "auto" : value;
+            submitInCLanguage(_request);
+        }
+        override void onError() {
+            _gdbLanguage = "auto";
+            submitInCLanguage(_request);
+        }
+        override void onOtherResult() { onError(); }
+    }
+
+    /// creates the artificial array of a dynamic array's elements, then lists them
+    class ArrayCreateRequest : GDBRequest {
+        private ulong _threadId;
+        private int _frameId;
+        private ulong _generation;
+        private string _id;
+        private string _expr;
+        private bool _more;
+        this(ulong threadId, int frameId, string id, string expr, string arrayExpr, bool more) {
+            _threadId = threadId;
+            _frameId = frameId;
+            _generation = _varGeneration;
+            _id = id;
+            _expr = expr;
+            _more = more;
+            command = "-var-create" ~ threadFrameParams(threadId, frameId) ~ " - * " ~ quoteMIExpr(arrayExpr);
+        }
+        override void onResult() {
+            MIVarObj obj = parseVarObj(params);
+            if (_generation != _varGeneration) {
+                if (obj.name.length)
+                    submitRequest("-var-delete " ~ obj.name);
+                return;
+            }
+            if (obj.name.empty) {
+                _callback.onVariableChildren(_generation, _id, null);
+                return;
+            }
+            _rootVarObjects ~= obj.name;
+            auto list = new VarListChildrenRequest(_threadId, _frameId, _id, obj.name, _expr, true);
+            if (_more)
+                list.forceMore = true;
+            submitRequest(list);
+        }
+        override void onError() {
+            if (_generation == _varGeneration)
+                _callback.onVariableChildren(_generation, _id, null);
+        }
+        override void onOtherResult() { onError(); }
     }
 
     bool _firstIdle = true;
@@ -951,7 +1332,10 @@ struct GDBRequestList {
                 _pendingRequests[i] = _pendingRequests[i + 1];
             _pendingRequests[$ - 1] = null;
             _pendingRequests.length = _pendingRequests.length - 1;
+            _ready = _synchronousMode; // the next request waits for this one's prompt (#637)
             executeRequest(next);
+            if (!next.id)
+                _ready = true; // not sent (the debugger is gone): no prompt comes for it
         }
     }
 
@@ -980,6 +1364,143 @@ struct GDBRequestList {
         }
         return false;
     }
+}
+
+// requests are sent one at a time, in the order submitted: each waits for the prompt after the previous one (#637)
+unittest {
+    static class Target : TextCommandTarget {
+        string[] sent;
+        int nextId = 1;
+        int sendCommand(string text, int commandId = 0) {
+            sent ~= text;
+            return commandId ? commandId : nextId++;
+        }
+        int reserveCommandId() { return nextId++; }
+    }
+    auto target = new Target;
+    GDBRequestList list;
+    list.setTarget(target);
+    list.submit(new GDBRequest("a")); // not ready yet: waits
+    assert(target.sent.length == 0);
+    list.targetIsReady();
+    assert(target.sent == ["a"]);
+    list.submit(new GDBRequest("b"));
+    list.submit(new GDBRequest("c"));
+    assert(target.sent == ["a"]);
+    list.targetIsReady(); // the prompt after "a"
+    assert(target.sent == ["a", "b"]);
+    list.submit(new GDBRequest("d")); // after "c", which is pending
+    assert(target.sent == ["a", "b"]);
+    list.targetIsReady();
+    list.targetIsReady();
+    assert(target.sent == ["a", "b", "c", "d"]);
+    list.targetIsReady(); // nothing pending: the next request is sent at once
+    list.submit(new GDBRequest("e"));
+    assert(target.sent == ["a", "b", "c", "d", "e"]);
+    list.submit(new GDBRequest("f"), true); // an interrupt is not queued
+    assert(target.sent[$ - 1] == "f");
+}
+
+/// ` --thread T --frame F` for commands about a frame's variables (#637)
+string threadFrameParams(ulong threadId, int frameId) {
+    return " --thread " ~ to!string(threadId) ~ " --frame " ~ to!string(frameId);
+}
+
+/// an expression as an MI command argument: as is if it has only identifier characters, else as a C string
+string quoteMIExpr(string expr) {
+    bool plain = expr.length > 0;
+    foreach (char ch; expr)
+        if (!(ch == '_' || ch == '.' || (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')))
+            plain = false;
+    if (plain)
+        return expr;
+    char[] res = ['"'];
+    foreach (char ch; expr) {
+        if (ch == '"' || ch == '\\')
+            res ~= '\\';
+        res ~= ch;
+    }
+    res ~= '"';
+    return res.idup;
+}
+
+/// true for a child expression that is an array index ("0", "12")
+bool isIndex(string exp) {
+    if (exp.empty)
+        return false;
+    foreach (char ch; exp)
+        if (ch < '0' || ch > '9')
+            return false;
+    return true;
+}
+
+/// true for a field name; GDB's children can also be base class parts ("object.Object") and pointer targets ("*p")
+bool isIdentifier(string exp) {
+    if (exp.empty || (exp[0] >= '0' && exp[0] <= '9'))
+        return false;
+    foreach (char ch; exp)
+        if (!(ch == '_' || (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch >= 0x80))
+            return false;
+    return true;
+}
+
+/// an expression as the operand of `.`, `[]` or `*`: as is if it is a path of names and indexes ("r.topLeft",
+/// "a.ptr[2]"), else in parentheses; GDB's D parser rejects some field names after parentheses ("(shape).name")
+string operandExpr(string expr) {
+    foreach (char ch; expr)
+        if (!(ch == '_' || ch == '.' || ch == '[' || ch == ']' || (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z')
+                || (ch >= 'A' && ch <= 'Z') || ch >= 0x80))
+            return "(" ~ expr ~ ")";
+    return expr;
+}
+
+/// the number at the start of a value ("3"), 0 if there is none
+/// the decimal number at the start of `value`; `ulong.max` if it doesn't fit (a garbage array length: "too many")
+ulong parseULong(string value) {
+    ulong res = 0;
+    foreach (char ch; value) {
+        if (ch < '0' || ch > '9')
+            break;
+        uint digit = ch - '0';
+        if (res > (ulong.max - digit) / 10)
+            return ulong.max;
+        res = res * 10 + digit;
+    }
+    return res;
+}
+
+/// names that occur more than once in `vars`
+bool[string] duplicateNames(DebugVariable[] vars) {
+    bool[string] seen, res;
+    foreach (v; vars) {
+        if (v.name in seen)
+            res[v.name] = true;
+        seen[v.name] = true;
+    }
+    return res;
+}
+
+unittest {
+    assert(threadFrameParams(2, 1) == " --thread 2 --frame 1");
+    assert(quoteMIExpr("counter") == "counter" && quoteMIExpr("p.x") == "p.x");
+    assert(quoteMIExpr("*(arr).ptr@3") == `"*(arr).ptr@3"`);
+    assert(quoteMIExpr(`a "b" \ c`) == `"a \"b\" \\ c"`);
+    assert(quoteMIExpr("") == `""`);
+    assert(isIndex("0") && isIndex("12") && !isIndex("") && !isIndex("x1") && !isIndex("-1"));
+    assert(isIdentifier("topLeft") && isIdentifier("_x1") && !isIdentifier("object.Object") && !isIdentifier("*ip"));
+    assert(!isIdentifier("") && !isIdentifier("1x"));
+    assert(operandExpr("shape") == "shape" && operandExpr("r.topLeft") == "r.topLeft" && operandExpr("a.ptr[2]") == "a.ptr[2]");
+    assert(operandExpr("*ip") == "(*ip)" && operandExpr("a + b") == "(a + b)");
+    assert(parseULong("3") == 3 && parseULong("1000000") == 1_000_000 && parseULong("") == 0 && parseULong("x") == 0);
+    assert(parseULong("18446744073709551615") == ulong.max && parseULong("18446744073709551614") == ulong.max - 1);
+    assert(parseULong("18446744073709551616") == ulong.max && parseULong("100000000000000000003") == ulong.max);
+    DebugVariable named(string name) {
+        auto v = new DebugVariable();
+        v.name = name;
+        return v;
+    }
+    assert(duplicateNames([named("x"), named("i"), named("x"), named("x")]).keys == ["x"]);
+    assert(duplicateNames([named("x"), named("i")]).length == 0);
 }
 
 /// appends --thread parameter to command text if threadId != 0

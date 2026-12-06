@@ -178,6 +178,11 @@ class DebugVariable {
     string name;
     string type;
     string value;
+    /// identifies the variable in its frame (#637): the name of a local, then `.field` or `[index]` for children
+    string id;
+    /// number of children: 0 for a leaf, -1 if not known yet; the children are requested with
+    /// `Debugger.requestVariableChildren()`
+    int numChildren;
     DebugVariable[] children;
 
     this() {}
@@ -186,6 +191,8 @@ class DebugVariable {
         name = v.name;
         type = v.type;
         value = v.value;
+        id = v.id;
+        numChildren = v.numChildren;
         // deep copy of child vars
         foreach(item; v.children)
             children ~= new DebugVariable(item);
@@ -194,8 +201,11 @@ class DebugVariable {
 
 class DebugVariableList {
     DebugVariable[] variables;
+    /// the debugger's variable generation these variables belong to: children requests pass it back (#637)
+    ulong generation;
     this() {}
     this(DebugVariableList v) {
+        generation = v.generation;
         foreach(t; v.variables)
             variables ~= new DebugVariable(t);
     }
@@ -237,6 +247,9 @@ interface Debugger : ProgramExecution {
 
     /// request stack trace and local vars for thread and frame
     void requestDebugContextInfo(ulong threadId, int frame);
+    /// request the children of a variable (`DebugVariable.id`) of the variables of `generation` (#637); answered
+    /// with `DebuggerCallback.onVariableChildren()`, not at all if the generation is no longer current
+    void requestVariableChildren(ulong threadId, int frame, ulong generation, string id);
 }
 
 interface DebuggerCallback : ProgramExecutionStatusListener {
@@ -253,6 +266,11 @@ interface DebuggerCallback : ProgramExecutionStatusListener {
 
     /// send debug context (threads, stack frames, local vars...)
     void onDebugContextInfo(DebugThreadList info, ulong threadId, int frame);
+    /// the children of a variable requested with `Debugger.requestVariableChildren()`; empty if it has none or they
+    /// can't be read (#637)
+    void onVariableChildren(ulong generation, string id, DebugVariable[] children);
+    /// the locals sent with `onDebugContextInfo()` again, with their types and numbers of children (#637)
+    void onVariableInfo(ulong generation, DebugVariable[] variables);
 }
 
 enum ResponseCode : int {
@@ -347,6 +365,16 @@ class DebuggerProxy : Debugger, DebuggerCallback {
         _callbackDelegate( delegate() { _callback.onDebugContextInfo(info, threadId, frame); } );
     }
 
+    /// the children of a variable (#637)
+    void onVariableChildren(ulong generation, string id, DebugVariable[] children) {
+        _callbackDelegate( delegate() { _callback.onVariableChildren(generation, id, children); } );
+    }
+
+    /// the locals with their types and numbers of children (#637)
+    void onVariableInfo(ulong generation, DebugVariable[] variables) {
+        _callbackDelegate( delegate() { _callback.onVariableInfo(generation, variables); } );
+    }
+
     void onResponse(ResponseCode code, string msg) {
         _callbackDelegate( delegate() { _callback.onResponse(code, msg); } );
     }
@@ -404,6 +432,11 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     void requestDebugContextInfo(ulong threadId, int frame) {
         _debugger.postRequest(delegate() { _debugger.requestDebugContextInfo(threadId, frame); });
     }
+    /// request the children of a variable (#637)
+    void requestVariableChildren(ulong threadId, int frame, ulong generation, string id) {
+        _debugger.postRequest(delegate() { _debugger.requestVariableChildren(threadId, frame, generation, id); });
+    }
+
     /// update list of breakpoints
     void setBreakpoints(Breakpoint[] breakpoints) {
         Breakpoint[] cloned;
