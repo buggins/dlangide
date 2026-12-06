@@ -1247,7 +1247,7 @@ interface TerminalInputHandler {
 
 class TerminalDevice : Thread {
     Signal!TerminalInputHandler onBytesRead;
-    /// called on the debugger's thread when a debugger gets this terminal's pseudo console pipes (#508)
+    /// called on a pipe reader thread when a debugger has opened this terminal's pseudo console pipes (#508)
     void delegate() onDebuggerConsoleOpened;
     version (Windows) {
         import core.sys.windows.windows;
@@ -1295,9 +1295,18 @@ class TerminalDevice : Thread {
                 error = "terminal is closed";
                 return null;
             }
-            PseudoConsolePipes pipes = new PseudoConsolePipes(delegate(string data) {
+            PseudoConsolePipes pipes;
+            pipes = new PseudoConsolePipes(delegate(string data) {
                 if (!closed && onBytesRead.assigned)
                     onBytesRead(data);
+            }, delegate() {
+                // only now: mago-mi opens the pipes only if its agent supports pseudo consoles; not for pipes that a
+                // new run has replaced meanwhile
+                bool current;
+                synchronized (this)
+                    current = _session is pipes;
+                if (current && !closed && onDebuggerConsoleOpened)
+                    onDebuggerConsoleOpened();
             });
             string spec = pipes.open(_cols, _rows, error);
             if (spec.length == 0)
@@ -1307,8 +1316,6 @@ class TerminalDevice : Thread {
                 error = "terminal is closed";
                 return null;
             }
-            if (onDebuggerConsoleOpened)
-                onDebuggerConsoleOpened();
             return spec;
         }
 
