@@ -22,8 +22,8 @@ if (-not $Version) {
 # files of the build in bin/, and their source folder for licenses
 $libs = "libs/windows/$Arch"
 if ($Arch -eq "x86_64") {
-    $binFiles = @("dlangide.exe", "mago-mi.exe", "udis86.dll", "msdia140.dll")
-    $debugger = "This 64-bit package debugs 64-bit programs; 32-bit programs (DMD -m32)`r`nare not supported by the 64-bit mago-mi."
+    $binFiles = @("dlangide.exe", "mago-mi.exe", "MagoRemote.exe", "udis86.dll", "msdia140.dll")
+    $debugger = "This 64-bit package debugs 64-bit programs, under the MagoRemote.exe agent; 32-bit`r`nprograms (DMD -m32) are not supported by the 64-bit mago-mi."
     $machine = 0x8664
 } else {
     $binFiles = @("dlangide.exe", "mago-mi.exe", "MagoRemote.exe", "msdia140.dll")
@@ -138,8 +138,7 @@ foreach ($g in $groups) {
 [void]$tp.Append("  Phobos includes zlib by Jean-loup Gailly and Mark Adler (zlib license).$nl")
 [void]$tp.Append("- Microsoft C runtime (linked by the compiler): Visual Studio redistributable code$nl$nl")
 [void]$tp.Append("Shipped next to dlangide.exe$nl----------------------------$nl$nl")
-$magoFiles = "mago-mi.exe"
-if ($Arch -eq "x86") { $magoFiles = "mago-mi.exe, MagoRemote.exe" }
+$magoFiles = "mago-mi.exe, MagoRemote.exe"
 [void]$tp.Append("- $($magoFiles): mago debugger, Apache License 2.0 (mago-LICENSE.txt, mago-NOTICE.txt)$nl")
 [void]$tp.Append("  https://github.com/rainers/mago$nl")
 if ($Arch -eq "x86_64") {

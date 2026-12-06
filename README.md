@@ -104,7 +104,7 @@ To render fonts with FreeType instead, build the `freetype` configuration (`libf
 
     dub run dlangide --build=release -c freetype
 
-The 64-bit mago-mi debugger is included in `libs/windows/x86_64` and copied next to `dlangide.exe` by `dub build`. It debugs 64-bit programs built with `-g` by DMD or LDC; see [its README](libs/windows/x86_64/README.md).
+The 64-bit mago-mi debugger and its `MagoRemote.exe` agent are included in `libs/windows/x86_64` and copied next to `dlangide.exe` by `dub build`. It debugs 64-bit programs built with `-g` by DMD or LDC; see [its README](libs/windows/x86_64/README.md).
 
 
 Build tools
@@ -138,7 +138,7 @@ Debugger support
 ================
 
 * Linux and macOS: GDB
-* Windows: mago-mi, 64-bit ([libs/windows/x86_64](libs/windows/x86_64/README.md)), for 64-bit programs built by DMD or LDC
+* Windows: mago-mi with the `MagoRemote.exe` agent, 64-bit ([libs/windows/x86_64](libs/windows/x86_64/README.md)), for 64-bit programs built by DMD or LDC
 
 Set the debugger executable in Edit / Preferences / D / Debugger.
 
