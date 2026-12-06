@@ -172,9 +172,32 @@ MIVarObj[] parseVarChildren(MIValue params) {
     return res;
 }
 
+/// the type without spaces and without mago-mi's length suffix (`int[] {length=3}`)
 private string withoutSpaces(string type) {
     import std.array : replace;
+    import std.string : lastIndexOf;
+    ptrdiff_t suffix = type.lastIndexOf(" {length=");
+    if (suffix >= 0)
+        type = type[0 .. suffix];
     return type.replace(" ", "");
+}
+
+/**
+    true if variable objects report no children for compound values (structs, classes, non-empty arrays): a mago-mi
+    from before variable objects with children (#639). Locals with the same name (ids with `#`) have no variable
+    objects and are skipped.
+*/
+bool reportsNoChildren(DebugVariable[] vars) {
+    import std.string : indexOf;
+    foreach (v; vars) {
+        if (v.numChildren != 0 || v.id.indexOf('#') >= 0 || isDStringType(v.type))
+            continue;
+        string value = v.value;
+        // "{}" and "[]" have no children
+        if (value.length > 2 && (value[0] == '{' || value[0] == '['))
+            return true;
+    }
+    return false;
 }
 
 /// true for D string types (string, wstring, dstring, char arrays): shown as text, not as length and pointer
@@ -192,6 +215,35 @@ bool isDDynamicArrayType(string type) {
 unittest {
     assert(isDStringType("string") && isDStringType("dstring") && isDStringType("char []"));
     assert(isDStringType("immutable(char)[]") && isDStringType("const(wchar)[]"));
+    // mago-mi's types of dynamic arrays end with their length
+    assert(isDStringType("string {length=5}") && !isDDynamicArrayType("string {length=5}"));
+    assert(isDDynamicArrayType("int[] {length=3}") && !isDStringType("int[] {length=3}"));
+    assert(!isDDynamicArrayType("int[4]") && !isDDynamicArrayType("app.Point"));
+    // only a trailing length suffix is cut: GDB's anonymous structs keep their braces
+    assert(isDDynamicArrayType("struct {...} []") && !isDStringType("struct {...} []"));
+    assert(isDDynamicArrayType("struct {...} [] {length=2}"));
+}
+
+unittest {
+    DebugVariable v(string id, string value, string type, int numChildren) {
+        auto res = new DebugVariable();
+        res.id = id;
+        res.name = id;
+        res.value = value;
+        res.type = type;
+        res.numChildren = numChildren;
+        return res;
+    }
+    // a mago-mi with children support, or GDB
+    assert(!reportsNoChildren([v("p", "{x = 1, y = 2}", "P", 2), v("arr", "[1, 2]", "int[] {length=2}", 2)]));
+    // values without children
+    assert(!reportsNoChildren([v("e", "{}", "E", 0), v("a", "[]", "int[] {length=0}", 0), v("n", "3", "int", 0),
+        v("s", "\"hello\"", "string {length=5}", 0), v("s2", "[104, 105]", "char[]", 0), v("x#2", "{x = 1}", "", 0)]));
+    // children not known yet
+    assert(!reportsNoChildren([v("p", "{x = 1, y = 2}", "P", -1)]));
+    // an older mago-mi: compound values without children
+    assert(reportsNoChildren([v("n", "3", "int", 0), v("p", "{x = 1, y = 2}", "P", 0)]));
+    assert(reportsNoChildren([v("arr", "[10, 20, 30]", "int[]", 0)]));
     assert(!isDStringType("int []") && !isDStringType("char") && !isDStringType("char[4]") && !isDStringType("int[string]"));
     assert(isDDynamicArrayType("int []") && isDDynamicArrayType("t2.P[]") && isDDynamicArrayType("int[][]"));
     assert(!isDDynamicArrayType("string") && !isDDynamicArrayType("char []") && !isDDynamicArrayType("immutable(char)[]"));
