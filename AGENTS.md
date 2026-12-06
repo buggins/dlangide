@@ -289,7 +289,7 @@ It runs in the internal terminal on posix, or in an external terminal (`terminal
 ## Cross-platform notes
 
 - **Linux**: default SDL2 + OpenGL + FreeType backend, or `-c x11`. Internal terminal available. Debugging with gdb.
-- **Windows**: Win32 backend with Win32 GDI fonts; FreeType with `-c freetype` (`libfreetype-6.dll` is always copied to `bin` by dlangui's copyFiles). Programs run in the Output panel via ConPTY (#509) or an external console. Debugged programs too, if mago-mi lists the `pseudo-console` feature (mago creates the console on two named pipes of the terminal, `PseudoConsolePipes`, #508); with an older mago-mi they get a console window. Debugging with mago-mi (bundled, x86) or gdb. Old DMD OPTILINK issues mean `--arch=x86_mscoff` or `x86_64` is recommended.
+- **Windows**: Win32 backend with Win32 GDI fonts; FreeType with `-c freetype` (`libfreetype-6.dll` is always copied to `bin` by dlangui's copyFiles). Programs run in the Output panel via ConPTY (#509) or an external console. Debugged programs too, if mago-mi lists the `pseudo-console` feature (mago creates the console on two named pipes of the terminal, `PseudoConsolePipes`, #508); with an older mago-mi they get a console window. Debugging with mago-mi (bundled, x86_64 and x86, with the MagoRemote.exe agent) or gdb. Old DMD OPTILINK issues mean `--arch=x86_mscoff` or `x86_64` is recommended.
 - **macOS**: SDL2 backend (`brew install sdl2`). Debugging with gdb or lldb-mi. Untested recently (open issues #434, #435).
 - **Console** (`-c console`): runs in a text terminal with the console themes. Many features are limited.
 
