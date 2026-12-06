@@ -104,7 +104,7 @@ Dependencies (`dub.json`):
   - `EmbedStandardResources` (all platforms)
   - `freetype` configuration (#519): `USE_FREETYPE` on Windows. Until #519 it was set for every Windows build, but FreeType never loaded (dlangui #825, fixed by dlangui PR #826), so Windows always used Win32 GDI fonts.
   - Versions set in DlangIDE's recipe (top level or configuration) DO reach dlangui's compile, and dlangui's versions (`USE_OPENGL`, `USE_SDL`, ...) reach DlangIDE's. `dub describe` per-package `versions` shows only each recipe's own; use `dub describe --data=versions --data-list` or `dub build -v`.
-- Linux links `libz`. On Windows, `libs/windows/x86/mago-mi.exe` is copied next to the binary.
+- Linux links `libz`. On Windows, mago-mi with its `MagoRemote.exe` agent is copied next to the binary from `libs/windows/x86_64` or `libs/windows/x86` (by the architecture).
 
 **Building against a local dlangui checkout.** By default, changes in `../dlangui` are **not** used (the dlangui release from code.dlang.org is). To build against them, do one of the following:
 - Add `"dlangui": {"path": "../dlangui"}` to `dub.selections.json`. The file is gitignored, so this stays local.
@@ -159,7 +159,8 @@ windows/                 dlangide.ico + dlangide.res (exe icon, sourceFiles-wind
                          `dub run --single windows/makeicon.d`; package.ps1 + dlangide.iss: CI packaging (zip, Inno Setup installer)
 workspaces/              sample workspaces: sample1 (2 projects), tetris; rdmd test files
 tools/disowntty/         helper used to run debuggee in an external terminal (GDB on posix)
-libs/windows/x86/        mago-mi.exe (Windows debugger)
+libs/windows/x86_64/     mago-mi.exe + MagoRemote.exe (Windows debugger, 64-bit build; README with sources)
+libs/windows/x86/        mago-mi.exe + MagoRemote.exe (32-bit build)
 lib/win32/               old FreeImage.dll / SDL2.dll (legacy)
 *.dproj, *.sln, *.visualdproj   stale Mono-D / VisualD project files (the old root dlangide.iss was removed in #577)
 ```
