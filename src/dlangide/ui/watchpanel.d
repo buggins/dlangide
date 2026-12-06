@@ -190,6 +190,39 @@ class VariablesWindow : TreeGridWidget {
     }
 }
 
+/// the children requests on their way to the debugger: Locals and Autos show the same frame, and an item expanded in
+/// both is requested once (the reply goes to both)
+struct PendingChildrenRequests {
+    private ulong _generation;
+    private bool[string] _ids;
+    /// true if the request for `id` is to be sent: none is on its way in this generation
+    bool start(ulong generation, string id) {
+        if (generation != _generation) {
+            _generation = generation;
+            _ids = null;
+        }
+        if (id in _ids)
+            return false;
+        _ids[id] = true;
+        return true;
+    }
+    /// the reply arrived
+    void done(ulong generation, string id) {
+        if (generation == _generation)
+            _ids.remove(id);
+    }
+}
+
+unittest {
+    PendingChildrenRequests r;
+    assert(r.start(1, "p") && !r.start(1, "p") && r.start(1, "q"));
+    r.done(1, "p");
+    assert(r.start(1, "p"));
+    r.done(2, "q"); // another generation: no change
+    assert(!r.start(1, "q"));
+    assert(r.start(2, "q") && r.start(2, "p")); // a new generation: the old ones won't be answered
+}
+
 class WatchPanel : DockWindow {
 
     this(string id) {
@@ -275,13 +308,18 @@ class WatchPanel : DockWindow {
     /// called to request the children of a variable of the current frame (#637)
     void delegate(ulong threadId, int frame, ulong generation, string id) variableChildrenRequested;
 
+    protected PendingChildrenRequests _pendingRequests;
+
     protected void onChildrenRequested(ulong generation, string id) {
+        if (!_pendingRequests.start(generation, id))
+            return; // the other window requested it: the reply goes to both
         if (variableChildrenRequested)
             variableChildrenRequested(_currentThreadId, _currentFrame, generation, id);
     }
 
     /// the children of a variable (#637)
     void onVariableChildren(ulong generation, string id, DebugVariable[] children) {
+        _pendingRequests.done(generation, id);
         _locals.onVariableChildren(generation, id, children);
         _autos.onVariableChildren(generation, id, children);
     }

@@ -828,6 +828,8 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
 
     /// the most children listed for a variable; more are shown as one "..." item
     enum MAX_VARIABLE_CHILDREN = 1000;
+    /// children whose full values are read (one command each, at every stop while expanded); the others show `{...}`
+    enum MAX_EVALUATED_CHILDREN = 100;
 
     private static struct VarObjInfo {
         string varObj; // the variable object's name in GDB
@@ -853,7 +855,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         bool[string] ids;
         foreach (v; variables.variables) {
             v.numChildren = -1; // known from its variable object
-            // the same name twice: D locals can't shadow each other, but the list may still have one twice
+            // the same name twice: locals of two scopes, e.g. two foreach loops, in a build without lexical blocks
             v.id = v.name;
             for (int n = 2; v.id in ids; n++)
                 v.id = v.name ~ "#" ~ to!string(n);
@@ -869,9 +871,12 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             done();
             return;
         }
+        bool[string] duplicates = duplicateNames(variables.variables);
         foreach (v; variables.variables) {
-            if (v.id != v.name) {
-                pending--; // a second local with this name: -var-create would find the first one
+            if (v.name in duplicates) {
+                // -var-create finds one of them by name, maybe the other one: shown without type and children
+                v.numChildren = 0;
+                pending--;
                 continue;
             }
             submitRequest(new VarCreateRequest(threadId, frameId, v, delegate() {
@@ -988,7 +993,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 v.numChildren = shownChildCount(c.type, c.numChild);
                 _varObjects[v.id] = VarObjInfo(c.name, expr, c.type);
                 children ~= v;
-                if (expr && (c.value == "{...}" || isDStringType(c.type) || (c.numChild > 0 && c.value.startsWith("[")))) {
+                if (expr && toEvaluate.length < MAX_EVALUATED_CHILDREN && (c.value == "{...}" || isDStringType(c.type) || (c.numChild > 0 && c.value.startsWith("[")))) {
                     toEvaluate ~= v;
                     exprs ~= expr;
                 }
@@ -1450,12 +1455,27 @@ string operandExpr(string expr) {
 }
 
 /// the number at the start of a value ("3"), 0 if there is none
+/// the decimal number at the start of `value`; `ulong.max` if it doesn't fit (a garbage array length: "too many")
 ulong parseULong(string value) {
     ulong res = 0;
     foreach (char ch; value) {
         if (ch < '0' || ch > '9')
             break;
-        res = res * 10 + (ch - '0');
+        uint digit = ch - '0';
+        if (res > (ulong.max - digit) / 10)
+            return ulong.max;
+        res = res * 10 + digit;
+    }
+    return res;
+}
+
+/// names that occur more than once in `vars`
+bool[string] duplicateNames(DebugVariable[] vars) {
+    bool[string] seen, res;
+    foreach (v; vars) {
+        if (v.name in seen)
+            res[v.name] = true;
+        seen[v.name] = true;
     }
     return res;
 }
@@ -1472,6 +1492,15 @@ unittest {
     assert(operandExpr("shape") == "shape" && operandExpr("r.topLeft") == "r.topLeft" && operandExpr("a.ptr[2]") == "a.ptr[2]");
     assert(operandExpr("*ip") == "(*ip)" && operandExpr("a + b") == "(a + b)");
     assert(parseULong("3") == 3 && parseULong("1000000") == 1_000_000 && parseULong("") == 0 && parseULong("x") == 0);
+    assert(parseULong("18446744073709551615") == ulong.max && parseULong("18446744073709551614") == ulong.max - 1);
+    assert(parseULong("18446744073709551616") == ulong.max && parseULong("100000000000000000003") == ulong.max);
+    DebugVariable named(string name) {
+        auto v = new DebugVariable();
+        v.name = name;
+        return v;
+    }
+    assert(duplicateNames([named("x"), named("i"), named("x"), named("x")]).keys == ["x"]);
+    assert(duplicateNames([named("x"), named("i")]).length == 0);
 }
 
 /// appends --thread parameter to command text if threadId != 0
