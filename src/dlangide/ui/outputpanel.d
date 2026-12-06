@@ -373,6 +373,8 @@ class OutputPanel : DockWindow {
         static if (ENABLE_INTERNAL_TERMINAL) {
             _terminalWidget = new TerminalWidget("TERMINAL");
             _terminalWidget.layoutWidth(FILL_PARENT).layoutHeight(FILL_PARENT);
+            // mago-mi runs the debugged program in the terminal only if it supports pseudo consoles (#508)
+            _terminalWidget.onDebuggerConsoleOpened = delegate() { activateTerminalTab(true); };
             _tabs.addTab(_terminalWidget, "Output"d);
         }
         static if (ENABLE_INTERNAL_TERMINAL_TEST) {
