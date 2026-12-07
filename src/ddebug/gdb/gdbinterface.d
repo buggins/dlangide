@@ -901,6 +901,13 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                             // then their types and numbers of children, from variable objects (mago-mi: since #639;
                             // none after an older build reported no children: it would only make each stop slower)
                             ulong generation = variables.generation;
+                            ulong threadId = _threadId;
+                            int frameId = _frameId;
+                            // then the watch expressions in the same frame (#650)
+                            void evaluateWatches() {
+                                if (generation == _varGeneration)
+                                    createWatchObjects(threadId, frameId);
+                            }
                             if (!_noVariableChildren)
                                 createVariableObjects(_threadId, _frameId, variables, delegate() {
                                     if (isMagoDebugger && reportsNoChildren(variables.variables)) {
@@ -914,7 +921,10 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                                     foreach (v; variables.variables)
                                         copies ~= new DebugVariable(v);
                                     _callback.onVariableInfo(generation, copies);
+                                    evaluateWatches();
                                 });
+                            else
+                                evaluateWatches();
                         }
                     }
                 }
@@ -954,8 +964,11 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         _varGeneration++;
         variables.generation = _varGeneration;
         bool[string] ids;
+        bool[string] duplicates = duplicateNames(variables.variables);
         foreach (v; variables.variables) {
             v.numChildren = -1; // known from its variable object
+            // the debugger may find either of two locals with the same name (#650)
+            v.expr = v.name in duplicates ? null : v.name;
             // the same name twice: locals of two scopes, e.g. two foreach loops, in a build without lexical blocks
             v.id = v.name;
             for (int n = 2; v.id in ids; n++)
@@ -987,6 +1000,88 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         }
         if (!pending)
             done();
+    }
+
+    /// the watch expressions (#650)
+    private string[] _watchExpressions;
+    /// the watch expressions (#650): evaluated in the frame of each context sent
+    void setWatchExpressions(string[] expressions) {
+        _watchExpressions = expressions;
+    }
+
+    /// creates variable objects for the watch expressions in a frame (after the locals' ones, same generation) and
+    /// sends their values (#650)
+    private void createWatchObjects(ulong threadId, int frameId) {
+        if (!_watchExpressions.length)
+            return;
+        ulong generation = _varGeneration;
+        DebugVariable[] values;
+        foreach (expr; _watchExpressions) {
+            auto v = new DebugVariable();
+            v.name = expr;
+            v.id = watchExpressionId(expr);
+            values ~= v;
+        }
+        size_t pending = values.length;
+        foreach (v; values) {
+            submitRequest(new WatchCreateRequest(threadId, frameId, v, delegate() {
+                if (--pending == 0 && generation == _varGeneration) {
+                    DebugVariable[] copies;
+                    foreach (value; values)
+                        copies ~= new DebugVariable(value);
+                    _callback.onWatchValues(generation, copies);
+                }
+            }));
+        }
+    }
+
+    /// `-var-create` for a watch expression (#650): its value, type and number of children; GDB's compound values
+    /// are read with `-data-evaluate-expression`, as for children
+    class WatchCreateRequest : GDBRequest {
+        private ulong _threadId;
+        private int _frameId;
+        private DebugVariable _var;
+        private void delegate() _done;
+        private ulong _generation;
+        this(ulong threadId, int frameId, DebugVariable var, void delegate() done) {
+            _threadId = threadId;
+            _frameId = frameId;
+            _var = var;
+            _done = done;
+            _generation = _varGeneration;
+            command = "-var-create" ~ threadFrameParams(threadId, frameId) ~ " - * " ~ quoteMIExpr(var.name);
+        }
+        override void onResult() {
+            MIVarObj obj = parseVarObj(params);
+            if (!obj.name.length) {
+                onError();
+                return;
+            }
+            if (_generation != _varGeneration) {
+                submitRequest("-var-delete " ~ obj.name);
+                _done();
+                return;
+            }
+            _rootVarObjects ~= obj.name; // deleted with the locals' ones
+            _varObjects[_var.id] = VarObjInfo(obj.name, _var.name, obj.type);
+            _var.value = obj.value;
+            _var.type = obj.type;
+            _var.numChildren = shownChildCount(obj.type, obj.numChild);
+            // mago-mi's values are complete (#639)
+            if (!isMagoDebugger && (obj.value == "{...}" || isDStringType(obj.type)
+                    || (obj.numChild > 0 && obj.value.startsWith("["))))
+                submitRequest(new EvaluateValueRequest(_threadId, _frameId, _var.name, _var, _done));
+            else
+                _done();
+        }
+        override void onError() {
+            // e.g. a name that isn't visible in this frame
+            string msg = params ? params.getString("msg") : null;
+            _var.value = msg.length ? "<" ~ msg ~ ">" : "<cannot evaluate>";
+            _var.numChildren = 0;
+            _done();
+        }
+        override void onOtherResult() { onError(); }
     }
 
     /// the number of children shown for a variable object: strings are shown as text
@@ -1094,6 +1189,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 v.type = c.type;
                 v.value = c.value;
                 v.numChildren = shownChildCount(c.type, c.numChild);
+                v.expr = expr;
                 _varObjects[v.id] = VarObjInfo(c.name, expr, c.type);
                 children ~= v;
                 // mago-mi's values are complete (#639)

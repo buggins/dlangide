@@ -3,8 +3,9 @@ module dlangide.ui.watchpanel;
 import dlangui;
 
 import std.string : format, indexOf;
-import std.utf : toUTF32;
+import std.utf : toUTF32, toUTF8;
 import ddebug.common.debugger;
+import dlangide.ui.commands;
 
 /// the suffix of the id of the placeholder child shown while a variable's children are requested (#637)
 enum LOADING_ITEM_ID_SUFFIX = "\n...";
@@ -155,6 +156,7 @@ class VariablesWindow : TreeGridWidget {
             else
                 _expandedIds.remove(item.id);
         };
+        initPopupMenu();
     }
 
     protected void requestChildren(string id) {
@@ -193,13 +195,53 @@ class VariablesWindow : TreeGridWidget {
     */
     void setFrame(DebugFrame frame, string place = null) {
         DebugVariable[] vars = frame && frame.locals ? frame.locals.variables : null;
-        ulong generation = frame && frame.locals ? frame.locals.generation : 0;
+        startFrame(frame && frame.locals ? frame.locals.generation : 0, place);
+        update(items, vars, true);
+    }
+
+    /// the variables of another generation and place will be shown: replies to older requests don't match
+    protected void startFrame(ulong generation, string place) {
         if (generation != _generation) {
             _requestedIds = null;
             _place = place;
         }
         _generation = generation;
-        update(items, vars, true);
+    }
+
+    /// called with the expression of a variable to watch (#650)
+    void delegate(string expression) addWatchRequested;
+    /// the item the popup menu was shown for
+    protected TreeItem _menuItem;
+    /// the expressions of the variables shown, by id (`DebugVariable.expr`, #650)
+    protected string[string] _exprs;
+
+    /// a popup menu with "Add watch" for the variables that have an expression (#650)
+    protected void initPopupMenu() {
+        popupMenu = delegate(TreeItems source, TreeItem item) {
+            if (!addWatchRequested || !(item.id in _exprs))
+                return cast(MenuItem)null;
+            _menuItem = item;
+            selectItem(item);
+            MenuItem menu = new MenuItem(null);
+            menu.add(ACTION_DEBUG_ADD_VARIABLE_WATCH);
+            return menu;
+        };
+        menuItemAction = delegate(const Action a) {
+            if (a.id == IDEActions.DebugAddVariableWatch && _menuItem && addWatchRequested) {
+                if (string* expr = _menuItem.id in _exprs)
+                    addWatchRequested(*expr);
+                return true;
+            }
+            return false;
+        };
+    }
+
+    override bool handleActionStateRequest(const Action a) {
+        if (a.id == IDEActions.DebugAddVariableWatch) {
+            a.state = ACTION_STATE_ENABLED;
+            return true;
+        }
+        return super.handleActionStateRequest(a);
     }
 
     /// the locals of the current frame again, with their types and numbers of children
@@ -230,6 +272,12 @@ class VariablesWindow : TreeGridWidget {
         if (_place)
             foreach (v; vars)
                 _stopValues[_place][v.id] = toUTF32(v.value);
+        foreach (v; vars) {
+            if (v.expr.length)
+                _exprs[v.id] = v.expr;
+            else
+                _exprs.remove(v.id);
+        }
         foreach (item; res.toExpand)
             item.expand(); // a lazy item: requests its children
         foreach (item; res.toRefresh)
@@ -260,6 +308,222 @@ class VariablesWindow : TreeGridWidget {
         setColWidth(1, rest * 60 / 100);
         setColWidth(2, rest - rest * 60 / 100);
         super.layout(_pos);
+    }
+}
+
+/**
+    The watch expressions and their values (#650): the Variable column shows the expression. Values are received
+    for the expressions as they were when the program stopped; the rows follow the current list: an expression
+    added since then shows its previous value or none until it is evaluated.
+*/
+class WatchExpressionsWindow : VariablesWindow {
+    protected string[] _expressions;
+    /// the values received last, by id
+    protected DebugVariable[string] _values;
+    /// called after the user added, edited or removed expressions, with the new list
+    void delegate(string[] expressions) expressionsChanged;
+    /// false after `destroy()`, which resets the object to its initial state: an input box answered after the
+    /// panel was closed (the program exited meanwhile) is ignored
+    private bool _alive;
+
+    this(string ID = null) {
+        super(ID);
+        setColTitle(0, "Expression"d);
+        _alive = true;
+    }
+
+    ~this() {
+        _alive = false;
+    }
+
+    /// the expressions shown
+    @property string[] expressions() { return _expressions; }
+    /// sets the expressions shown; the values received for them are kept
+    @property void expressions(string[] list) {
+        _expressions = list.dup;
+        showRows();
+    }
+
+    /// a new frame: its values arrive with `onWatchValues()`; the rows stay until then
+    override void setFrame(DebugFrame frame, string place = null) {
+        startFrame(frame && frame.locals ? frame.locals.generation : 0, place);
+    }
+
+    /// the locals aren't shown here
+    override void onVariableInfo(ulong generation, DebugVariable[] variables) {
+    }
+
+    /// the values of the watch expressions in the current frame
+    void onWatchValues(ulong generation, DebugVariable[] values) {
+        if (generation != _generation)
+            return;
+        _values = null;
+        foreach (v; values)
+            _values[v.id] = v;
+        showRows();
+    }
+
+    protected void showRows() {
+        DebugVariable[] rows;
+        foreach (expr; _expressions) {
+            string id = watchExpressionId(expr);
+            if (DebugVariable* p = id in _values) {
+                rows ~= *p;
+            } else {
+                auto v = new DebugVariable();
+                v.id = id;
+                v.name = expr;
+                v.numChildren = 0;
+                rows ~= v;
+            }
+        }
+        update(items, rows, true);
+    }
+
+    /// the top-level item (a watch expression) of `item`, null if there is none
+    protected TreeItem watchItem(TreeItem item) {
+        while (item && item.parent && item.parent !is items)
+            item = item.parent;
+        return item && item.parent is items ? item : null;
+    }
+
+    /// the index of the expression of a top-level item, -1 if there is none
+    protected ptrdiff_t expressionIndex(TreeItem item) {
+        TreeItem w = watchItem(item);
+        if (!w)
+            return -1;
+        foreach (i, expr; _expressions)
+            if (watchExpressionId(expr) == w.id)
+                return i;
+        return -1;
+    }
+
+    override protected void initPopupMenu() {
+        MenuItem menu() {
+            MenuItem res = new MenuItem(null);
+            res.add(ACTION_DEBUG_NEW_WATCH, ACTION_DEBUG_EDIT_WATCH, ACTION_DEBUG_REMOVE_WATCH,
+                ACTION_DEBUG_REMOVE_ALL_WATCHES);
+            return res;
+        }
+        popupMenu = delegate(TreeItems source, TreeItem item) {
+            _menuItem = item;
+            selectItem(item);
+            return menu();
+        };
+        // below the rows
+        cellPopupMenu = delegate(GridWidgetBase source, int col, int row) {
+            _menuItem = null;
+            return menu();
+        };
+        menuItemAction = delegate(const Action a) {
+            return handleWatchAction(a.id, _menuItem);
+        };
+    }
+
+    override bool handleActionStateRequest(const Action a) {
+        switch (a.id) {
+            case IDEActions.DebugNewWatch:
+                a.state = ACTION_STATE_ENABLED;
+                return true;
+            case IDEActions.DebugEditWatch:
+            case IDEActions.DebugRemoveWatch:
+                a.state = expressionIndex(_menuItem) >= 0 ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
+                return true;
+            case IDEActions.DebugRemoveAllWatches:
+                a.state = _expressions.length ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
+                return true;
+            default:
+                return super.handleActionStateRequest(a);
+        }
+    }
+
+    /// Insert adds an expression; F2 edits the selected one, Delete removes it (on its row, not on its children's)
+    override bool onKeyEvent(KeyEvent event) {
+        if (event.action == KeyAction.KeyDown && !(event.flags & (KeyFlag.Control | KeyFlag.Alt | KeyFlag.Shift))) {
+            TreeItem selected = items.selectedItem;
+            bool watchRow = selected && selected.parent is items && expressionIndex(selected) >= 0;
+            switch (event.keyCode) {
+                case KeyCode.INS:
+                    return handleWatchAction(IDEActions.DebugNewWatch, null);
+                case KeyCode.F2:
+                    if (watchRow)
+                        return handleWatchAction(IDEActions.DebugEditWatch, selected);
+                    break;
+                case KeyCode.DEL:
+                    if (watchRow)
+                        return handleWatchAction(IDEActions.DebugRemoveWatch, selected);
+                    break;
+                default:
+                    break;
+            }
+        }
+        return super.onKeyEvent(event);
+    }
+
+    protected bool handleWatchAction(int actionId, TreeItem item) {
+        ptrdiff_t index = expressionIndex(item);
+        switch (actionId) {
+            case IDEActions.DebugNewWatch:
+                askExpression(null, delegate(string expr) {
+                    if (!hasExpression(expr))
+                        changeExpressions(_expressions ~ expr);
+                });
+                return true;
+            case IDEActions.DebugEditWatch:
+                if (index < 0)
+                    return true;
+                string old = _expressions[index];
+                askExpression(old, delegate(string expr) {
+                    ptrdiff_t i = expressionIndexOf(old); // the list may have changed meanwhile
+                    if (i < 0 || expr == old || hasExpression(expr))
+                        return;
+                    string[] list = _expressions.dup;
+                    list[i] = expr;
+                    changeExpressions(list);
+                });
+                return true;
+            case IDEActions.DebugRemoveWatch:
+                if (index >= 0)
+                    changeExpressions(_expressions[0 .. index] ~ _expressions[index + 1 .. $]);
+                return true;
+            case IDEActions.DebugRemoveAllWatches:
+                changeExpressions(null);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    protected bool hasExpression(string expr) {
+        return expressionIndexOf(expr) >= 0;
+    }
+
+    protected ptrdiff_t expressionIndexOf(string expr) {
+        foreach (i, e; _expressions)
+            if (e == expr)
+                return i;
+        return -1;
+    }
+
+    /// asks for an expression; `handler` gets it trimmed, not empty
+    protected void askExpression(string initial, void delegate(string expr) handler) {
+        if (!window)
+            return;
+        window.showInputBox(UIString.fromId("WATCH_EXPRESSION"c), UIString.fromId("WATCH_EXPRESSION_PROMPT"c),
+            toUTF32(initial), delegate(dstring result) {
+                import std.string : strip;
+                if (!_alive)
+                    return;
+                string expr = toUTF8(result).strip;
+                if (expr.length)
+                    handler(expr);
+            });
+    }
+
+    protected void changeExpressions(string[] list) {
+        expressions = list;
+        if (expressionsChanged)
+            expressionsChanged(_expressions.dup);
     }
 }
 
@@ -307,6 +571,20 @@ class WatchPanel : DockWindow {
     protected TabWidget _tabs;
     protected VariablesWindow _locals;
     protected VariablesWindow _autos;
+    protected WatchExpressionsWindow _watches;
+
+    /// called after the user changed the watch expressions, with the new list (#650)
+    void delegate(string[] expressions) watchExpressionsChanged;
+
+    /// the watch expressions shown (#650)
+    @property void watchExpressions(string[] list) {
+        _watches.expressions = list;
+    }
+
+    /// shows the Watch tab (#650)
+    void showWatches() {
+        _tabs.selectTab("watchWatches");
+    }
 
     override protected Widget createBodyWidget() {
         layoutWidth = FILL_PARENT;
@@ -318,10 +596,19 @@ class WatchPanel : DockWindow {
 
         _locals = new VariablesWindow("watchLocals");
         _autos = new VariablesWindow("watchAutos");
+        _watches = new WatchExpressionsWindow("watchWatches");
         _locals.childrenRequested = &onChildrenRequested;
         _autos.childrenRequested = &onChildrenRequested;
+        _watches.childrenRequested = &onChildrenRequested;
+        _locals.addWatchRequested = &onAddWatchRequested;
+        _autos.addWatchRequested = &onAddWatchRequested;
+        _watches.expressionsChanged = delegate(string[] list) {
+            if (watchExpressionsChanged)
+                watchExpressionsChanged(list);
+        };
         _tabs.addTab(_locals, "Locals"d);
         _tabs.addTab(_autos, "Autos"d);
+        _tabs.addTab(_watches, "Watch"d);
         _tabs.selectTab("watchAutos");
 
         return _tabs;
@@ -379,18 +666,40 @@ class WatchPanel : DockWindow {
             : null;
         _locals.setFrame(_frame, place);
         _autos.setFrame(_frame, place);
+        _watches.setFrame(_frame, place);
+    }
+
+    /// a variable of Locals or Autos to watch (#650)
+    protected void onAddWatchRequested(string expression) {
+        string[] list = _watches.expressions;
+        foreach (e; list)
+            if (e == expression) {
+                showWatches();
+                return;
+            }
+        _watches.expressions = list ~ expression;
+        showWatches();
+        if (watchExpressionsChanged)
+            watchExpressionsChanged(_watches.expressions.dup);
+    }
+
+    /// the values of the watch expressions (#650)
+    void onWatchValues(ulong generation, DebugVariable[] values) {
+        _watches.onWatchValues(generation, values);
     }
 
     /// the program stopped again: changed values are marked compared with the previous stop (#638)
     void newStop() {
         _locals.newStop();
         _autos.newStop();
+        _watches.newStop();
     }
 
     /// the program is started again: its first stop has nothing to compare with (#638)
     void resetStops() {
         _locals.resetStops();
         _autos.resetStops();
+        _watches.resetStops();
     }
 
     /// called to request the children of a variable of the current frame (#637)
@@ -410,6 +719,7 @@ class WatchPanel : DockWindow {
         _pendingRequests.done(generation, id);
         _locals.onVariableChildren(generation, id, children);
         _autos.onVariableChildren(generation, id, children);
+        _watches.onVariableChildren(generation, id, children);
     }
 
     /// the locals with their types and numbers of children (#637)
@@ -703,4 +1013,109 @@ unittest {
     w.newStop();
     w.setFrame(frame(22, v("a", "6")), null);
     assert(!changed("a"));
+}
+
+// the Watch tab (#650): rows follow the expressions, values come for the current generation only, kept by id
+unittest {
+    import dlangui.widgets.styles : currentTheme, createDefaultTheme;
+    bool themeCreated = currentTheme is null;
+    if (themeCreated)
+        currentTheme = createDefaultTheme();
+    scope(exit)
+        if (themeCreated)
+            currentTheme = null;
+    DebugVariable value(string expr, string val, int numChildren = 0) {
+        auto res = new DebugVariable();
+        res.id = watchExpressionId(expr);
+        res.name = expr;
+        res.value = val;
+        res.numChildren = numChildren;
+        return res;
+    }
+    DebugFrame frame(ulong generation) {
+        auto f = new DebugFrame();
+        f.locals = new DebugVariableList();
+        f.locals.generation = generation;
+        return f;
+    }
+    auto w = new WatchExpressionsWindow();
+    scope(exit) destroy(w);
+    string[] requests;
+    w.childrenRequested = delegate(ulong generation, string id) { requests ~= id; };
+    string[] changes;
+    w.expressionsChanged = delegate(string[] list) { changes ~= list.length ? list[$ - 1] : "-"; };
+    string cellText(string expr, int col) {
+        auto item = cast(TreeGridItem)w.items.findItemById(watchExpressionId(expr));
+        return item ? toUTF8(item.cell(col).text.value) : null;
+    }
+    string[] rows() {
+        string[] res;
+        for (int i = 0; i < w.items.childCount; i++)
+            res ~= toUTF8(w.items.child(i).text);
+        return res;
+    }
+
+    w.expressions = ["a", "s"];
+    assert(rows() == ["a", "s"] && cellText("a", 1) == "");
+    // the locals of a frame aren't shown here
+    w.setFrame(frame(3));
+    auto local = new DebugVariable();
+    local.id = local.name = "x";
+    w.onVariableInfo(3, [local]);
+    assert(rows() == ["a", "s"]);
+    // values of another generation are ignored
+    w.onWatchValues(2, [value("a", "1")]);
+    assert(cellText("a", 1) == "");
+    w.onWatchValues(3, [value("a", "1"), value("s", "{...}", 2)]);
+    assert(cellText("a", 1) == "1" && cellText("s", 1) == "{...}");
+    TreeItem s = w.items.findItemById(watchExpressionId("s"));
+    assert(s.lazyChildren);
+    s.expand(); // children of a watch value are requested by its id
+    assert(requests == [watchExpressionId("s")]);
+    // an expression added keeps the others' values; one removed is gone, also from values received late
+    w.expressions = ["s", "b"];
+    assert(rows() == ["s", "b"] && cellText("s", 1) == "{...}" && cellText("b", 1) == "");
+    w.onWatchValues(3, [value("a", "1"), value("s", "{...}", 2)]);
+    assert(rows() == ["s", "b"]);
+    // edits through the actions
+    w.handleWatchAction(IDEActions.DebugRemoveWatch, w.items.findItemById(watchExpressionId("s")));
+    assert(rows() == ["b"] && changes == ["b"]);
+    w.handleWatchAction(IDEActions.DebugRemoveAllWatches, null);
+    assert(rows() == [] && changes == ["b", "-"]);
+}
+
+// Add watch in Locals/Autos only for variables with an expression; an input box answered after the Watch tab was
+// destroyed is ignored (#650)
+unittest {
+    import dlangui.widgets.styles : currentTheme, createDefaultTheme;
+    bool themeCreated = currentTheme is null;
+    if (themeCreated)
+        currentTheme = createDefaultTheme();
+    scope(exit)
+        if (themeCreated)
+            currentTheme = null;
+    DebugVariable v(string id, string expr) {
+        auto res = new DebugVariable();
+        res.id = res.name = id;
+        res.value = "1";
+        res.expr = expr;
+        return res;
+    }
+    auto f = new DebugFrame();
+    f.locals = new DebugVariableList();
+    f.locals.generation = 1;
+    f.locals.variables = [v("a", "a"), v("i", null), v("i#2", null)];
+    auto w = new VariablesWindow();
+    scope(exit) destroy(w);
+    string[] added;
+    w.addWatchRequested = delegate(string expr) { added ~= expr; };
+    w.setFrame(f, "place");
+    MenuItem menuA = w.popupMenu(w.items, w.items.findItemById("a"));
+    assert(menuA !is null && w.popupMenu(w.items, w.items.findItemById("i")) is null);
+    assert(w.menuItemAction(ACTION_DEBUG_ADD_VARIABLE_WATCH) && added == ["a"]);
+
+    auto watches = new WatchExpressionsWindow();
+    assert(watches._alive);
+    destroy(watches);
+    assert(!watches._alive);
 }

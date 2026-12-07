@@ -134,6 +134,16 @@ class Workspace : WorkspaceItem {
         _settings.expandedItems(items);
     }
 
+    /// the debugger's watch expressions (#650)
+    @property string[] watchExpressions() {
+        return _settings.watchExpressions();
+    }
+
+    /// update the debugger's watch expressions (#650)
+    @property void watchExpressions(string[] expressions) {
+        _settings.watchExpressions(expressions);
+    }
+
     /// last selected workspace item in workspace explorer
     @property string selectedWorkspaceItem() {
         return _settings.selectedWorkspaceItem;

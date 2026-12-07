@@ -51,7 +51,8 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         MenuItem editPopupItem = new MenuItem(null);
         editPopupItem.add(ACTION_EDIT_COPY, ACTION_EDIT_PASTE, ACTION_EDIT_CUT, ACTION_EDIT_UNDO,
                           ACTION_EDIT_REDO, ACTION_EDIT_INDENT, ACTION_EDIT_UNINDENT, ACTION_EDIT_TOGGLE_LINE_COMMENT,
-                          ACTION_GET_COMPLETIONS, ACTION_GO_TO_DEFINITION, ACTION_DEBUG_TOGGLE_BREAKPOINT);
+                          ACTION_GET_COMPLETIONS, ACTION_GO_TO_DEFINITION, ACTION_DEBUG_TOGGLE_BREAKPOINT,
+                          ACTION_DEBUG_ADD_WATCH);
         popupMenu = editPopupItem;
         showIcons = true;
         //showFolding = true;
@@ -509,6 +510,46 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         }
     }
 
+    /// the expression to watch at `pos` (#650): the selection if it is on one line and contains `pos`, else the
+    /// expression at `pos`
+    string watchExpressionAt(TextPosition pos) {
+        import std.string : strip;
+        import std.utf : toUTF8;
+        TextRange sel = selectionRange;
+        if (!sel.empty && sel.start.line == sel.end.line && !(pos < sel.start) && !(sel.end < pos))
+            return toUTF8(getSelectedText()).strip;
+        if (pos.line < 0 || pos.line >= content.length)
+            return null;
+        return toUTF8(expressionAt(content.line(pos.line), pos.pos));
+    }
+
+    /// the expression to watch at the caret (#650)
+    string watchExpressionAtCaret() {
+        return watchExpressionAt(caretPos);
+    }
+
+    /// where the popup menu was opened: the editor's Add watch takes the expression there, not at the caret (#650)
+    protected TextPosition _popupTextPos;
+
+    override void showPopupMenu(int x, int y) {
+        int cx = x - _clientRect.left;
+        int cy = y - _clientRect.top;
+        _popupTextPos = _wordWrap ? wordWrapMouseOffset(cx, cy) : clientToTextPos(Point(cx, cy));
+        super.showPopupMenu(x, y);
+    }
+
+    override bool onMenuItemAction(const Action action) {
+        if (action.id == IDEActions.DebugAddWatch) {
+            // the frame adds it (it keeps the watches in the workspace)
+            Action a = action.clone();
+            a.stringParam = watchExpressionAt(_popupTextPos);
+            if (!a.stringParam.length)
+                return true;
+            return dispatchAction(a);
+        }
+        return super.onMenuItemAction(action);
+    }
+
     protected void handleBreakpointAction(const Action a) {
         int line = a.longParam >= 0 ? cast(int)a.longParam : caretPos.line;
         LineIcon icon = content.lineIcons.findByLineAndType(line, LineIconType.breakpoint);
@@ -538,6 +579,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             case IDEActions.DebugToggleBreakpoint:
             case IDEActions.DebugEnableBreakpoint:
             case IDEActions.DebugDisableBreakpoint:
+            case IDEActions.DebugAddWatch:
                 if (isDSourceFile)
                     a.state = ACTION_STATE_ENABLED;
                 else
@@ -1147,4 +1189,51 @@ class CompletionPopupMenu : PopupMenu {
         }
         return super.onKeyEvent(event);
     }
+}
+
+/**
+    The expression at a position of a line, to watch it (#650): the identifier at or just before `pos`, with the
+    identifiers before it that it is a member of (`a.b` for a position in `b` of `a.b.c`). Empty if there is no
+    identifier there.
+*/
+dstring expressionAt(dstring line, int pos) {
+    static bool identChar(dchar ch) {
+        import std.uni : isAlpha;
+        return ch == '_' || (ch >= '0' && ch <= '9') || isAlpha(ch);
+    }
+    if (pos < 0 || pos > line.length)
+        return null;
+    size_t end = pos;
+    // in or right after an identifier
+    if ((end >= line.length || !identChar(line[end])) && end > 0 && identChar(line[end - 1]))
+        end--;
+    if (end >= line.length || !identChar(line[end]))
+        return null;
+    while (end < line.length && identChar(line[end]))
+        end++;
+    size_t start = end;
+    while (true) {
+        while (start > 0 && identChar(line[start - 1]))
+            start--;
+        if (start >= 2 && line[start - 1] == '.' && identChar(line[start - 2]))
+            start--; // a member: the expression before the dot too
+        else if (start >= 2 && line[start - 1] == '.' && (line[start - 2] == ']' || line[start - 2] == ')'))
+            return null; // a member of an element or a call result: the member alone would be another variable
+        else
+            break;
+    }
+    // not a number
+    if (line[start] >= '0' && line[start] <= '9')
+        return null;
+    return line[start .. end];
+}
+
+unittest {
+    assert(expressionAt("    foo.bar.baz = 1;"d, 13) == "foo.bar.baz"d);
+    assert(expressionAt("    foo.bar.baz = 1;"d, 15) == "foo.bar.baz"d); // right after it
+    assert(expressionAt("    foo.bar.baz = 1;"d, 5) == "foo"d);
+    assert(expressionAt("x = arr[i];"d, 4) == "arr"d && expressionAt("x = arr[i];"d, 8) == "i"d);
+    assert(expressionAt("x = 42;"d, 4) is null && expressionAt("  "d, 1) is null && expressionAt(""d, 0) is null);
+    assert(expressionAt("a = b"d, 5) == "b"d && expressionAt("a = b"d, 6) is null);
+    assert(expressionAt("x = items[i].count;"d, 15) is null && expressionAt("x = f().y;"d, 8) is null);
 }

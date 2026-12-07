@@ -183,6 +183,9 @@ class DebugVariable {
     /// number of children: 0 for a leaf, -1 if not known yet; the children are requested with
     /// `Debugger.requestVariableChildren()`
     int numChildren;
+    /// a D expression for the variable, to watch it (#650); null if there is none (e.g. a pointer target, base
+    /// class parts, one of two locals with the same name)
+    string expr;
     DebugVariable[] children;
 
     this() {}
@@ -193,6 +196,7 @@ class DebugVariable {
         value = v.value;
         id = v.id;
         numChildren = v.numChildren;
+        expr = v.expr;
         // deep copy of child vars
         foreach(item; v.children)
             children ~= new DebugVariable(item);
@@ -250,6 +254,9 @@ interface Debugger : ProgramExecution {
     /// request the children of a variable (`DebugVariable.id`) of the variables of `generation` (#637); answered
     /// with `DebuggerCallback.onVariableChildren()`, not at all if the generation is no longer current
     void requestVariableChildren(ulong threadId, int frame, ulong generation, string id);
+    /// the watch expressions (#650): evaluated in the frame of each `DebuggerCallback.onDebugContextInfo()` and sent
+    /// with `DebuggerCallback.onWatchValues()`
+    void setWatchExpressions(string[] expressions);
 }
 
 interface DebuggerCallback : ProgramExecutionStatusListener {
@@ -271,6 +278,15 @@ interface DebuggerCallback : ProgramExecutionStatusListener {
     void onVariableChildren(ulong generation, string id, DebugVariable[] children);
     /// the locals sent with `onDebugContextInfo()` again, with their types and numbers of children (#637)
     void onVariableInfo(ulong generation, DebugVariable[] variables);
+    /// the values of the watch expressions in the frame sent with `onDebugContextInfo()` (#650), in their order:
+    /// ids are `watchExpressionId(expression)`, an expression that can't be evaluated has the error as its value
+    /// and no children; the children are requested with `Debugger.requestVariableChildren()`
+    void onWatchValues(ulong generation, DebugVariable[] values);
+}
+
+/// the `DebugVariable.id` of a watch expression's value (#650): not a D identifier, so it can't be the id of a local
+string watchExpressionId(string expression) {
+    return "watch:" ~ expression;
 }
 
 enum ResponseCode : int {
@@ -374,6 +390,10 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     void onVariableInfo(ulong generation, DebugVariable[] variables) {
         _callbackDelegate( delegate() { _callback.onVariableInfo(generation, variables); } );
     }
+    /// the values of the watch expressions (#650)
+    void onWatchValues(ulong generation, DebugVariable[] values) {
+        _callbackDelegate( delegate() { _callback.onWatchValues(generation, values); } );
+    }
 
     void onResponse(ResponseCode code, string msg) {
         _callbackDelegate( delegate() { _callback.onResponse(code, msg); } );
@@ -435,6 +455,11 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     /// request the children of a variable (#637)
     void requestVariableChildren(ulong threadId, int frame, ulong generation, string id) {
         _debugger.postRequest(delegate() { _debugger.requestVariableChildren(threadId, frame, generation, id); });
+    }
+    /// the watch expressions (#650)
+    void setWatchExpressions(string[] expressions) {
+        string[] copy = expressions.dup;
+        _debugger.postRequest(delegate() { _debugger.setWatchExpressions(copy); });
     }
 
     /// update list of breakpoints
