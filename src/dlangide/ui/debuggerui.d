@@ -72,7 +72,7 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
 
     void onStackFrameSelected(ulong threadId, int frame) {
         Log.d("Stack frame selected threadId=", threadId, " frameId=", frame);
-        if (_debugInfo) {
+        if (_debugInfo && !_finished) {
             if (DebugThread t = _debugInfo.findThread(threadId)) {
                 DebugFrame f = (frame < t.length) ? t[frame] : t.frame;
                 updateLocation(f);
@@ -291,4 +291,13 @@ unittest {
     handler.onDebugContextInfo(new DebugThreadList, 1, 0);
     handler.onVariableInfo(1, null);
     handler.onVariableChildren(1, "var1", null);
+
+    // after the exit status, late callbacks change nothing (they return before using the IDE frame, which is null)
+    auto finished = new DebuggerUIHandler(null, proxy);
+    finished._finished = true;
+    finished.onDebugContextInfo(new DebugThreadList, 1, 0);
+    finished.onDebugState(DebuggingState.paused, StateChangeReason.breakpointHit, new DebugFrame, null);
+    finished.onProgramLoaded(true, true);
+    finished.onStackFrameSelected(1, 0);
+    assert(finished._debugInfo is null && finished._currentThreadId == 0 && finished._state == DebuggingState.loaded);
 }
