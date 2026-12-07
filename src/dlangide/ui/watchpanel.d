@@ -692,7 +692,9 @@ class WatchPanel : DockWindow {
                 if (_debugInfo[i].id == _currentThreadId) {
                     _currentThreadIndex = i;
                     _selectedThread = _debugInfo[i];
-                    if (currentFrame <= _selectedThread.length) {
+                    // no frame for an index the stack doesn't have, e.g. a stale selection after the stack got
+                    // shorter (#640: an index equal to the stack depth read past the stack)
+                    if (currentFrame >= 0 && currentFrame < _selectedThread.length) {
                         _currentFrame = currentFrame;
                         _frame = _selectedThread[_currentFrame];
                     }
@@ -1154,4 +1156,42 @@ unittest {
     assert(watches._alive);
     destroy(watches);
     assert(!watches._alive);
+}
+
+// a frame index equal to the stack depth (a stale selection after the stack got shorter) shows no frame (#640: it
+// read past the stack)
+unittest {
+    import dlangui.widgets.styles : currentTheme, createDefaultTheme;
+    bool themeCreated = currentTheme is null;
+    if (themeCreated)
+        currentTheme = createDefaultTheme();
+    scope(exit)
+        if (themeCreated)
+            currentTheme = null;
+    DebugFrame frame(string func, string var) {
+        auto f = new DebugFrame();
+        f.func = func;
+        f.locals = new DebugVariableList();
+        f.locals.generation = 1;
+        auto v = new DebugVariable();
+        v.id = v.name = var;
+        v.value = "1";
+        f.locals.variables = [v];
+        return f;
+    }
+    auto t = new DebugThread();
+    t.id = 1;
+    t.stack = new DebugStack();
+    t.stack.frames = [frame("app.inner", "a"), frame("D main", "b")];
+    auto list = new DebugThreadList();
+    list.threads = [t];
+    list.currentThreadId = 1;
+    auto panel = new WatchPanel("watch");
+    scope(exit) destroy(panel);
+    panel.updateDebugInfo(list, 1, 1);
+    assert(panel._currentFrame == 1 && panel._locals.items.child(0).id == "b");
+    panel.updateDebugInfo(list, 1, 2);
+    assert(panel._frame is null && panel._locals.items.childCount == 0);
+    panel.updateDebugInfo(list, 1, 0);
+    assert(panel._frame is t.stack.frames[0] && panel._locals.items.child(0).id == "a");
 }
