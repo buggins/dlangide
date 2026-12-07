@@ -859,7 +859,9 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                         currentThread.stack = stack;
                         Log.d("Setting stack frames for current thread");
                     }
-                    submitRequest(new LocalVariableListRequest(_threadId, _frameId));
+                    // GDB rejects a frame the stack doesn't have (no context would come): the top frame then, and
+                    // the context reports the frame used (#673)
+                    submitRequest(new LocalVariableListRequest(_threadId, frameOrTop(_frameId, stack.length)));
                 }
             }
         }

@@ -149,6 +149,18 @@ unittest {
     assert(t[2] is null && t[-1] is null); // #640: stack[length] was read
 }
 
+/// `frame` if a stack of `stackLength` frames has it, else the top frame 0 (#673): a frame index kept from a longer
+/// stack (a selection made before the program stopped again)
+int frameOrTop(int frame, int stackLength) {
+    return frame >= 0 && frame < stackLength ? frame : 0;
+}
+
+unittest {
+    assert(frameOrTop(1, 3) == 1 && frameOrTop(2, 3) == 2);
+    assert(frameOrTop(3, 3) == 0 && frameOrTop(5, 3) == 0 && frameOrTop(-1, 3) == 0);
+    assert(frameOrTop(0, 0) == 0 && frameOrTop(1, 0) == 0);
+}
+
 class DebugThreadList {
     DebugThread[] threads;
     ulong currentThreadId;
