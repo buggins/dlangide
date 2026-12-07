@@ -139,6 +139,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             _execution.stop();
             //destroy(_execution);
             _execution = null;
+            // its end is reported later, as not current (#663): the next program sets its own text (#668)
+            _statusLine.setStatusText(trMsg("MSG_STATUS_STOPPED"));
         }
         if (_debugHandler) {
             // the stopped session reports its end later, maybe while the next program runs (#663): its execution
@@ -194,8 +196,16 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                         break;
                 }
                 if (current)
-                    _statusLine.setBackgroundOperationStatus(null, null);
+                    showExecutionEnded(status);
             });
+    }
+
+    /// the status line after the current program or debug session ended: "Stopped", or nothing if it couldn't
+    /// start; the end of a debug session doesn't always come with a stopped state (Debug > Stop while paused,
+    /// #664), plain runs have none (#668)
+    private void showExecutionEnded(ExecutionStatus status) {
+        _statusLine.setBackgroundOperationStatus(null, null);
+        _statusLine.setStatusText(status == ExecutionStatus.Error ? ""d : trMsg("MSG_STATUS_STOPPED"));
     }
 
     protected void handleBuildError(int result, Project project) {
@@ -248,13 +258,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 break;
         }
         // the next program's status stays (#663)
-        if (current) {
-            _statusLine.setBackgroundOperationStatus(null, null);
-            // not always set by a stopped state: Debug > Stop while paused ends the session without one (#664);
-            // nothing ran if it couldn't start
-            if (status != ExecutionStatus.Error)
-                _statusLine.setStatusText(trMsg("MSG_STATUS_STOPPED"));
-        }
+        if (current)
+            showExecutionEnded(status);
         requestActionsUpdate(); // Stop disabled, Run and Debug enabled again (#647)
     }
 
@@ -323,6 +328,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         setExecutableParameters(program, project, executableFileName);
         program.setProgramExecutionStatusListener(this);
         _execution = program;
+        _statusLine.setStatusText(trMsg("MSG_STATUS_RUNNING")); // (#668)
         program.run();
     }
 
@@ -407,6 +413,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         }
         program.setProgramExecutionStatusListener(this);
         _execution = program;
+        _statusLine.setStatusText(trMsg("MSG_STATUS_RUNNING")); // (#668)
         program.run();
     }
 
