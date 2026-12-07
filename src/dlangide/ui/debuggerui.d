@@ -116,8 +116,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         Log.d("Stack frame selected threadId=", threadId, " frameId=", frame);
         if (_debugInfo && !_finished) {
             if (DebugThread t = _debugInfo.findThread(threadId)) {
-                DebugFrame f = (frame < t.length) ? t[frame] : t.frame;
-                updateLocation(f);
+                frame = frameOrTop(frame, t.length); // as the debugger does (#673)
+                updateLocation(t[frame]);
                 _debugger.requestDebugContextInfo(threadId, frame);
             }
         }
@@ -191,6 +191,7 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             _ide.statusLine.setStatusText(trMsg("MSG_STATUS_RUNNING"));
             _ide.window.update();
         } else if (state == DebuggingState.paused) {
+            _currentFrame = 0; // a new stop shows its top frame: a watch added before its context comes (#673)
             if (_watchPanel)
                 _watchPanel.newStop(); // before the variables of this stop arrive
             updateLocation(location);
