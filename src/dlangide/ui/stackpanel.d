@@ -72,7 +72,7 @@ class StackPanel : DockWindow, OnItemSelectedHandler, CellActivatedHandler {
                 if (_debugInfo[i].id == _currentThreadId) {
                     _currentThreadIndex = i;
                     _selectedThread = _debugInfo[i];
-                    if (currentFrame <= _selectedThread.length)
+                    if (currentFrame >= 0 && currentFrame < _selectedThread.length) // (#640)
                         _currentFrame = currentFrame;
                 }
             }

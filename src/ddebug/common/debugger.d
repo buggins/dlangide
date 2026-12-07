@@ -126,8 +126,9 @@ class DebugThread {
             return 1;
         return 0; 
     }
+    /// the frame at `index` (0 = top), null if there is none (#640)
     DebugFrame opIndex(int index) { 
-        if (index < 0 || index > length)
+        if (index < 0 || index >= length)
             return null;
         if (stack && stack.length > 0)
             return stack[index];
@@ -135,6 +136,17 @@ class DebugThread {
             return frame;
         return null; 
     }
+}
+
+unittest {
+    auto t = new DebugThread();
+    assert(t.length == 0 && t[0] is null);
+    t.frame = new DebugFrame();
+    assert(t.length == 1 && t[0] is t.frame && t[1] is null);
+    t.stack = new DebugStack();
+    t.stack.frames = [new DebugFrame(), new DebugFrame()];
+    assert(t.length == 2 && t[1] is t.stack.frames[1]);
+    assert(t[2] is null && t[-1] is null); // #640: stack[length] was read
 }
 
 class DebugThreadList {
