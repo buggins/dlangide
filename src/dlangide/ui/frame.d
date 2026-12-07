@@ -140,6 +140,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             //destroy(_execution);
             _execution = null;
         }
+        if (_debugHandler) {
+            // the stopped session reports its end later, maybe while the next program runs (#663): its execution
+            // line and panels go now, its callbacks until then are ignored
+            _debugHandler.endSession();
+            _debugHandler = null;
+        }
     }
 
     /// returns true if program execution or debugging is active
@@ -161,7 +167,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     protected void onProgramExecutionStatus(ProgramExecution process, ExecutionStatus status, int exitCode) {
         executeInUiThread(delegate() {
                 Log.d("onProgramExecutionStatus process: ", process.executableFile, " status: ", status, " exitCode: ", exitCode);
-                _execution = null;
+                // a program stopped by stopExecution() reports its end later, maybe while another one runs (#663)
+                bool current = _execution is process || _execution is null;
+                if (current)
+                    _execution = null;
                 requestActionsUpdate(); // Stop disabled, Run and Debug enabled again (#647)
                 // TODO: update state
                 switch(status) {
@@ -184,7 +193,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                         _logPanel.logLine(trMsg("MSG_PROGRAM_FINISHED", "file", process.executableFile));
                         break;
                 }
-                _statusLine.setBackgroundOperationStatus(null, null);
+                if (current)
+                    _statusLine.setBackgroundOperationStatus(null, null);
             });
     }
 
@@ -215,8 +225,13 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     void debugFinished(ProgramExecution process, ExecutionStatus status, int exitCode) {
-        _execution = null;
-        _debugHandler = null;
+        // a session stopped by stopExecution() reports its end later, maybe while another execution runs (#663):
+        // its end is logged, the other execution goes on
+        bool current = _execution is process || _execution is null;
+        if (current) {
+            _execution = null;
+            _debugHandler = null;
+        }
         switch(status) {
             case ExecutionStatus.Error:
                 _logPanel.logLine(trMsg("MSG_CANNOT_RUN_PROGRAM", "file", process.executableFile));
@@ -232,11 +247,14 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 _logPanel.logLine(trMsg("MSG_PROGRAM_FINISHED", "file", process.executableFile));
                 break;
         }
-        _statusLine.setBackgroundOperationStatus(null, null);
-        // not always set by a stopped state: Debug > Stop while paused ends the session without one (#664);
-        // nothing ran if it couldn't start
-        if (status != ExecutionStatus.Error)
-            _statusLine.setStatusText(trMsg("MSG_STATUS_STOPPED"));
+        // the next program's status stays (#663)
+        if (current) {
+            _statusLine.setBackgroundOperationStatus(null, null);
+            // not always set by a stopped state: Debug > Stop while paused ends the session without one (#664);
+            // nothing ran if it couldn't start
+            if (status != ExecutionStatus.Error)
+                _statusLine.setStatusText(trMsg("MSG_STATUS_STOPPED"));
+        }
         requestActionsUpdate(); // Stop disabled, Run and Debug enabled again (#647)
     }
 
