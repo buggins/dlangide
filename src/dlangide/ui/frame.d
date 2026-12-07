@@ -262,6 +262,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _execution = debuggerProxy;
         _debugHandler = new DebuggerUIHandler(this, debuggerProxy);
         _debugHandler.onBreakpointListUpdated(currentWorkspace.getBreakpoints());
+        _debugHandler.setWatchExpressions(currentWorkspace.watchExpressions);
         _debugHandler.run();
     }
 
@@ -969,7 +970,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             ACTION_DEBUG_STEP_INTO,
             ACTION_DEBUG_STEP_OVER,
             ACTION_DEBUG_STEP_OUT,
-            ACTION_DEBUG_TOGGLE_BREAKPOINT, ACTION_DEBUG_ENABLE_BREAKPOINT, ACTION_DEBUG_DISABLE_BREAKPOINT
+            ACTION_DEBUG_TOGGLE_BREAKPOINT, ACTION_DEBUG_ENABLE_BREAKPOINT, ACTION_DEBUG_DISABLE_BREAKPOINT,
+            ACTION_DEBUG_ADD_WATCH
             );
 
         
@@ -1136,6 +1138,11 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     return _debugHandler.handleActionStateRequest(a);
                 else
                     a.state = ACTION_STATE_DISABLE;
+                return true;
+            case IDEActions.DebugAddWatch:
+                // the editor's expression at the caret (#650)
+                a.state = currentWorkspace && currentEditor && currentEditor.isDSourceFile
+                    ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
                 return true;
             case IDEActions.FindInFiles:
                 a.state = currentWorkspace !is null ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
@@ -1454,6 +1461,13 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     };
                     dlg.show();
                     return true;
+                case IDEActions.DebugAddWatch:
+                    // the editor's popup menu passes the expression where it was opened
+                    if (a.stringParam.length)
+                        addWatchExpression(a.stringParam);
+                    else if (currentEditor)
+                        addWatchExpression(currentEditor.watchExpressionAtCaret());
+                    return true;
                 case IDEActions.GoToDefinition:
                     if (currentEditor) {
                         Log.d("Trying to go to definition.");
@@ -1614,6 +1628,28 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 setWorkspace(null);
                 showHomeScreen();
             });
+    }
+
+    /// sets the debugger's watch expressions (#650): kept in the workspace, evaluated while debugging
+    void setWatchExpressions(string[] expressions, bool showWatches = false) {
+        if (!currentWorkspace)
+            return;
+        currentWorkspace.watchExpressions = expressions;
+        if (_debugHandler)
+            _debugHandler.setWatchExpressions(expressions, showWatches);
+    }
+
+    /// adds a watch expression (#650), if it isn't watched yet
+    void addWatchExpression(string expression) {
+        if (!currentWorkspace || !expression.length)
+            return;
+        string[] list = currentWorkspace.watchExpressions;
+        foreach (e; list)
+            if (e == expression) {
+                setWatchExpressions(list, true); // shows the Watch tab
+                return;
+            }
+        setWatchExpressions(list ~ expression, true);
     }
 
     void onBreakpointListChanged(ProjectSourceFile sourcefile, Breakpoint[] breakpoints) {

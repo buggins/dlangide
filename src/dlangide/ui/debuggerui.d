@@ -26,6 +26,10 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     private ulong _currentThreadId;
     /// true after the session ended: callbacks queued before it ended are ignored (#642)
     private bool _finished;
+    /// the frame of the last context received
+    private int _currentFrame;
+    /// the watch expressions (#650)
+    private string[] _watchExpressions;
 
     this(IDEFrame ide, Debugger debugger) {
         _ide = ide;
@@ -50,6 +54,7 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             return;
         _debugInfo = info;
         _currentThreadId = threadId;
+        _currentFrame = frameId;
         // a context requested before the program exited can arrive after switchToDevelopPerspective()
         // has removed the panels (#642)
         if (_stackPanel)
@@ -68,6 +73,32 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     void onVariableInfo(ulong generation, DebugVariable[] variables) {
         if (_watchPanel && !_finished)
             _watchPanel.onVariableInfo(generation, variables);
+    }
+
+    /// the values of the watch expressions (#650)
+    void onWatchValues(ulong generation, DebugVariable[] values) {
+        if (_watchPanel && !_finished)
+            _watchPanel.onWatchValues(generation, values);
+    }
+
+    /**
+        Sets the watch expressions (#650): shown in the Watch tab, sent to the debugger once the program is loaded,
+        and evaluated at once while the program is paused (the context of the frame shown is requested again).
+    */
+    void setWatchExpressions(string[] expressions, bool showWatches = false) {
+        if (_watchPanel && showWatches)
+            _watchPanel.showWatches();
+        if (expressions == _watchExpressions)
+            return; // e.g. an expression added again: nothing to evaluate
+        _watchExpressions = expressions.dup;
+        if (_watchPanel)
+            _watchPanel.watchExpressions = _watchExpressions;
+        if (_finished)
+            return;
+        // queued by the proxy; onProgramLoaded() sends them too, for the debugger's first stop
+        _debugger.setWatchExpressions(_watchExpressions);
+        if (_state == DebuggingState.paused)
+            _debugger.requestDebugContextInfo(currentThreadId, _currentFrame);
     }
 
     void onStackFrameSelected(ulong threadId, int frame) {
@@ -102,6 +133,7 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             Log.v("Setting breakpoints");
             _debugger.setBreakpoints(_breakpoints);
         }
+        _debugger.setWatchExpressions(_watchExpressions); // before the first stop (#650)
         Log.v("Starting execution");
         _debugger.execStart();
     }
@@ -261,6 +293,11 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         _watchPanel.dockAlignment = DockAlignment.Bottom;
         _watchPanel.variableChildrenRequested = delegate(ulong threadId, int frame, ulong generation, string id) {
             _debugger.requestVariableChildren(threadId, frame, generation, id);
+        };
+        _watchPanel.watchExpressions = _watchExpressions;
+        // kept in the workspace; the frame sets them here again (#650)
+        _watchPanel.watchExpressionsChanged = delegate(string[] expressions) {
+            _ide.setWatchExpressions(expressions);
         };
         _ide.dockHost.addDockedWindow(_watchPanel);
         _stackPanel = new StackPanel("stack");

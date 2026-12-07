@@ -47,6 +47,12 @@ enum IDEActions : int {
     DebugStepInto,
     DebugStepOver,
     DebugStepOut,
+    DebugAddWatch,
+    DebugAddVariableWatch,
+    DebugNewWatch,
+    DebugEditWatch,
+    DebugRemoveWatch,
+    DebugRemoveAllWatches,
 
     HelpAbout,
     HelpViewHelp,
@@ -141,6 +147,16 @@ const Action ACTION_DEBUG_STEP_INTO = (new Action(IDEActions.DebugStepInto, "MEN
 const Action ACTION_DEBUG_STEP_OVER = (new Action(IDEActions.DebugStepOver, "MENU_DEBUG_STEP_OVER"c, "debug-step-over"c, KeyCode.F10, 0)).disableByDefault();
 const Action ACTION_DEBUG_STEP_OUT = (new Action(IDEActions.DebugStepOut, "MENU_DEBUG_STEP_OUT"c, "debug-step-out"c, KeyCode.F11, KeyFlag.Shift)).disableByDefault();
 
+/// the editor's expression at the caret, the right click or the selection as a watch (#650)
+const Action ACTION_DEBUG_ADD_WATCH = (new Action(IDEActions.DebugAddWatch, "MENU_DEBUG_ADD_WATCH"c, null)).disableByDefault();
+/// a variable of the Variables panel as a watch (#650): its own id, so the main menu's Add watch (the editor's
+/// expression) isn't enabled by the panel
+const Action ACTION_DEBUG_ADD_VARIABLE_WATCH = new Action(IDEActions.DebugAddVariableWatch, "MENU_DEBUG_ADD_WATCH"c, null);
+/// a watch expression typed in (#650)
+const Action ACTION_DEBUG_NEW_WATCH = new Action(IDEActions.DebugNewWatch, "MENU_DEBUG_NEW_WATCH"c, null);
+const Action ACTION_DEBUG_EDIT_WATCH = new Action(IDEActions.DebugEditWatch, "MENU_DEBUG_EDIT_WATCH"c, null);
+const Action ACTION_DEBUG_REMOVE_WATCH = new Action(IDEActions.DebugRemoveWatch, "MENU_DEBUG_REMOVE_WATCH"c, null);
+const Action ACTION_DEBUG_REMOVE_ALL_WATCHES = new Action(IDEActions.DebugRemoveAllWatches, "MENU_DEBUG_REMOVE_ALL_WATCHES"c, null);
 const Action ACTION_DEBUG_TOGGLE_BREAKPOINT = (new Action(IDEActions.DebugToggleBreakpoint, "MENU_DEBUG_BREAKPOINT_TOGGLE"c, null, KeyCode.F9, 0)).disableByDefault();
 const Action ACTION_DEBUG_ENABLE_BREAKPOINT = (new Action(IDEActions.DebugEnableBreakpoint, "MENU_DEBUG_BREAKPOINT_ENABLE"c, null, KeyCode.F9, KeyFlag.Shift)).disableByDefault();
 const Action ACTION_DEBUG_DISABLE_BREAKPOINT = (new Action(IDEActions.DebugDisableBreakpoint, "MENU_DEBUG_BREAKPOINT_DISABLE"c, null, KeyCode.F9, KeyFlag.Control)).disableByDefault();

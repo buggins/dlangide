@@ -76,6 +76,18 @@ class WorkspaceSettings : SettingsFile {
         obj.strArray = items;
     }
 
+    /// the debugger's watch expressions (#650)
+    @property string[] watchExpressions() {
+        Setting obj = _setting.settingByPath("watchExpressions", SettingType.ARRAY);
+        return obj.strArray;
+    }
+
+    /// update the debugger's watch expressions (#650)
+    @property void watchExpressions(string[] expressions) {
+        Setting obj = _setting.settingByPath("watchExpressions", SettingType.ARRAY);
+        obj.strArray = expressions;
+    }
+
     /// last selected workspace item in workspace explorer
     @property string selectedWorkspaceItem() {
         Setting obj = _setting.settingByPath("selectedWorkspaceItem", SettingType.STRING);
