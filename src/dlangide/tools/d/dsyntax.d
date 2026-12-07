@@ -688,8 +688,8 @@ class SimpleDSyntaxSupport : SyntaxSupport {
             newContent ~= txt;
             EditOperation op2 = new EditOperation(EditAction.Replace, TextRange(startPos, endPos), newContent);
             _opInProgress = true;
+            scope(exit) _opInProgress = false; // also if it throws: else no more smart indents (#632)
             _content.performOperation(op2, source);
-            _opInProgress = false;
         }
     }
 
@@ -710,8 +710,8 @@ class SimpleDSyntaxSupport : SyntaxSupport {
                 txt = txt ~ "}";
                 EditOperation op2 = new EditOperation(EditAction.Replace, TextRange(TextPosition(line, 0), TextPosition(line, lineMeasurement.firstNonSpace >= 0 ? lineMeasurement.firstNonSpace + 1 : 0)), [txt]);
                 _opInProgress = true;
+                scope(exit) _opInProgress = false; // also if it throws: else no more smart indents (#632)
                 _content.performOperation(op2, source);
-                _opInProgress = false;
             }
         }
     }
@@ -733,3 +733,45 @@ class SimpleDSyntaxSupport : SyntaxSupport {
 
 }
 
+
+/// A smart indent whose edit throws (read-only content) doesn't turn the smart indent off for good (#632)
+unittest {
+    import dlangui.core.editable : EditableContent, EditOperation, EditAction, TextRange, TextPosition;
+    auto content = new EditableContent(true);
+    content.text = "void f() {g();"d;
+    auto syntax = new SimpleDSyntaxSupport("test.d");
+    content.syntaxSupport = syntax;
+    auto other = new Object;
+    auto enter = new EditOperation(EditAction.Replace, TextRange(TextPosition(0, 10), TextPosition(0, 10)), [""d, ""d]);
+    assert(content.performOperation(enter, other)); // no listener: not indented
+    assert(content.text == "void f() {\ng();"d);
+    content.readOnly = true;
+    bool thrown;
+    try {
+        syntax.applySmartIndent(enter, other);
+    } catch (Exception e) {
+        assert(e.msg == "content is readonly", e.msg);
+        thrown = true;
+    }
+    assert(thrown);
+    content.readOnly = false;
+    syntax.applySmartIndent(enter, other);
+    assert(content.text == "void f() {\n    g();"d);
+    // the same for the indent of a typed '}'
+    content.text = "void f() {\n  "d;
+    auto brace = new EditOperation(EditAction.Replace, TextRange(TextPosition(1, 2), TextPosition(1, 2)), ["}"d]);
+    assert(content.performOperation(brace, other));
+    assert(content.text == "void f() {\n  }"d);
+    content.readOnly = true;
+    thrown = false;
+    try {
+        syntax.applySmartIndent(brace, other);
+    } catch (Exception e) {
+        assert(e.msg == "content is readonly", e.msg);
+        thrown = true;
+    }
+    assert(thrown);
+    content.readOnly = false;
+    syntax.applySmartIndent(brace, other);
+    assert(content.text == "void f() {\n}"d);
+}
