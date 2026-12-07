@@ -371,6 +371,39 @@ struct ProjectConfiguration {
     }
 }
 
+/// a name as part of a file name: characters not allowed in file names on Windows (and control characters) replaced
+/// with '-', e.g. DUB subpackage names `parent:sub` (#634: on NTFS `dlangui:d3d.settings` is a stream of a file
+/// `dlangui`; FAT and many network shares refuse it). Names that differ only there map to the same name: rare.
+string fileNamePart(string name) {
+    import std.array : appender;
+    import std.string : indexOf;
+    auto res = appender!string;
+    foreach (dchar ch; name)
+        res.put(ch < ' ' || `<>:"/\|?*`.indexOf(ch) >= 0 ? '-' : ch);
+    return res.data;
+}
+
+/// the project settings from `fileName`, or once from `oldFileName` (the name before #634) if only that file
+/// exists; saved to `fileName` with the defaults added
+ProjectSettings openProjectSettings(string fileName, string oldFileName) {
+    auto res = new ProjectSettings(fileName);
+    res.updateDefaults();
+    bool fromOld;
+    try {
+        fromOld = oldFileName != fileName && !fileName.exists && oldFileName.exists && oldFileName.isFile;
+    } catch (Exception e) {
+        // a name the file system refuses: no settings of the old name to read
+    }
+    if (fromOld) {
+        res.load(oldFileName);
+        res.filename = fileName;
+    } else {
+        res.load();
+    }
+    res.save();
+    return res;
+}
+
 /// DLANGIDE D project
 class Project : WorkspaceItem {
     import dlangide.workspace.idesettings : IDESettings;
@@ -461,17 +494,15 @@ class Project : WorkspaceItem {
     }
 
     @property ProjectSettings settings() {
-        if (!_settingsFile) {
-            _settingsFile = new ProjectSettings(settingsFileName);
-            _settingsFile.updateDefaults();
-            _settingsFile.load();
-            _settingsFile.save();
-        }
+        if (!_settingsFile)
+            _settingsFile = openProjectSettings(settingsFileName, buildNormalizedPath(dir, toUTF8(name) ~ ".settings"));
         return _settingsFile;
     }
 
+    /// `<project dir>/<project name>.settings`, characters not allowed in file names replaced (#634: DUB
+    /// subpackages are named `parent:sub`)
     @property string settingsFileName() {
-        return buildNormalizedPath(dir, toUTF8(name) ~ ".settings");
+        return buildNormalizedPath(dir, fileNamePart(toUTF8(name)) ~ ".settings");
     }
 
     @property bool isDependency() { return _isDependency; }
@@ -595,7 +626,7 @@ class Project : WorkspaceItem {
     @property void workspace(Workspace p) { _workspace = p; }
 
     @property string defWorkspaceFile() {
-        return buildNormalizedPath(_filename.dirName, toUTF8(name) ~ WORKSPACE_EXTENSION);
+        return buildNormalizedPath(_filename.dirName, fileNamePart(toUTF8(name)) ~ WORKSPACE_EXTENSION); // (#634)
     }
 
     @property bool isExecutable() {
@@ -1299,4 +1330,33 @@ string[] detectImportPathsForCompiler(string compiler) {
     } catch (Exception e) {
         return null;
     }
+}
+
+// settings file names without ':' (#634); settings saved under the old name are read once
+unittest {
+    import std.conv : to;
+    assert(fileNamePart("dlangui:d3d") == "dlangui-d3d");
+    assert(fileNamePart("a<b>c\"d/e\\f|g?h*i\tj") == "a-b-c-d-e-f-g-h-i-j");
+    assert(fileNamePart("plain-name_1.x") == "plain-name_1.x");
+    assert(fileNamePart("ünï") == "ünï");
+
+    string dir = buildPath(tempDir, "dlangide-test-634-" ~ thisProcessID.to!string);
+    mkdirRecurse(dir);
+    scope(exit) rmdirRecurse(dir);
+    string fn = buildPath(dir, "p-sub.settings");
+    string oldFn = buildPath(dir, "p_old.settings"); // (a name every file system takes; ':' in real use)
+    // no file: defaults, saved
+    auto s1 = openProjectSettings(fn, oldFn);
+    assert(fn.exists && s1.buildSettings.getString("toolchain") == "default");
+    s1.buildSettings.setString("toolchain", "ldc");
+    s1.save(oldFn); // as saved before #634
+    remove(fn);
+    // only the old file: read, saved under the new name
+    auto s2 = openProjectSettings(fn, oldFn);
+    assert(s2.filename == fn && fn.exists && s2.buildSettings.getString("toolchain") == "ldc");
+    // both: the new file wins
+    s2.buildSettings.setString("toolchain", "dmd");
+    s2.save();
+    auto s3 = openProjectSettings(fn, oldFn);
+    assert(s3.buildSettings.getString("toolchain") == "dmd");
 }
