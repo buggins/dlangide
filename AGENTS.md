@@ -239,7 +239,8 @@ Files changed by other programs (#621/#622, #623/#624; dlangui's external change
     (each with `dub_additional_params`), and recent workspaces.
   - `workspacesettings.d`, `WorkspaceSettings`: `<workspace>.wssettings`, next to the `.dlangidews` file (gitignored in user projects).
     Holds the open files, breakpoints, bookmarks and startup project.
-  - `projectsettings.d`, `ProjectSettings`: `<project>.settings`. Holds the build and run options (arguments, working dir, external terminal).
+  - `projectsettings.d`, `ProjectSettings`: `<project>.settings`, characters not allowed in file names replaced
+    (`fileNamePart()`: subpackage `dlangui:d3d` -> `dlangui-d3d.settings`; a file of the old name is read once, #634). Holds the build and run options (arguments, working dir, external terminal).
 - `settingsDir` is `AppFrame.settingsDir` from dlangui, which is `appDataPath(".dlangide")`:
   - Linux and macOS: `~/.dlangide/`
   - Windows: `%APPDATA%\.dlangide\`
