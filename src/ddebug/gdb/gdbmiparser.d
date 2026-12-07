@@ -231,6 +231,18 @@ bool isDStringType(string type) {
     return t == "string" || t == "wstring" || t == "dstring" || t.endsWith("char[]") || t.endsWith("char)[]");
 }
 
+/// true if a variable object can get a new value with `-var-assign` (#651): one without children (GDB and mago-mi
+/// refuse compound values: structs, arrays, strings as length and pointer), or a pointer (its child is the target)
+bool isAssignableVarObj(string type, int numChild) {
+    return numChild == 0 || withoutSpaces(type).endsWith("*");
+}
+
+unittest {
+    assert(isAssignableVarObj("int", 0) && isAssignableVarObj("double", 0) && isAssignableVarObj("Foo *", 1));
+    assert(isAssignableVarObj("char*", 1) && !isAssignableVarObj("Foo", 2) && !isAssignableVarObj("string", 2));
+    assert(!isAssignableVarObj("int[]", 2) && !isAssignableVarObj("int[3]", 3));
+}
+
 /// true for D dynamic arrays other than strings (`int[]`, `P[]`), which GDB shows as length and pointer
 bool isDDynamicArrayType(string type) {
     string t = withoutSpaces(type);

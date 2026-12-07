@@ -92,7 +92,7 @@ Baseline on 2026-11-28 with LDC 1.36.0 and DUB 1.36.0 on Linux (WSL2):
 | `dub test` | OK, "12 modules passed unittests" |
 
 Dependencies (`dub.json`):
-- `dlangui`: a version dependency from code.dlang.org, `"~>0.28.0"` (#637, 2026-12-06; `~>0.27.0` since #633; `~>0.26.0` since #629, PR #631; `~>0.25.1` since #623, PR #624; `~>0.25.0` since #621; `~>0.24.0` since #617; `~>0.23.0` since #610, PR #612; `~>0.22.0` since #594, PR #595), also in
+- `dlangui`: a version dependency from code.dlang.org, `"~>0.29.0"` (#651, 2026-12-07: grid cell editing; `~>0.28.0` since #637; `~>0.27.0` since #633; `~>0.26.0` since #629, PR #631; `~>0.25.1` since #623, PR #624; `~>0.25.0` since #621; `~>0.24.0` since #617; `~>0.23.0` since #610, PR #612; `~>0.22.0` since #594, PR #595), also in
   `workspaces/tetris/dub.json`, `windows/makeicon.d` and the "DlangUI: hello world app" new-project template
   (`DUB_JSON_DLANGUI_HELLOWORLD` in `src/dlangide/ui/newproject.d`; it sat at `~>0.13.1` until PR #595). Before, it
   was a git dependency pinned to a release commit (#551 v0.19.0, #563 v0.20.0, #573 v0.21.0, #582 v0.21.1), because code.dlang.org listed only dlangui 0.13.1 until
@@ -197,7 +197,7 @@ Other modules:
 | `terminal.d` | `TerminalWidget` + `TerminalDevice` (pty-based VT emulation for program/debuggee I/O, posix) |
 | `searchPanel.d` | `SearchWidget`: find in files |
 | `debuggerui.d` | `DebuggerUIHandler`: links the debugger callbacks to the UI (current line, stack, locals, breakpoints) |
-| `stackpanel.d`, `watchpanel.d` | Debugger stack and variables dock windows (`StringGridWidget`) |
+| `stackpanel.d`, `watchpanel.d` | Debugger stack (`StringGridWidget`) and variables (`TreeGridWidget`: Locals, Autos, Watch; values set by cell editing, `-var-assign`, #651) |
 | `homescreen.d` | Start page (recent workspaces, links) |
 | `newproject.d`, `newfile.d`, `newfolder.d` | Wizards. Project templates: hello world app, DlangUI hello world, vibe.d hello world, empty app, empty library. Sources are embedded as D string literals. |
 | `settings.d` | Builds the `SettingsDialog` pages for the IDE and project settings |
@@ -304,7 +304,7 @@ It runs in the internal terminal on posix, or in an external terminal (`terminal
   ships en/ru/pl only, so es/cs/de here also carry translations of dlangui's external change strings and of
   `ACTION_SAVE`/`ACTION_CLOSE`/`ACTION_IGNORE`/`ACTION_CANCEL`; add new dlangui UI strings there when dlangui adds some.
   en/ru/de have the settings page strings; es/cs are partial (English fallback).
-- By default the IDE builds against the **dlangui release from code.dlang.org** (`~>0.28.0`, #637), not `../dlangui`. Use a path override when testing dlangui changes.
+- By default the IDE builds against the **dlangui release from code.dlang.org** (`~>0.29.0`, #651), not `../dlangui`. Use a path override when testing dlangui changes.
 - The `libs-windows` gdi32/user32 workaround (#439) is removed in #449: dlangui 0.11 links them itself (buggins/dlangui#711).
 - `src/dlangide.d` has a lot of commented-out test code (`USE_WIN_DEBUG`, `USE_GDB_DEBUG`, lldb tests).
 - A debug build writes `dcd.log` to the current directory. It is gitignored as `*.log`.

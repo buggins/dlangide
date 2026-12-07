@@ -1069,6 +1069,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             _var.value = obj.value;
             _var.type = obj.type;
             _var.numChildren = shownChildCount(obj.type, obj.numChild);
+            _var.editable = isAssignableVarObj(obj.type, obj.numChild); // (an expression like `x + 1` fails: #651)
             // mago-mi's values are complete (#639)
             if (!isMagoDebugger && (obj.value == "{...}" || isDStringType(obj.type)
                     || (obj.numChild > 0 && obj.value.startsWith("["))))
@@ -1109,6 +1110,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                     _rootVarObjects ~= obj.name;
                     _varObjects[_var.id] = VarObjInfo(obj.name, _var.name, obj.type);
                     _var.numChildren = shownChildCount(obj.type, obj.numChild);
+                    _var.editable = isAssignableVarObj(obj.type, obj.numChild); // (#651)
                     if (_var.type.empty)
                         _var.type = obj.type;
                 } else {
@@ -1141,6 +1143,40 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             submitRequest(new ArrayLengthRequest(threadId, frame, id, info));
         else
             submitRequest(new VarListChildrenRequest(threadId, frame, id, info.varObj, info.expr, false));
+    }
+
+    /// assigns an expression to a variable with `-var-assign` (#651); the caller requests the context again after a
+    /// successful assignment (other values may depend on the changed one)
+    void assignVariable(ulong threadId, int frame, ulong generation, string id, string expression) {
+        if (generation != _varGeneration) {
+            _callback.onVariableAssigned(generation, id, false, null); // the variables were replaced
+            return;
+        }
+        VarObjInfo* p = id in _varObjects;
+        if (!p) {
+            _callback.onVariableAssigned(generation, id, false, null);
+            return;
+        }
+        submitRequest(new VarAssignRequest(generation, id, p.varObj, expression));
+    }
+
+    /// `-var-assign`: `^done,value="..."` or `^error,msg="..."`
+    class VarAssignRequest : GDBRequest {
+        private ulong _generation;
+        private string _id;
+        this(ulong generation, string id, string varObj, string expression) {
+            _generation = generation;
+            _id = id;
+            command = "-var-assign " ~ varObj ~ " " ~ quoteMIExpr(expression);
+        }
+        override void onResult() {
+            _callback.onVariableAssigned(_generation, _id, true, params ? params.getString("value") : null);
+        }
+        override void onError() {
+            string msg = params ? params.getString("msg") : null;
+            _callback.onVariableAssigned(_generation, _id, false, msg.length ? msg : "-var-assign failed");
+        }
+        override void onOtherResult() { onError(); }
     }
 
     /// `-var-list-children` of a variable: the children get variable objects, compound values are read with
@@ -1192,6 +1228,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 v.value = c.value;
                 v.numChildren = shownChildCount(c.type, c.numChild);
                 v.expr = expr;
+                v.editable = isAssignableVarObj(c.type, c.numChild); // (#651)
                 _varObjects[v.id] = VarObjInfo(c.name, expr, c.type);
                 children ~= v;
                 // mago-mi's values are complete (#639)
@@ -1710,4 +1747,40 @@ string appendThreadParam(string src, ulong threadId) {
     if (!threadId)
         return src;
     return src ~= " --thread " ~ to!string(threadId);
+}
+
+// -var-assign (#651): the command quotes the expression; an assignment to variables that were replaced, or to an id
+// without a variable object, is answered at once as failed, without a message
+unittest {
+    static class Recorder : DebuggerCallback {
+        string[] results;
+        void onProgramExecutionStatus(ProgramExecution process, ExecutionStatus status, int exitCode) {}
+        void onDebuggerMessage(string msg) {}
+        void onProgramLoaded(bool successful, bool debugInfoLoaded) {}
+        void onDebugState(DebuggingState state, StateChangeReason reason, DebugFrame location, Breakpoint bp) {}
+        void onResponse(ResponseCode code, string msg) {}
+        void onDebugContextInfo(DebugThreadList info, ulong threadId, int frame) {}
+        void onVariableChildren(ulong generation, string id, DebugVariable[] children) {}
+        void onVariableInfo(ulong generation, DebugVariable[] variables) {}
+        void onWatchValues(ulong generation, DebugVariable[] values) {}
+        void onVariableAssigned(ulong generation, string id, bool success, string message) {
+            results ~= to!string(generation) ~ " " ~ id ~ " " ~ to!string(success) ~ " " ~ (message is null ? "null" : message);
+        }
+    }
+    auto gdb = new GDBInterface();
+    auto recorder = new Recorder;
+    gdb.setDebuggerCallback(recorder);
+    assert(gdb.new VarAssignRequest(1, "a", "var1", "42").command == "-var-assign var1 42");
+    assert(gdb.new VarAssignRequest(1, "a", "var1", "x + 1").command == `-var-assign var1 "x + 1"`);
+    gdb.assignVariable(1, 0, gdb._varGeneration, "a", "42"); // no variable object
+    assert(recorder.results == [to!string(gdb._varGeneration) ~ " a false null"]);
+    recorder.results = null;
+    gdb._varObjects["a"] = GDBInterface.VarObjInfo("var1", "a", "int");
+    gdb.assignVariable(1, 0, gdb._varGeneration + 1, "a", "42"); // another generation: not sent
+    assert(recorder.results == [to!string(gdb._varGeneration + 1) ~ " a false null"]);
+    assert(gdb._requests._pendingRequests.length == 0);
+    recorder.results = null;
+    gdb.assignVariable(1, 0, gdb._varGeneration, "a", "x + 1"); // queued until GDB's prompt, answered by its result
+    assert(recorder.results.length == 0 && gdb._requests._pendingRequests.length == 1);
+    assert(gdb._requests._pendingRequests[0].command == `-var-assign var1 "x + 1"`);
 }

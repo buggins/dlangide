@@ -114,6 +114,9 @@ void clearChangedMarks(TreeItem parent) {
     }
 }
 
+/// the column of the values
+enum VALUE_COLUMN = 1;
+
 /// the variables of a stack frame as a tree (#637): Name (the tree), Value, Type
 class VariablesWindow : TreeGridWidget {
     /// called to request the children of a variable (`DebugVariable.id`) of the variables of a generation
@@ -157,6 +160,80 @@ class VariablesWindow : TreeGridWidget {
                 _expandedIds.remove(item.id);
         };
         initPopupMenu();
+        // a new value (#651): F2, a double click on the value or Set value; the debugger assigns it, then the
+        // variables are read again (the value shown until then is the old one)
+        cellEditStart = delegate(GridWidgetBase source, int col, int row, EditLine editor) {
+            if (col != VALUE_COLUMN || !canEditValue(cast(TreeItem)nodeAt(row)))
+                return false;
+            _editStartText = editor.text;
+            return true;
+        };
+        cellEditEnd = delegate(GridWidgetBase source, int col, int row, dstring text) {
+            import std.string : strip;
+            auto item = cast(TreeItem)nodeAt(row);
+            string expr = toUTF8(text).strip;
+            // unchanged: nothing to assign (the value as shown is often no expression: `97 'a'` for a char)
+            if (item && expr.length && text.strip != _editStartText.strip && assignRequested)
+                assignRequested(_generation, item.id, expr);
+            return true;
+        };
+    }
+
+    /// called to assign an expression to a variable (`DebugVariable.id`) of a generation (#651)
+    void delegate(ulong generation, string id, string expression) assignRequested;
+    /// ids of the variables that can get a new value (`DebugVariable.editable`)
+    protected bool[string] _editable;
+    protected bool _editingEnabled;
+    /// the text of the editor when the edit started
+    protected dstring _editStartText;
+
+    /// values can be edited (the program is paused); an open editor is closed when turned off (#651)
+    @property bool editingEnabled() { return _editingEnabled; }
+    /// ditto
+    @property void editingEnabled(bool enabled) {
+        _editingEnabled = enabled;
+        if (!enabled)
+            cancelEdit();
+    }
+
+    /// true if the value of `item` can be edited: not between a new stop and its variables (the rows are the
+    /// previous stop's)
+    bool canEditValue(TreeItem item) {
+        return item && _editingEnabled && assignRequested && _generation != NO_GENERATION
+            && (item.id in _editable) !is null;
+    }
+
+    /// opens the editor on the value of `item`; false if it can't be edited
+    bool editValue(TreeItem item) {
+        if (!canEditValue(item))
+            return false;
+        int row = rowOf(item);
+        return row >= 0 && editCell(VALUE_COLUMN, row);
+    }
+
+    /// F2 edits the value of the selected row (in any column; the Watch tab edits the expression of a watch row)
+    override bool onKeyEvent(KeyEvent event) {
+        if (event.action == KeyAction.KeyDown && event.keyCode == KeyCode.F2 && !isEditing
+                && !(event.flags & (KeyFlag.Control | KeyFlag.Alt | KeyFlag.Shift))) {
+            if (editValue(items.selectedItem))
+                return true;
+        }
+        return super.onKeyEvent(event);
+    }
+
+    /// a double click on an editable value edits it, also a pointer's (the expander expands it); elsewhere it
+    /// expands or collapses the row
+    override bool onMouseEvent(MouseEvent event) {
+        if (event.action == MouseAction.ButtonDown && event.button == MouseButton.Left && event.doubleClick
+                && !isEditing) {
+            int c, r;
+            Rect rc;
+            if (pointToCell(event.x - _clientRect.left, event.y - _clientRect.top, c, r, rc)
+                    && c - _headerCols == VALUE_COLUMN && r >= _headerRows)
+                if (editValue(cast(TreeItem)nodeAt(r - _headerRows)))
+                    return true;
+        }
+        return super.onMouseEvent(event);
     }
 
     protected void requestChildren(string id) {
@@ -215,30 +292,49 @@ class VariablesWindow : TreeGridWidget {
     /// the expressions of the variables shown, by id (`DebugVariable.expr`, #650)
     protected string[string] _exprs;
 
-    /// a popup menu with "Add watch" for the variables that have an expression (#650)
+    /// a popup menu with "Add watch" for the variables that have an expression (#650) and "Set value" for the ones
+    /// that can be assigned (#651)
     protected void initPopupMenu() {
         popupMenu = delegate(TreeItems source, TreeItem item) {
-            if (!addWatchRequested || !(item.id in _exprs))
+            bool watch = addWatchRequested && (item.id in _exprs);
+            bool assign = assignRequested && (item.id in _editable);
+            if (!watch && !assign)
                 return cast(MenuItem)null;
             _menuItem = item;
             selectItem(item);
             MenuItem menu = new MenuItem(null);
-            menu.add(ACTION_DEBUG_ADD_VARIABLE_WATCH);
+            if (watch)
+                menu.add(ACTION_DEBUG_ADD_VARIABLE_WATCH);
+            if (assign)
+                menu.add(ACTION_DEBUG_SET_VARIABLE_VALUE);
             return menu;
         };
         menuItemAction = delegate(const Action a) {
-            if (a.id == IDEActions.DebugAddVariableWatch && _menuItem && addWatchRequested) {
-                if (string* expr = _menuItem.id in _exprs)
-                    addWatchRequested(*expr);
-                return true;
-            }
-            return false;
+            return handleVariableAction(a.id, _menuItem);
         };
+    }
+
+    /// Add watch and Set value for `item`
+    protected bool handleVariableAction(int actionId, TreeItem item) {
+        if (actionId == IDEActions.DebugAddVariableWatch && item && addWatchRequested) {
+            if (string* expr = item.id in _exprs)
+                addWatchRequested(*expr);
+            return true;
+        }
+        if (actionId == IDEActions.DebugSetVariableValue) {
+            editValue(item);
+            return true;
+        }
+        return false;
     }
 
     override bool handleActionStateRequest(const Action a) {
         if (a.id == IDEActions.DebugAddVariableWatch) {
             a.state = ACTION_STATE_ENABLED;
+            return true;
+        }
+        if (a.id == IDEActions.DebugSetVariableValue) {
+            a.state = canEditValue(_menuItem) ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
             return true;
         }
         return super.handleActionStateRequest(a);
@@ -277,6 +373,10 @@ class VariablesWindow : TreeGridWidget {
                 _exprs[v.id] = v.expr;
             else
                 _exprs.remove(v.id);
+            if (v.editable)
+                _editable[v.id] = true;
+            else
+                _editable.remove(v.id);
         }
         foreach (item; res.toExpand)
             item.expand(); // a lazy item: requests its children
@@ -403,6 +503,8 @@ class WatchExpressionsWindow : VariablesWindow {
             MenuItem res = new MenuItem(null);
             res.add(ACTION_DEBUG_NEW_WATCH, ACTION_DEBUG_EDIT_WATCH, ACTION_DEBUG_REMOVE_WATCH,
                 ACTION_DEBUG_REMOVE_ALL_WATCHES);
+            if (_menuItem && assignRequested && (_menuItem.id in _editable))
+                res.add(ACTION_DEBUG_SET_VARIABLE_VALUE); // (#651)
             return res;
         }
         popupMenu = delegate(TreeItems source, TreeItem item) {
@@ -416,7 +518,7 @@ class WatchExpressionsWindow : VariablesWindow {
             return menu();
         };
         menuItemAction = delegate(const Action a) {
-            return handleWatchAction(a.id, _menuItem);
+            return handleWatchAction(a.id, _menuItem) || handleVariableAction(a.id, _menuItem);
         };
     }
 
@@ -640,6 +742,9 @@ class WatchPanel : DockWindow {
         _watches.childrenRequested = &onChildrenRequested;
         _locals.addWatchRequested = &onAddWatchRequested;
         _autos.addWatchRequested = &onAddWatchRequested;
+        _locals.assignRequested = &onAssignRequested;
+        _autos.assignRequested = &onAssignRequested;
+        _watches.assignRequested = &onAssignRequested;
         _watches.expressionsChanged = delegate(string[] list) {
             if (watchExpressionsChanged)
                 watchExpressionsChanged(list);
@@ -738,6 +843,21 @@ class WatchPanel : DockWindow {
         _locals.resetStops();
         _autos.resetStops();
         _watches.resetStops();
+    }
+
+    /// called to assign an expression to a variable of the current frame (#651)
+    void delegate(ulong threadId, int frame, ulong generation, string id, string expression) variableAssignRequested;
+
+    protected void onAssignRequested(ulong generation, string id, string expression) {
+        if (variableAssignRequested)
+            variableAssignRequested(_currentThreadId, _currentFrame, generation, id, expression);
+    }
+
+    /// values can be edited while the program is paused (#651)
+    @property void paused(bool flag) {
+        _locals.editingEnabled = flag;
+        _autos.editingEnabled = flag;
+        _watches.editingEnabled = flag;
     }
 
     /// called to request the children of a variable of the current frame (#637)
@@ -1194,4 +1314,132 @@ unittest {
     assert(panel._frame is null && panel._locals.items.childCount == 0);
     panel.updateDebugInfo(list, 1, 0);
     assert(panel._frame is t.stack.frames[0] && panel._locals.items.child(0).id == "a");
+}
+
+// editing a value (#651): only the values of editable variables, while editing is enabled (paused); Enter assigns
+// the trimmed text with the generation and id; empty text assigns nothing; F2 on the selected row; Set value in the
+// popup menu; turned off (running): the editor is closed
+unittest {
+    import dlangui.widgets.styles : currentTheme, createDefaultTheme;
+    import dlangui.graphics.fonts : FontManager;
+    // the editor measures its text: one test font with fixed metrics, no glyphs (in a struct, for the import)
+    static struct TestFonts {
+        import dlangui.graphics.fonts : Font, FontManager, FontRef, FontList, FontFamily, FontFaceProps, Glyph;
+        import dlangui.core.logger : inGCFinalizer;
+        static class TestFont : Font {
+            override @property int size() { return 12; }
+            override @property int height() { return 14; }
+            override @property int weight() { return 400; }
+            override @property int baseline() { return 12; }
+            override @property bool italic() { return false; }
+            override @property string face() { return "Test"; }
+            override @property FontFamily family() { return FontFamily.SansSerif; }
+            override @property bool isNull() { return false; }
+            override Glyph * getCharGlyph(dchar ch, bool withImage = true) { return null; }
+            override void checkpoint() {}
+            override void cleanup() {}
+            override void clearGlyphCache() {}
+        }
+        static class TestFontManager : FontManager {
+            FontList _fonts;
+            ~this() {
+                if (inGCFinalizer()) return;
+                releaseFallbackFonts();
+                _fonts.clear();
+            }
+            override ref FontRef getFont(int size, int weight, bool italic, FontFamily family, string face) {
+                if (_fonts.length)
+                    return _fonts.get(0);
+                return _fonts.add(new TestFont);
+            }
+            override FontFaceProps[] getFaces() { return [FontFaceProps("Test", FontFamily.SansSerif)]; }
+            override void checkpoint() {}
+            override protected void forEachFontList(scope void delegate(ref FontList list) callback) { callback(_fonts); }
+        }
+    }
+    if (FontManager.instance !is null)
+        return; // the test's own font manager (it would replace and destroy a set one)
+    FontManager.instance = new TestFonts.TestFontManager;
+    scope(exit) FontManager.instance = null;
+    // the tree column's expander measures its image: empty caches (the images aren't found, nothing is drawn)
+    import dlangui.graphics.resources : drawableCache, DrawableCache, imageCache, ImageCache;
+    bool imageCacheCreated = imageCache is null, drawableCacheCreated = drawableCache is null;
+    if (imageCacheCreated)
+        imageCache = new ImageCache;
+    if (drawableCacheCreated)
+        drawableCache = new DrawableCache;
+    scope(exit) {
+        if (drawableCacheCreated)
+            drawableCache = null;
+        if (imageCacheCreated)
+            imageCache = null;
+    }
+    bool themeCreated = currentTheme is null;
+    if (themeCreated)
+        currentTheme = createDefaultTheme();
+    scope(exit)
+        if (themeCreated)
+            currentTheme = null;
+
+    DebugVariable v(string id, string value, bool editable, int numChildren = 0) {
+        auto res = new DebugVariable();
+        res.id = res.name = id;
+        res.value = value;
+        res.type = "int";
+        res.editable = editable;
+        res.numChildren = numChildren;
+        return res;
+    }
+    auto f = new DebugFrame();
+    f.locals = new DebugVariableList();
+    f.locals.generation = 7;
+    f.locals.variables = [v("a", "1", true), v("s", "{x = 1}", false, 1)];
+    auto w = new VariablesWindow();
+    scope(exit) destroy(w);
+    string[] assigned;
+    w.assignRequested = delegate(ulong generation, string id, string expr) {
+        assigned ~= format("%s %s %s", generation, id, expr);
+    };
+    w.setFrame(f, "place");
+    TreeItem a = w.items.findItemById("a"), s = w.items.findItemById("s");
+    void enter() {
+        w.cellEditor.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.RETURN, 0));
+        w.cellEditor.onKeyEvent(new KeyEvent(KeyAction.KeyUp, KeyCode.RETURN, 0));
+    }
+    // not paused: no editing
+    assert(!w.canEditValue(a) && !w.editValue(a));
+    w.editingEnabled = true;
+    assert(w.canEditValue(a) && !w.canEditValue(s) && !w.editValue(s));
+    // the value column only
+    int row = w.rowOf(a);
+    assert(row >= 0 && !w.editCell(0, row) && !w.editCell(2, row));
+    assert(w.editValue(a) && w.isEditing && w.editCol == VALUE_COLUMN && w.cellEditor.text == "1"d);
+    w.cellEditor.text = "  x + 1 "d;
+    enter();
+    assert(assigned == ["7 a x + 1"] && !w.isEditing);
+    // empty or unchanged: nothing assigned
+    assert(w.editValue(a));
+    w.cellEditor.text = " "d;
+    enter();
+    assert(assigned.length == 1 && !w.isEditing);
+    assert(w.editValue(a));
+    enter();
+    assert(assigned.length == 1 && !w.isEditing);
+    // between a new stop and its variables: the rows are the previous stop's
+    w.newStop();
+    assert(!w.canEditValue(a) && !w.editValue(a));
+    w.setFrame(f, "place");
+    // F2 on the selected row
+    w.selectItem(a);
+    assert(w.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.F2, 0)) && w.isEditing);
+    // running: closed, nothing assigned
+    w.editingEnabled = false;
+    assert(!w.isEditing && assigned.length == 1);
+    // Set value in the popup menu: for editable variables only
+    w.editingEnabled = true;
+    MenuItem menu = w.popupMenu(w.items, a);
+    assert(menu && menu.subitemCount == 1 && menu.subitem(0).action.id == IDEActions.DebugSetVariableValue);
+    assert(w.popupMenu(w.items, s) is null); // no expression, not editable
+    assert(w.menuItemAction(ACTION_DEBUG_SET_VARIABLE_VALUE) && w.isEditing && w.editRow == row);
+    w.cancelEdit();
 }
