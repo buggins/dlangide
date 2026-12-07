@@ -40,11 +40,22 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     /// called when program execution is stopped
     void onProgramExecutionStatus(ProgramExecution process, ExecutionStatus status, int exitCode) {
         Log.d("Debugger exit status: ", status, " ", exitCode);
+        endSession();
+        _ide.debugFinished(process, status, exitCode);
+        //_callbackDelegate( delegate() { _callback.onProgramExecutionStatus(this, status, exitCode); } );
+    }
+
+    /**
+        Ends the session's UI (execution line, debug panels and layout); later callbacks are ignored. Called at the
+        exit status, or before it when the IDE stops the session to run another program (#663): the exit status
+        comes later, maybe while the other program runs.
+    */
+    void endSession() {
+        if (_finished)
+            return;
         _finished = true;
         updateLocation(null);
         switchToDevelopPerspective();
-        _ide.debugFinished(process, status, exitCode);
-        //_callbackDelegate( delegate() { _callback.onProgramExecutionStatus(this, status, exitCode); } );
     }
 
     /// send debug context (threads, stack frames, local vars...)
