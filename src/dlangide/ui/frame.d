@@ -233,6 +233,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 break;
         }
         _statusLine.setBackgroundOperationStatus(null, null);
+        // not always set by a stopped state: Debug > Stop while paused ends the session without one (#664);
+        // nothing ran if it couldn't start
+        if (status != ExecutionStatus.Error)
+            _statusLine.setStatusText(trMsg("MSG_STATUS_STOPPED"));
         requestActionsUpdate(); // Stop disabled, Run and Debug enabled again (#647)
     }
 
