@@ -527,6 +527,44 @@ class WatchExpressionsWindow : VariablesWindow {
     }
 }
 
+/**
+    The place of a stop: values are compared at stops in the same thread, function and stack depth (#638). The
+    function without the code offset mago-mi adds (`D main+0x3a`): the same function at another line is the same
+    place (#666).
+*/
+string stopPlace(ulong threadId, string func, ptrdiff_t depth) {
+    return format("%s %s %s", threadId, functionWithoutOffset(func), depth);
+}
+
+/// `func` without a `+0x<hex>` code offset at its end (mago-mi: function name and offset, `D main+0x3a`; #666)
+string functionWithoutOffset(string func) {
+    import std.string : lastIndexOf;
+    ptrdiff_t i = func.lastIndexOf("+0x");
+    if (i <= 0)
+        return func;
+    foreach (ch; func[i + 3 .. $])
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')))
+            return func;
+    return i + 3 < func.length ? func[0 .. i] : func;
+}
+
+unittest {
+    assert(functionWithoutOffset("D main+0x3a") == "D main");
+    assert(functionWithoutOffset("D main+0xD5") == "D main");
+    assert(functionWithoutOffset("D main") == "D main");
+    assert(functionWithoutOffset("app.foo(int)") == "app.foo(int)");
+    assert(functionWithoutOffset("f+0x") == "f+0x");
+    assert(functionWithoutOffset("f+0xzz") == "f+0xzz");
+    assert(functionWithoutOffset("+0x10") == "+0x10");
+    assert(functionWithoutOffset(null) is null);
+    // two lines of a function are one place with mago-mi (GDB: no offset); another depth or thread is another place
+    assert(stopPlace(1, "D main+0x3a", 2) == stopPlace(1, "D main+0xd5", 2));
+    assert(stopPlace(1, "D main+0x3a", 2) == stopPlace(1, "D main", 2));
+    assert(stopPlace(1, "D main+0x3a", 2) != stopPlace(1, "D main+0x3a", 3));
+    assert(stopPlace(1, "D main+0x3a", 2) != stopPlace(2, "D main+0x3a", 2));
+    assert(stopPlace(1, "app.foo+0x10", 2) != stopPlace(1, "app.bar+0x10", 2));
+}
+
 /// the children requests on their way to the debugger: Locals and Autos show the same frame, and an item expanded in
 /// both is requested once (the reply goes to both)
 struct PendingChildrenRequests {
@@ -661,9 +699,7 @@ class WatchPanel : DockWindow {
                 }
             }
         }
-        // values are compared at stops in the same thread, function and stack depth (#638)
-        string place = _frame ? format("%s %s %s", _currentThreadId, _frame.func, _selectedThread.length - _currentFrame)
-            : null;
+        string place = _frame ? stopPlace(_currentThreadId, _frame.func, _selectedThread.length - _currentFrame) : null;
         _locals.setFrame(_frame, place);
         _autos.setFrame(_frame, place);
         _watches.setFrame(_frame, place);
