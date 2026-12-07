@@ -2,6 +2,7 @@
 
 import core.sync.condition;
 import core.sync.mutex;
+import dlangui.core.logger : inGCFinalizer;
 
 class BlockingQueue(T) {
 
@@ -20,6 +21,10 @@ class BlockingQueue(T) {
     }
 
     ~this() {
+        // the mutex and the condition are GC objects: when the GC runs this destructor, they may be finalized
+        // already (a segfault at exit, #642's unittest); the GC frees them itself
+        if (inGCFinalizer())
+            return;
         close();
         if (_condition) {
             destroy(_condition);
