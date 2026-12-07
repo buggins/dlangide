@@ -24,6 +24,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     private StackPanel _stackPanel;
     private DebugThreadList _debugInfo;
     private ulong _currentThreadId;
+    /// true after the session ended: callbacks queued before it ended are ignored (#642)
+    private bool _finished;
 
     this(IDEFrame ide, Debugger debugger) {
         _ide = ide;
@@ -34,6 +36,7 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     /// called when program execution is stopped
     void onProgramExecutionStatus(ProgramExecution process, ExecutionStatus status, int exitCode) {
         Log.d("Debugger exit status: ", status, " ", exitCode);
+        _finished = true;
         updateLocation(null);
         switchToDevelopPerspective();
         _ide.debugFinished(process, status, exitCode);
@@ -43,21 +46,27 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     /// send debug context (threads, stack frames, local vars...)
     void onDebugContextInfo(DebugThreadList info, ulong threadId, int frameId) {
         Log.d("Debugger context received threadId=", threadId, " frameId=", frameId);
+        if (_finished)
+            return;
         _debugInfo = info;
         _currentThreadId = threadId;
-        _stackPanel.updateDebugInfo(info, threadId, frameId);
-        _watchPanel.updateDebugInfo(info, threadId, frameId);
+        // a context requested before the program exited can arrive after switchToDevelopPerspective()
+        // has removed the panels (#642)
+        if (_stackPanel)
+            _stackPanel.updateDebugInfo(info, threadId, frameId);
+        if (_watchPanel)
+            _watchPanel.updateDebugInfo(info, threadId, frameId);
     }
 
     /// the children of a variable (#637)
     void onVariableChildren(ulong generation, string id, DebugVariable[] children) {
-        if (_watchPanel)
+        if (_watchPanel && !_finished)
             _watchPanel.onVariableChildren(generation, id, children);
     }
 
     /// the locals with their types and numbers of children (#637)
     void onVariableInfo(ulong generation, DebugVariable[] variables) {
-        if (_watchPanel)
+        if (_watchPanel && !_finished)
             _watchPanel.onVariableInfo(generation, variables);
     }
 
@@ -83,6 +92,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
 
     /// debugger is started and loaded program, you can set breakpoints at this time
     void onProgramLoaded(bool successful, bool debugInfoLoaded) {
+        if (_finished)
+            return;
         _ide.logPanel.logLine(trMsg("MSG_PROGRAM_LOADED"));
         _ide.statusLine.setStatusText(trMsg("MSG_STATUS_LOADED"));
         switchToDebugPerspective();
@@ -122,6 +133,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     /// state changed: running / paused / stopped
     void onDebugState(DebuggingState state, StateChangeReason reason, DebugFrame location, Breakpoint bp) {
         Log.d("onDebugState: ", state, " reason=", reason);
+        if (_finished)
+            return; // e.g. a stop reported before the exit: no execution line in the editors after the session
         _state = state;
         // the toolbar asks for the action states (Continue, steps, Stop) only when an update is requested (#647);
         // window.update() handles the request: below, or after this UI thread event for stopped
@@ -267,4 +280,15 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         if (w)
             destroy(w);
     }
+}
+
+// debugger callbacks that arrive while the debug panels don't exist don't crash (#642): no asserts, a
+// regression is a null dereference
+unittest {
+    import ddebug.gdb.gdbinterface : GDBInterface;
+    auto proxy = new DebuggerProxy(new GDBInterface(), delegate(void delegate() runnable) { runnable(); });
+    auto handler = new DebuggerUIHandler(null, proxy); // not in debug perspective: no panels
+    handler.onDebugContextInfo(new DebugThreadList, 1, 0);
+    handler.onVariableInfo(1, null);
+    handler.onVariableChildren(1, "var1", null);
 }
