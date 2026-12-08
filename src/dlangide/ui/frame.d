@@ -1613,6 +1613,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             w.goToRequested = &goToBreakpoint;
             w.enableRequested = &enableBreakpoints;
             w.removeRequested = &removeBreakpoints;
+            w.conditionRequested = &setBreakpointCondition;
             _logPanel.getTabs.addTab(w, UIString.fromId("BREAKPOINTS_TAB"c), null, true);
             updateBreakpointsPanel();
         }
@@ -1622,8 +1623,30 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /// shows the workspace's breakpoints in the Breakpoints tab, if it is open
     protected void updateBreakpointsPanel() {
-        if (BreakpointsWidget w = breakpointsWidget())
+        if (BreakpointsWidget w = breakpointsWidget()) {
             w.breakpoints = currentWorkspace ? currentWorkspace.getBreakpoints() : null;
+            w.states = _breakpointStates;
+        }
+    }
+
+    /// what the debugger reports about the breakpoints (#78), by `Breakpoint.id`; null without a session
+    private BreakpointState[int] _breakpointStates;
+
+    /// the breakpoints' states from the debugger (null: the session ended)
+    void setBreakpointStates(BreakpointState[] states) {
+        _breakpointStates = null;
+        foreach (st; states)
+            _breakpointStates[st.id] = st;
+        if (BreakpointsWidget w = breakpointsWidget())
+            w.states = _breakpointStates;
+    }
+
+    protected void setBreakpointCondition(Breakpoint bp, string condition) {
+        if (!currentWorkspace)
+            return;
+        bp.condition = condition;
+        currentWorkspace.breakpointsModified();
+        onBreakpointsChangedByPanel();
     }
 
     /// after the panel changed the workspace's breakpoints: the editors, the debugger and the panel follow (#78)

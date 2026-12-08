@@ -101,6 +101,7 @@ enum IDEActions : int {
     BreakpointsEnableAll,
     BreakpointsDisableAll,
     BreakpointsDeleteAll,
+    BreakpointEditCondition,
 }
 
 __gshared static this() {
@@ -205,6 +206,7 @@ const Action ACTION_WINDOW_SHOW_BREAKPOINTS = new Action(IDEActions.WindowShowBr
 const Action ACTION_BREAKPOINT_GO_TO = new Action(IDEActions.BreakpointGoTo, "MENU_BREAKPOINT_GO_TO"c);
 const Action ACTION_BREAKPOINT_ENABLE = new Action(IDEActions.BreakpointEnable, "MENU_BREAKPOINT_ENABLE"c);
 const Action ACTION_BREAKPOINT_DISABLE = new Action(IDEActions.BreakpointDisable, "MENU_BREAKPOINT_DISABLE"c);
+const Action ACTION_BREAKPOINT_EDIT_CONDITION = new Action(IDEActions.BreakpointEditCondition, "MENU_BREAKPOINT_EDIT_CONDITION"c);
 const Action ACTION_BREAKPOINT_DELETE = new Action(IDEActions.BreakpointDelete, "MENU_BREAKPOINT_DELETE"c);
 const Action ACTION_BREAKPOINTS_ENABLE_ALL = new Action(IDEActions.BreakpointsEnableAll, "MENU_BREAKPOINTS_ENABLE_ALL"c);
 const Action ACTION_BREAKPOINTS_DISABLE_ALL = new Action(IDEActions.BreakpointsDisableAll, "MENU_BREAKPOINTS_DISABLE_ALL"c);

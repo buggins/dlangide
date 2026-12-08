@@ -57,6 +57,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             return;
         _finished = true;
         updateLocation(null);
+        if (_ide)
+            _ide.setBreakpointStates(null); // hit counts are the session's (#78)
         switchToDevelopPerspective();
     }
 
@@ -80,6 +82,12 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     void onVariableChildren(ulong generation, string id, DebugVariable[] children) {
         if (_watchPanel && !_finished)
             _watchPanel.onVariableChildren(generation, id, children);
+    }
+
+    /// the breakpoints' states (#78): hit counts and functions in the Breakpoints panel
+    void onBreakpointStates(BreakpointState[] states) {
+        if (_ide && !_finished)
+            _ide.setBreakpointStates(states);
     }
 
     /// full values of variables shown in a short form (#641)

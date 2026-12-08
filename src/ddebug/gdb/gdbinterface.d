@@ -404,6 +404,57 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         Breakpoint bp;
         string number;
         int createRequestId;
+        BreakpointState state; // reported to the IDE (#78)
+        bool refused;          // GDB refused its -break-insert: no number (a pending insert has none yet either)
+    }
+
+    /// mago-mi has no breakpoint conditions (#78): `-break-insert -c` and `-break-condition` are unknown to it
+    private enum MAGO_NO_CONDITIONS = "conditions are not supported by mago-mi: stops every time";
+
+    /// reports the states of all breakpoints (#78)
+    private void reportBreakpointStates() {
+        BreakpointState[] states;
+        foreach (gdbbp; _breakpoints)
+            states ~= gdbbp.state;
+        if (_callback)
+            _callback.onBreakpointStates(states);
+    }
+
+    /// takes the address, function and hit count from a `bkpt` tuple (a `-break-insert` result or
+    /// `=breakpoint-modified`) (#78)
+    private void updateBreakpointState(GDBBreakpoint gdbbp, MIValue bkpt) {
+        string addr = bkpt.getString("addr");
+        // <PENDING>: not in the code yet; <MULTIPLE>: in several places (e.g. templates), set
+        gdbbp.state.bound = addr.length && addr != "<PENDING>";
+        string func = bkpt.getString("func");
+        if (func.length || gdbbp.state.bound)
+            gdbbp.state.func = func;
+        // mago-mi always reports 0: its hits are counted at its stops
+        if (!isMagoDebugger && bkpt["times"])
+            gdbbp.state.hitCount = bkpt.getInt("times");
+    }
+
+    /// the note or error of a breakpoint's condition: none until the debugger refuses it (#78)
+    private string conditionNote(Breakpoint bp) {
+        return bp.condition.length && isMagoDebugger ? MAGO_NO_CONDITIONS : null;
+    }
+
+    /// `-break-condition` (#78): GDB keeps the old condition if it refuses the new one
+    class BreakpointConditionRequest : GDBRequest {
+        GDBBreakpoint gdbbp;
+        this(GDBBreakpoint gdbbp, string condition) {
+            this.gdbbp = gdbbp;
+            // quoted: GDB's MI parser splits the arguments and drops the quotes of string literals (GDB 11+)
+            command = "-break-condition " ~ gdbbp.number ~ (condition.length ? " " ~ quoteMIString(condition) : "");
+        }
+        override void onResult() {
+            gdbbp.state.message = null;
+            reportBreakpointStates();
+        }
+        override void onError() {
+            gdbbp.state.message = params ? params.getString("msg") : null;
+            reportBreakpointStates();
+        }
     }
     private GDBBreakpoint findBreakpoint(Breakpoint bp) {
         foreach(gdbbp; _breakpoints) {
@@ -411,6 +462,13 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 return gdbbp;
         }
         return null;
+    }
+
+    private void removeBreakpointItem(GDBBreakpoint gdbbp) {
+        import std.algorithm : remove, countUntil;
+        ptrdiff_t i = _breakpoints.countUntil!(a => a is gdbbp);
+        if (i >= 0)
+            _breakpoints = _breakpoints.remove(i);
     }
 
     private GDBBreakpoint findBreakpointByNumber(string number) {
@@ -453,17 +511,25 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
 
     class AddBreakpointRequest : GDBRequest {
         GDBBreakpoint gdbbp;
+        private bool _sentEnabled;     // as inserted: changes made before the result are sent with it (#78)
+        private string _sentCondition;
         this(Breakpoint bp) { 
             gdbbp = new GDBBreakpoint();
             gdbbp.bp = bp;
+            _sentEnabled = bp.enabled;
+            _sentCondition = isMagoDebugger ? null : bp.condition;
             char[] cmd;
             cmd ~= "-break-insert ";
             if (!bp.enabled)
                 cmd ~= "-d "; // create disabled
+            if (bp.condition.length && !isMagoDebugger)
+                cmd ~= "-c " ~ quoteMIString(bp.condition) ~ " "; // (#78)
             cmd ~= quotePathIfNeeded(bp.fullFilePath);
             cmd ~= ":";
             cmd ~= to!string(bp.line);
             command = cmd.dup; 
+            gdbbp.state.id = bp.id;
+            gdbbp.state.message = conditionNote(bp);
             _breakpoints ~= gdbbp;
         }
 
@@ -472,7 +538,28 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 string number = bkpt.getString("number");
                 gdbbp.number = number;
                 Log.d("GDB number for breakpoint " ~ gdbbp.bp.id.to!string ~ " assigned is " ~ number);
+                updateBreakpointState(gdbbp, bkpt);
+                // changed while the insert was on its way (#78): removed, switched, another condition
+                import std.algorithm : canFind;
+                if (!_breakpoints.canFind!(a => a is gdbbp)) {
+                    if (number.length)
+                        submitRequest(("-break-delete " ~ number).dup);
+                    return;
+                }
+                if (number.length && gdbbp.bp.enabled != _sentEnabled)
+                    submitRequest(((gdbbp.bp.enabled ? "-break-enable " : "-break-disable ") ~ number).dup);
+                if (number.length && !isMagoDebugger && gdbbp.bp.condition != _sentCondition)
+                    submitRequest(new BreakpointConditionRequest(gdbbp, gdbbp.bp.condition));
             }
+            reportBreakpointStates();
+        }
+
+        override void onError() {
+            // e.g. a condition GDB can't evaluate there: the breakpoint isn't set (no number)
+            gdbbp.refused = true;
+            gdbbp.state.bound = false;
+            gdbbp.state.message = params ? params.getString("msg") : null;
+            reportBreakpointStates();
         }
     }
 
@@ -491,10 +578,12 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 }
             if (!found) {
                 // read the number before the later entries are shifted over this slot: after the shift it is the
-                // next breakpoint's
-                if (breakpointsToDelete.length)
-                    breakpointsToDelete ~= ",";
-                breakpointsToDelete ~= _breakpoints[i].number;
+                // next breakpoint's; none if GDB refused it or hasn't answered its insert yet (#78)
+                if (_breakpoints[i].number.length) {
+                    if (breakpointsToDelete.length)
+                        breakpointsToDelete ~= ",";
+                    breakpointsToDelete ~= _breakpoints[i].number;
+                }
                 for (int j = i; j < _breakpoints.length - 1; j++)
                     _breakpoints[j] = _breakpoints[j + 1];
                 _breakpoints.length = _breakpoints.length - 1;
@@ -503,18 +592,37 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         // checking for added or updated breakpoints
         foreach(bp; breakpoints) {
             GDBBreakpoint existing = findBreakpoint(bp);
+            if (existing && existing.bp.condition != bp.condition) {
+                if (existing.refused) {
+                    // GDB refused it (e.g. for its condition): inserted again with the new one (#78)
+                    removeBreakpointItem(existing);
+                    existing = null;
+                } else {
+                    existing.bp.condition = bp.condition;
+                    if (isMagoDebugger) {
+                        existing.state.message = conditionNote(bp);
+                        reportBreakpointStates();
+                    } else if (existing.number.length) {
+                        submitRequest(new BreakpointConditionRequest(existing, bp.condition));
+                    } // else its insert is on its way: sent with its result
+                }
+            }
             if (!existing) {
                 submitRequest(new AddBreakpointRequest(bp));
             } else {
                 if (bp.enabled && !existing.bp.enabled) {
-                    if (breakpointsToEnable.length)
-                        breakpointsToEnable ~= ",";
-                    breakpointsToEnable ~= existing.number;
+                    if (existing.number.length) {
+                        if (breakpointsToEnable.length)
+                            breakpointsToEnable ~= ",";
+                        breakpointsToEnable ~= existing.number;
+                    }
                     existing.bp.enabled = true;
                 } else if (!bp.enabled && existing.bp.enabled) {
-                    if (breakpointsToDisable.length)
-                        breakpointsToDisable ~= ",";
-                    breakpointsToDisable ~= existing.number;
+                    if (existing.number.length) {
+                        if (breakpointsToDisable.length)
+                            breakpointsToDisable ~= ",";
+                        breakpointsToDisable ~= existing.number;
+                    }
                     existing.bp.enabled = false;
                 }
             }
@@ -583,6 +691,10 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
 		        Log.v("handling breakpoint-hit");
                 if (GDBBreakpoint gdbbp = findBreakpointByNumber(params.getString("bkptno"))) {
                     bp = gdbbp.bp;
+                    if (isMagoDebugger) { // GDB reports its hits with =breakpoint-modified (#78)
+                        gdbbp.state.hitCount++;
+                        reportBreakpointStates();
+                    }
                     if (!location && bp) {
                         location = new DebugFrame();
                         location.fillMissingFields(bp);
@@ -641,6 +753,15 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         if (msgId == AsyncClass.other)
             Log.d("GDB WARN unknown async class type: ", msgType);
         Log.v("GDB async =[", token, "] ", msgType, " params: ", s);
+        if (msgType == "breakpoint-modified") { // e.g. hit: its new hit count (#78)
+            MIValue params = parseMI(s);
+            MIValue bkpt = params ? params["bkpt"] : null;
+            if (bkpt)
+                if (GDBBreakpoint gdbbp = findBreakpointByNumber(bkpt.getString("number"))) {
+                    updateBreakpointState(gdbbp, bkpt);
+                    reportBreakpointStates();
+                }
+        }
     }
 
     // ^resultClass,result
@@ -1771,6 +1892,7 @@ unittest {
         void onVariableInfo(ulong generation, DebugVariable[] variables) {}
         void onWatchValues(ulong generation, DebugVariable[] values) {}
         void onVariableValues(ulong generation, string[] ids, string[] values) {}
+        void onBreakpointStates(BreakpointState[] states) {}
         void onVariableAssigned(ulong generation, string id, bool success, string message) {
             results ~= to!string(generation) ~ " " ~ id ~ " " ~ to!string(success) ~ " " ~ (message is null ? "null" : message);
         }
@@ -1811,6 +1933,7 @@ unittest {
         void onVariableInfo(ulong generation, DebugVariable[] variables) {}
         void onWatchValues(ulong generation, DebugVariable[] values) {}
         void onVariableAssigned(ulong generation, string id, bool success, string message) {}
+        void onBreakpointStates(BreakpointState[] states) {}
         void onVariableValues(ulong generation, string[] ids, string[] values) {
             valueReplies++;
             valueIds = ids;
@@ -1880,4 +2003,130 @@ unittest {
     gdb.setBreakpoints([b3]); // the first and the last at once (found from the end)
     assert(gdb._requests._pendingRequests[$ - 1].command == "-break-delete 4,1");
     assert(gdb._breakpoints.length == 1 && gdb._breakpoints[0].number == "3");
+}
+
+// breakpoint conditions and states (#78): `-break-insert -c`, `-break-condition`, hit counts and functions from GDB's
+// bkpt tuples; mago-mi gets no conditions and counts its hits at its stops
+unittest {
+    static class Recorder : DebuggerCallback {
+        BreakpointState[] states;
+        int reports;
+        void onProgramExecutionStatus(ProgramExecution process, ExecutionStatus status, int exitCode) {}
+        void onDebuggerMessage(string msg) {}
+        void onProgramLoaded(bool successful, bool debugInfoLoaded) {}
+        void onDebugState(DebuggingState state, StateChangeReason reason, DebugFrame location, Breakpoint bp) {}
+        void onResponse(ResponseCode code, string msg) {}
+        void onDebugContextInfo(DebugThreadList info, ulong threadId, int frame) {}
+        void onVariableChildren(ulong generation, string id, DebugVariable[] children) {}
+        void onVariableInfo(ulong generation, DebugVariable[] variables) {}
+        void onWatchValues(ulong generation, DebugVariable[] values) {}
+        void onVariableValues(ulong generation, string[] ids, string[] values) {}
+        void onVariableAssigned(ulong generation, string id, bool success, string message) {}
+        void onBreakpointStates(BreakpointState[] states) { this.states = states; reports++; }
+    }
+    Breakpoint bp(int line, string condition = null, bool enabled = true) {
+        auto b = new Breakpoint();
+        b.fullFilePath = "/src/app.d";
+        b.line = line;
+        b.condition = condition;
+        b.enabled = enabled;
+        return b;
+    }
+    auto gdb = new GDBInterface();
+    auto recorder = new Recorder;
+    gdb.setDebuggerCallback(recorder);
+    GDBRequest pending(size_t i) { return gdb._requests._pendingRequests[i]; }
+    size_t pendingCount() { return gdb._requests._pendingRequests.length; }
+
+    auto b1 = bp(7, `s == "a b"`), b2 = bp(9, null, false), b3 = bp(11, "y > 0");
+    gdb.setBreakpoints([b1.clone(), b2.clone(), b3.clone()]);
+    assert(pendingCount == 3);
+    assert(pending(0).command == `-break-insert -c "s == \"a b\"" /src/app.d:7`);
+    assert(pending(1).command == "-break-insert -d /src/app.d:9");
+    // inserted: number, address, function, hits
+    pending(0).params = parseMI(`bkpt={number="1",type="breakpoint",enabled="y",addr="0x1234",func="D main",`
+        ~ `file="app.d",line="7",times="0",cond="s == \"a b\""}`);
+    pending(0).onResult();
+    assert(recorder.states.length == 3 && recorder.states[0] == BreakpointState(b1.id, 0, true, "D main", null));
+    pending(1).params = parseMI(`bkpt={number="2",type="breakpoint",enabled="n",addr="<PENDING>",pending="app.d:9",times="0"}`);
+    pending(1).onResult();
+    assert(recorder.states[1] == BreakpointState(b2.id, 0, false, null, null));
+    // refused, e.g. for its condition: not set, the debugger's message
+    pending(2).params = parseMI(`msg="No symbol \"y\" in current context."`);
+    pending(2).onError();
+    assert(recorder.states[2] == BreakpointState(b3.id, 0, false, null, `No symbol "y" in current context.`));
+
+    // a hit: GDB's new hit count
+    gdb.handleNotifyAsyncMessage(0, `breakpoint-modified,bkpt={number="1",type="breakpoint",enabled="y",`
+        ~ `addr="0x1234",func="D main",file="app.d",line="7",times="2"}`);
+    assert(recorder.states[0].hitCount == 2 && recorder.states[0].bound);
+    int reports = recorder.reports;
+    gdb.handleNotifyAsyncMessage(0, `breakpoint-modified,bkpt={number="99",times="5"}`); // not ours
+    assert(recorder.reports == reports);
+
+    // a changed condition: -break-condition, an error kept until the next success; an empty one removes it
+    b1.condition = "x > 2";
+    gdb.setBreakpoints([b1.clone(), b2.clone(), b3.clone()]);
+    assert(pendingCount == 4 && pending(3).command == `-break-condition 1 "x > 2"`);
+    pending(3).params = parseMI(`msg="No symbol \"x\" in current context."`);
+    pending(3).onError();
+    assert(recorder.states[0].message == `No symbol "x" in current context.`);
+    b1.condition = null;
+    gdb.setBreakpoints([b1.clone(), b2.clone(), b3.clone()]);
+    assert(pendingCount == 5 && pending(4).command == "-break-condition 1");
+    pending(4).onResult();
+    assert(recorder.states[0].message is null);
+    gdb.setBreakpoints([b1.clone(), b2.clone(), b3.clone()]); // unchanged: nothing sent
+    assert(pendingCount == 5);
+    // the refused one with a new condition: inserted again
+    b3.condition = "x > 0";
+    gdb.setBreakpoints([b1.clone(), b2.clone(), b3.clone()]);
+    assert(pendingCount == 6 && pending(5).command == `-break-insert -c "x > 0" /src/app.d:11`);
+    assert(gdb._breakpoints.length == 3);
+    // removed or switched without a GDB number: nothing sent for it
+    b3.enabled = false;
+    gdb.setBreakpoints([b1.clone(), b2.clone(), b3.clone()]);
+    gdb.setBreakpoints([b1.clone(), b2.clone()]);
+    assert(pendingCount == 6 && gdb._breakpoints.length == 2);
+
+    // a string literal keeps its quotes
+    b1.condition = `s == "a b"`;
+    gdb.setBreakpoints([b1.clone(), b2.clone()]);
+    assert(pending(pendingCount - 1).command == `-break-condition 1 "s == \"a b\""`);
+
+    // changed while the insert is on its way: sent with its result; removed: deleted then
+    auto p1 = bp(20), p2 = bp(21);
+    gdb.setBreakpoints([b1.clone(), b2.clone(), p1.clone(), p2.clone()]);
+    size_t n = pendingCount;
+    GDBRequest insertP1 = pending(n - 2), insertP2 = pending(n - 1);
+    p1.enabled = false;
+    p1.condition = "z";
+    gdb.setBreakpoints([b1.clone(), b2.clone(), p1.clone(), p2.clone()]); // nothing sent yet, not inserted again
+    assert(pendingCount == n && gdb._breakpoints.length == 4);
+    gdb.setBreakpoints([b1.clone(), b2.clone(), p1.clone()]); // p2 removed
+    assert(pendingCount == n && gdb._breakpoints.length == 3);
+    insertP1.params = parseMI(`bkpt={number="7",type="breakpoint",enabled="y",addr="0x1",times="0"}`);
+    insertP1.onResult();
+    assert(pendingCount == n + 2 && pending(n).command == "-break-disable 7"
+        && pending(n + 1).command == `-break-condition 7 "z"`);
+    insertP2.params = parseMI(`bkpt={number="8",type="breakpoint",enabled="y",addr="0x1",times="0"}`);
+    insertP2.onResult();
+    assert(pendingCount == n + 3 && pending(n + 2).command == "-break-delete 8");
+
+    // mago-mi: no conditions sent (a note instead), hits counted at its stops
+    auto mago = new GDBInterface();
+    auto magoRecorder = new Recorder;
+    mago.setDebuggerCallback(magoRecorder);
+    mago.setDebuggerExecutable(`C:\mago\mago-mi.exe`);
+    mago.setBreakpoints([bp(7, "x > 1").clone()]);
+    GDBRequest insert = mago._requests._pendingRequests[0];
+    assert(insert.command == "-break-insert /src/app.d:7");
+    insert.params = parseMI(`bkpt={number="1",type="breakpoint",enabled="y",addr="0x1234",func="D main",times="0"}`);
+    insert.onResult();
+    assert(magoRecorder.states[0].message == GDBInterface.MAGO_NO_CONDITIONS && magoRecorder.states[0].bound);
+    mago.handleExecAsyncMessage(0, `stopped,reason="breakpoint-hit",bkptno="1",thread-id="1"`);
+    mago.handleExecAsyncMessage(0, `stopped,reason="breakpoint-hit",bkptno="1",thread-id="1"`);
+    assert(magoRecorder.states[0].hitCount == 2);
+    mago.handleNotifyAsyncMessage(0, `breakpoint-modified,bkpt={number="1",addr="0x1234",func="D main",times="0"}`);
+    assert(magoRecorder.states[0].hitCount == 2); // mago-mi's own count is always 0
 }
