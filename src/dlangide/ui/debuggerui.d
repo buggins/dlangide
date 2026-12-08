@@ -2,6 +2,8 @@ module dlangide.ui.debuggerui;
 
 import dlangui.core.logger;
 import dlangui.core.events;
+import dlangui.core.i18n : UIString;
+import std.utf : toUTF32;
 import dlangui.widgets.docks;
 import dlangide.workspace.project;
 import dlangide.workspace.workspace;
@@ -93,6 +95,25 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     }
 
     /**
+        The result of an assignment (#651): after a successful one the context of the frame shown is requested again
+        (other values may depend on the changed one; the panels update in place); a failed one shows the
+        debugger's error.
+    */
+    void onVariableAssigned(ulong generation, string id, bool success, string message) {
+        Log.d("Variable assigned: ", id, " ", success, " ", message);
+        if (_finished)
+            return;
+        if (success) {
+            if (_state == DebuggingState.paused)
+                _debugger.requestDebugContextInfo(currentThreadId, _currentFrame);
+            return;
+        }
+        if (_ide && _ide.window)
+            _ide.window.showMessageBox(UIString.fromId("ERROR_CANNOT_SET_VALUE"c),
+                message.length ? UIString.fromRaw(toUTF32(message)) : UIString.fromId("ERROR_VARIABLES_CHANGED"c));
+    }
+
+    /**
         Sets the watch expressions (#650): shown in the Watch tab, sent to the debugger once the program is loaded,
         and evaluated at once while the program is paused (the context of the frame shown is requested again).
     */
@@ -179,6 +200,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         if (_finished)
             return; // e.g. a stop reported before the exit: no execution line in the editors after the session
         _state = state;
+        if (_watchPanel)
+            _watchPanel.paused = state == DebuggingState.paused; // values are edited while paused (#651)
         // the toolbar asks for the action states (Continue, steps, Stop) only when an update is requested (#647);
         // window.update() handles the request: below, or after this UI thread event for stopped
         _ide.requestActionsUpdate();
@@ -306,6 +329,12 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         _watchPanel.variableChildrenRequested = delegate(ulong threadId, int frame, ulong generation, string id) {
             _debugger.requestVariableChildren(threadId, frame, generation, id);
         };
+        _watchPanel.variableAssignRequested = delegate(ulong threadId, int frame, ulong generation, string id,
+                string expression) {
+            if (!_finished && _state == DebuggingState.paused)
+                _debugger.assignVariable(threadId, frame, generation, id, expression);
+        };
+        _watchPanel.paused = _state == DebuggingState.paused;
         _watchPanel.watchExpressions = _watchExpressions;
         // kept in the workspace; the frame sets them here again (#650)
         _watchPanel.watchExpressionsChanged = delegate(string[] expressions) {

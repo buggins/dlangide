@@ -210,6 +210,9 @@ class DebugVariable {
     /// a D expression for the variable, to watch it (#650); null if there is none (e.g. a pointer target, base
     /// class parts, one of two locals with the same name)
     string expr;
+    /// true if a new value can be assigned with `Debugger.assignVariable()` (#651): a variable object without
+    /// children, or a pointer
+    bool editable;
     DebugVariable[] children;
 
     this() {}
@@ -221,6 +224,7 @@ class DebugVariable {
         id = v.id;
         numChildren = v.numChildren;
         expr = v.expr;
+        editable = v.editable;
         // deep copy of child vars
         foreach(item; v.children)
             children ~= new DebugVariable(item);
@@ -281,6 +285,9 @@ interface Debugger : ProgramExecution {
     /// the watch expressions (#650): evaluated in the frame of each `DebuggerCallback.onDebugContextInfo()` and sent
     /// with `DebuggerCallback.onWatchValues()`
     void setWatchExpressions(string[] expressions);
+    /// assigns an expression to a variable (`DebugVariable.id`, `editable`) of the variables of `generation` (#651);
+    /// answered with `DebuggerCallback.onVariableAssigned()`
+    void assignVariable(ulong threadId, int frame, ulong generation, string id, string expression);
 }
 
 interface DebuggerCallback : ProgramExecutionStatusListener {
@@ -306,6 +313,9 @@ interface DebuggerCallback : ProgramExecutionStatusListener {
     /// ids are `watchExpressionId(expression)`, an expression that can't be evaluated has the error as its value
     /// and no children; the children are requested with `Debugger.requestVariableChildren()`
     void onWatchValues(ulong generation, DebugVariable[] values);
+    /// the result of `Debugger.assignVariable()` (#651): the new value, or the debugger's error message (null if
+    /// the variables were replaced before the assignment)
+    void onVariableAssigned(ulong generation, string id, bool success, string message);
 }
 
 /// the `DebugVariable.id` of a watch expression's value (#650): not a D identifier, so it can't be the id of a local
@@ -418,6 +428,10 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     void onWatchValues(ulong generation, DebugVariable[] values) {
         _callbackDelegate( delegate() { _callback.onWatchValues(generation, values); } );
     }
+    /// the result of an assignment (#651)
+    void onVariableAssigned(ulong generation, string id, bool success, string message) {
+        _callbackDelegate( delegate() { _callback.onVariableAssigned(generation, id, success, message); } );
+    }
 
     void onResponse(ResponseCode code, string msg) {
         _callbackDelegate( delegate() { _callback.onResponse(code, msg); } );
@@ -484,6 +498,10 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     void setWatchExpressions(string[] expressions) {
         string[] copy = expressions.dup;
         _debugger.postRequest(delegate() { _debugger.setWatchExpressions(copy); });
+    }
+    /// assigns an expression to a variable (#651)
+    void assignVariable(ulong threadId, int frame, ulong generation, string id, string expression) {
+        _debugger.postRequest(delegate() { _debugger.assignVariable(threadId, frame, generation, id, expression); });
     }
 
     /// update list of breakpoints

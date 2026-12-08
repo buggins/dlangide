@@ -91,6 +91,8 @@ enum IDEActions : int {
     ViewToggleStatusbar,
 
     ToolsOpenDMDTraceLog,
+
+    DebugSetVariableValue, // (appended: action ids are numbers)
 }
 
 __gshared static this() {
@@ -152,6 +154,8 @@ const Action ACTION_DEBUG_ADD_WATCH = (new Action(IDEActions.DebugAddWatch, "MEN
 /// a variable of the Variables panel as a watch (#650): its own id, so the main menu's Add watch (the editor's
 /// expression) isn't enabled by the panel
 const Action ACTION_DEBUG_ADD_VARIABLE_WATCH = new Action(IDEActions.DebugAddVariableWatch, "MENU_DEBUG_ADD_WATCH"c, null);
+/// a new value for a variable of the Variables or Watch panel (#651)
+const Action ACTION_DEBUG_SET_VARIABLE_VALUE = new Action(IDEActions.DebugSetVariableValue, "MENU_DEBUG_SET_VALUE"c, null);
 /// a watch expression typed in (#650)
 const Action ACTION_DEBUG_NEW_WATCH = new Action(IDEActions.DebugNewWatch, "MENU_DEBUG_NEW_WATCH"c, null);
 const Action ACTION_DEBUG_EDIT_WATCH = new Action(IDEActions.DebugEditWatch, "MENU_DEBUG_EDIT_WATCH"c, null);
