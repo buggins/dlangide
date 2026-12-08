@@ -163,27 +163,81 @@ class Workspace : WorkspaceItem {
         }
     }
 
-    /// the full paths of breakpoints follow their project: one of the workspace's, else a DUB package (also after
-    /// an upgrade moved it); breakpoints without a project keep their saved full path (#690)
+    /// the full paths of breakpoints follow their project: a DUB package's (its saved version, else another one, as
+    /// after `dub upgrade`), else one of the workspace's (a moved workspace); breakpoints without a project keep their
+    /// saved full path (#690, #700)
     private void updateBreakpointFiles(Breakpoint[] breakpoints) {
+        bool migrated = false;
         foreach(bp; breakpoints) {
             if (!bp.projectName.length)
                 continue;
-            Project project = findProjectByName(bp.projectName);
-            if (!project)
-                project = findDependencyByName(bp.projectName);
+            Project project;
+            if (bp.dependencyVersion.length) {
+                project = findDependency(bp.projectName, bp.dependencyVersion);
+            } else {
+                project = findProjectByName(bp.projectName);
+                if (!project) {
+                    // saved before #700 with a package's name with its version: from now on without it
+                    project = findDependencyByVersionedName(bp.projectName);
+                    if (project) {
+                        setBreakpointProject(bp, project, bp.projectFilePath);
+                        migrated = true;
+                    }
+                }
+            }
             if (project)
                 bp.fullFilePath = project.relativeToAbsolutePath(bp.projectFilePath);
         }
+        if (migrated)
+            _settings.updateBreakpoints();
     }
 
-    /// a DUB package one of the workspace's projects depends on, by its project name, or null
-    private Project findDependencyByName(string name) {
+    /// the DUB package `name` (without a version) one of the workspace's projects depends on: version `ver` if
+    /// there, else any; null if none
+    private Project findDependency(string name, string ver) {
+        Project res;
+        foreach (Project p; _projects)
+            foreach (dep; p.dependencies)
+                if (dep.packageName.toUTF8.equal(name)) {
+                    if (dep.dependencyVersion == ver)
+                        return dep;
+                    if (!res)
+                        res = dep;
+                }
+        return res;
+    }
+
+    /// the DUB package of the project name `name` saved with a version (`foo-1.2.3`, `base:sub-1.2.3`): this
+    /// version, else another one of the package (the name, `-` and a version starting with a digit); null if none
+    private Project findDependencyByVersionedName(string name) {
+        import std.ascii : isDigit;
+        import std.algorithm : startsWith;
         foreach (Project p; _projects)
             foreach (dep; p.dependencies)
                 if (dep.name.toUTF8.equal(name))
                     return dep;
-        return null;
+        Project res;
+        size_t resLength;
+        foreach (Project p; _projects)
+            foreach (dep; p.dependencies) {
+                string prefix = toUTF8(dep.packageName) ~ "-";
+                // the longest name: `foo-bar-1.0` is foo-bar's, not foo's
+                if (name.length > prefix.length && name.startsWith(prefix) && isDigit(name[prefix.length])
+                        && prefix.length > resLength) {
+                    res = dep;
+                    resLength = prefix.length;
+                }
+            }
+        return res;
+    }
+
+    /// sets the project of a breakpoint in a file of `project` at `projectFilePath`: a DUB package's name without the
+    /// version and its version, or a workspace project's name (#700)
+    static void setBreakpointProject(Breakpoint bp, Project project, string projectFilePath) {
+        bool dep = project && project.isDependency;
+        bp.projectName = project ? toUTF8(dep ? project.packageName : project.name) : null;
+        bp.dependencyVersion = dep ? project.dependencyVersion : null;
+        bp.projectFilePath = project ? projectFilePath : null;
     }
 
     /// true if both full paths name the same file (case-insensitive where file names are)
@@ -197,8 +251,12 @@ class Workspace : WorkspaceItem {
         if (sameFile(bp.fullFilePath, filename))
             return true;
         // by its project and relative path: also before its DUB package is known (#690)
-        return file && bp.projectName.length && bp.projectName == toUTF8(file.project.name)
-            && bp.projectFilePath == file.projectFilePath;
+        if (!file || !bp.projectName.length || bp.projectFilePath != file.projectFilePath)
+            return false;
+        Project p = file.project;
+        if (bp.dependencyVersion.length) // a DUB package's: never a workspace project of that name (#700)
+            return p.isDependency && bp.projectName == toUTF8(p.packageName) && bp.dependencyVersion == p.dependencyVersion;
+        return bp.projectName == toUTF8(p.name); // a workspace project's, or a package's name with its version
     }
 
     private void updateBookmarkFiles(EditorBookmark[] bookmarks) {
@@ -231,8 +289,7 @@ class Workspace : WorkspaceItem {
         foreach (bp; breakpoints) {
             bp.fullFilePath = filename;
             bp.file = baseName(filename);
-            bp.projectName = file ? toUTF8(file.project.name) : null;
-            bp.projectFilePath = file ? file.projectFilePath : null;
+            setBreakpointProject(bp, file ? file.project : null, file ? file.projectFilePath : null);
         }
         _settings.setBreakpoints(res ~ breakpoints);
     }
@@ -594,4 +651,102 @@ unittest {
     // a path of another version of the package: the package's wins
     b.fullFilePath = buildPath(dir, "dep-1.0", "source", "lib.d");
     assert(ws.getFileBreakpoints(lib) == [b, b2] && b.fullFilePath == lib);
+}
+
+/// breakpoints in a DUB package's file keep the package name without the version and the version: they follow the
+/// package to another version (`dub upgrade`), prefer their version when several are used, and never go to a
+/// workspace project of the same name; names saved with the version are converted when loaded (#700)
+unittest {
+    import std.process : thisProcessID;
+    import std.algorithm : all, canFind, startsWith;
+    string dir = buildPath(tempDir, "dlangide-depversion-test-" ~ to!string(thisProcessID));
+    scope(exit) if (exists(dir)) rmdirRecurse(dir);
+    string[string] folders = ["first": "first", "second": "second", "dep": "dep", // dep: a local checkout
+            "dep-1.0.0": buildPath("pkg", "dep-1.0.0"), "dep-1.1.0": buildPath("pkg", "dep-1.1.0")];
+    foreach (key, folder; folders) {
+        mkdirRecurse(buildPath(dir, folder, "source"));
+        string name = key.startsWith("dep") ? "dep" : key;
+        std.file.write(buildPath(dir, folder, "dub.json"), `{"name": "` ~ name ~ `"}`);
+        std.file.write(buildPath(dir, folder, "source", "lib.d"), "void g() {}\n");
+    }
+    static class TestProject : Project {
+        this(Workspace ws, string fname) { super(ws, fname); }
+        void setDependencies(Project[] deps) { _dependencies = deps; }
+    }
+    auto ws = new Workspace(null, buildPath(dir, "test" ~ WORKSPACE_EXTENSION));
+    TestProject project(string key) {
+        auto p = new TestProject(ws, buildPath(dir, folders[key], "dub.json"));
+        assert(p.load());
+        ws.addProject(p);
+        return p;
+    }
+    auto first = project("first"), second = project("second"), local = project("dep");
+    Project dependency(string ver) {
+        auto d = new Project(ws, buildPath(dir, folders["dep-" ~ ver], "dub.json"), ver);
+        assert(d.load());
+        return d;
+    }
+    auto dep10 = dependency("1.0.0"), dep11 = dependency("1.1.0");
+    assert(dep10.name == "dep-1.0.0" && dep10.packageName == "dep" && local.packageName == "dep");
+    string lib(string key) { return buildPath(dir, folders[key], "source", "lib.d"); }
+    ProjectSourceFile item(Project p, string key) {
+        ProjectSourceFile f = p.findSourceFileItem(lib(key), true);
+        assert(f);
+        return f;
+    }
+    Breakpoint bp(int line, string projectName = null) {
+        auto b = new Breakpoint();
+        b.line = line;
+        b.projectName = projectName;
+        b.projectFilePath = projectName ? buildPath("source", "lib.d") : null;
+        return b;
+    }
+    bool sameSet(Breakpoint[] a, Breakpoint[] b) {
+        return a.length == b.length && a.all!(x => b.canFind!(y => x is y));
+    }
+
+    // saved before #700 with the version: found by the project item before the package is known
+    auto old = bp(1, "dep-1.0.0"), old2 = bp(2, "dep-1.0.0"), old3 = bp(3, "dep-0.9.0"), other = bp(4, "dep-extra-1.0");
+    ws._settings.setBreakpoints([old, old2, old3, other]);
+    assert(ws.getFileBreakpoints(lib("dep-1.0.0"), item(dep10, "dep-1.0.0")) == [old, old2]);
+    assert(ws.getFileBreakpoints(lib("dep-1.0.0")) is null);
+    // known: converted when loaded (also from a version no longer used), saved with the version
+    first.setDependencies([dep10]);
+    ws.getBreakpoints();
+    assert(old2.projectName == "dep" && old2.dependencyVersion == "1.0.0" && old2.fullFilePath == lib("dep-1.0.0"));
+    assert(old3.projectName == "dep" && old3.dependencyVersion == "1.0.0");
+    assert(other.projectName == "dep-extra-1.0" && !other.dependencyVersion.length); // another package's name
+    Setting saved = ws._settings.setting.settingByPath("breakpoints", SettingType.ARRAY);
+    assert(saved[1].getString("projectName") == "dep" && saved[1].getString("dependencyVersion") == "1.0.0");
+    // set in the editor: the package's name and version
+    auto b = bp(5);
+    ws.setFileBreakpoints(lib("dep-1.0.0"), item(dep10, "dep-1.0.0"), [old, old2, old3, b]);
+    assert(b.projectName == "dep" && b.dependencyVersion == "1.0.0");
+    // the local checkout named dep: its own breakpoints, never the package's
+    auto mine = bp(6);
+    ws.setFileBreakpoints(lib("dep"), item(local, "dep"), [mine]);
+    assert(mine.projectName == "dep" && !mine.dependencyVersion.length);
+    assert(ws.getFileBreakpoints(lib("dep"), item(local, "dep")) == [mine]);
+    assert(sameSet(ws.getFileBreakpoints(lib("dep-1.0.0"), item(dep10, "dep-1.0.0")), [old, old2, old3, b]));
+    assert(b.fullFilePath == lib("dep-1.0.0") && mine.fullFilePath == lib("dep"));
+
+    // upgraded: they follow the package
+    first.setDependencies([dep11]);
+    assert(sameSet(ws.getFileBreakpoints(lib("dep-1.1.0")), [old, old2, old3, b]) && b.fullFilePath == lib("dep-1.1.0"));
+    assert(ws.getFileBreakpoints(lib("dep"), item(local, "dep")) == [mine]);
+    // two versions used: their own version first
+    second.setDependencies([dep10]);
+    auto b11 = bp(7);
+    ws.setFileBreakpoints(lib("dep-1.1.0"), item(dep11, "dep-1.1.0"), [old, old2, old3, b, b11]);
+    assert(b11.dependencyVersion == "1.1.0" && old.dependencyVersion == "1.1.0"); // moved by the editor
+    auto b10 = bp(8);
+    ws.setFileBreakpoints(lib("dep-1.0.0"), item(dep10, "dep-1.0.0"), [b10]);
+    assert(ws.getFileBreakpoints(lib("dep-1.0.0"), item(dep10, "dep-1.0.0")) == [b10] && b10.dependencyVersion == "1.0.0");
+    assert(sameSet(ws.getFileBreakpoints(lib("dep-1.1.0"), item(dep11, "dep-1.1.0")), [old, old2, old3, b, b11]));
+    assert(ws.getFileBreakpoints(lib("dep"), item(local, "dep")) == [mine]);
+    // saved and loaded: the same files
+    ws._settings.updateBreakpoints();
+    ws._settings.afterLoad();
+    assert(ws.getFileBreakpoints(lib("dep-1.1.0")).length == 5 && ws.getFileBreakpoints(lib("dep-1.0.0")).length == 1);
+    assert(ws.getFileBreakpoints(lib("dep")).length == 1);
 }

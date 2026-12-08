@@ -105,7 +105,9 @@ class BreakpointsWidget : StringGridWidget {
         foreach (i, bp; _items) {
             setCellText(COL_LOCATION, cast(int)i, UIString.fromRaw((shownFile(bp) ~ ":" ~ bp.line.to!string).to!dstring));
             setCellText(COL_CONDITION, cast(int)i, UIString.fromRaw(bp.condition.to!dstring));
-            setCellText(COL_PROJECT, cast(int)i, UIString.fromRaw(bp.projectName.to!dstring));
+            // a DUB package with its version, as in the Workspace Explorer (#700)
+            string project = bp.dependencyVersion.length ? bp.projectName ~ " " ~ bp.dependencyVersion : bp.projectName;
+            setCellText(COL_PROJECT, cast(int)i, UIString.fromRaw(project.to!dstring));
             fillStateCells(cast(int)i);
             if (bp is selected)
                 newRow = cast(int)i;

@@ -46,6 +46,9 @@ class Breakpoint : LocationBase {
     string projectName;
     /// stops only when this expression is true (empty: always) (#78)
     string condition;
+    /// in a file of a DUB package: its version when the breakpoint was set, and `projectName` is the package's name
+    /// without a version (empty in other files) (#700)
+    string dependencyVersion;
     this() {
         id = _nextBreakpointId++;
     }
@@ -55,6 +58,7 @@ class Breakpoint : LocationBase {
         enabled = v.enabled;
         projectName = v.projectName;
         condition = v.condition;
+        dependencyVersion = v.dependencyVersion;
     }
     override Breakpoint clone() {
         return new Breakpoint(this);
