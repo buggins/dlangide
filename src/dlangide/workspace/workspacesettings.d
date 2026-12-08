@@ -148,6 +148,8 @@ class WorkspaceSettings : SettingsFile {
             bpObj.setString("file", bp.file);
             bpObj.setInteger("line", bp.line);
             bpObj.setBoolean("enabled", bp.enabled);
+            if (bp.condition.length)
+                bpObj.setString("condition", bp.condition); // (#78)
             bpObj.setString("projectName", bp.projectName);
             bpObj.setString("projectFilePath", bp.projectFilePath);
             obj[index++] = bpObj;
@@ -249,6 +251,7 @@ class WorkspaceSettings : SettingsFile {
             bp.projectFilePath = item.getString("projectFilePath");
             bp.line = cast(int)item.getInteger("line");
             bp.enabled = item.getBoolean("enabled");
+            bp.condition = item.getString("condition");
             if (bp.id > maxBreakpointId)
                 maxBreakpointId = bp.id;
             _breakpoints ~= bp;
@@ -341,4 +344,10 @@ unittest {
     assert(!settings.setting.settingByPath("breakpoints", SettingType.ARRAY)[0].getBoolean("enabled", true));
     settings.removeBreakpoints(null);
     assert(settings.getBreakpoints() == [b2]);
+    // the condition is saved and loaded (#78 part 2)
+    b2.condition = `s == "x"`;
+    settings.updateBreakpoints();
+    settings.afterLoad();
+    Breakpoint[] loaded = settings.getBreakpoints();
+    assert(loaded.length == 1 && loaded[0] !is b2 && loaded[0].condition == `s == "x"` && loaded[0].line == 2);
 }

@@ -2,14 +2,15 @@
 module dlangide.ui.breakpointspanel;
 
 import dlangui;
-import ddebug.common.debugger : Breakpoint;
+import ddebug.common.debugger : Breakpoint, BreakpointState;
 import dlangide.ui.commands;
 
 /**
     A tab of the output panel listing the workspace's breakpoints: one row each with an enabled check box, the
-    location (file in its project, line) and the project. Double click or Enter goes to the line, Space switches
-    the check box (so does a click on it), Delete removes the breakpoint; the context menu has these and Enable,
-    Disable, Delete for all.
+    location (file in its project, line), the condition, and the project. During a debug session the debugger's
+    states fill the hit count and the function (or "pending", or the debugger's message). Double click or Enter
+    goes to the line, Space switches the check box (so does a click on it), Delete removes the breakpoint, F2 or a
+    double click on the condition edits it; the context menu has these and Enable, Disable, Delete for all.
 
     The widget changes no breakpoint itself: it calls the request delegates, and the owner changes the workspace's
     breakpoints and sets `breakpoints` again.
@@ -24,8 +25,19 @@ class BreakpointsWidget : StringGridWidget {
     void delegate(Breakpoint[] bps, bool enabled) enableRequested;
     /// remove the breakpoints
     void delegate(Breakpoint[] bps) removeRequested;
+    /// set the breakpoint's condition (empty: none)
+    void delegate(Breakpoint bp, string condition) conditionRequested;
+
+    enum COL_CHECK = 0;
+    enum COL_LOCATION = 1;
+    enum COL_CONDITION = 2;
+    enum COL_HITS = 3;
+    enum COL_FUNCTION = 4;
+    enum COL_PROJECT = 5;
+    private enum COLS = 6;
 
     private Breakpoint[] _items; // the rows, sorted
+    private BreakpointState[int] _states; // by Breakpoint.id; empty without a debug session
     private int _popupRow = -1;  // the row of the open context menu
 
     this() {
@@ -36,10 +48,13 @@ class BreakpointsWidget : StringGridWidget {
         showRowHeaders = false;
         rowSelect = true;
         customCellAdapter = new CheckBoxCells();
-        resize(3, 0);
-        setColTitle(0, UIString.fromRaw(""d));
-        setColTitle(1, UIString.fromId("BREAKPOINT_COL_LOCATION"c));
-        setColTitle(2, UIString.fromId("BREAKPOINT_COL_PROJECT"c));
+        resize(COLS, 0);
+        setColTitle(COL_CHECK, UIString.fromRaw(""d));
+        setColTitle(COL_LOCATION, UIString.fromId("BREAKPOINT_COL_LOCATION"c));
+        setColTitle(COL_CONDITION, UIString.fromId("BREAKPOINT_COL_CONDITION"c));
+        setColTitle(COL_HITS, UIString.fromId("BREAKPOINT_COL_HITS"c));
+        setColTitle(COL_FUNCTION, UIString.fromId("BREAKPOINT_COL_FUNCTION"c));
+        setColTitle(COL_PROJECT, UIString.fromId("BREAKPOINT_COL_PROJECT"c));
         cellActivated = delegate(GridWidgetBase source, int col, int row) { goTo(item(row)); };
         cellPopupMenu = delegate(GridWidgetBase source, int col, int row) {
             _popupRow = row;
@@ -48,6 +63,19 @@ class BreakpointsWidget : StringGridWidget {
             return menu.subitemCount ? menu : null; // no empty popup in an empty panel
         };
         menuItemAction = delegate(const Action a) { return handleBreakpointAction(a.id, item(_popupRow)); };
+        // the condition is edited in place; Enter applies it
+        cellEditStart = delegate(GridWidgetBase source, int col, int row, EditLine editor) {
+            return col == COL_CONDITION && item(row) !is null;
+        };
+        cellEditEnd = delegate(GridWidgetBase source, int col, int row, dstring text) {
+            import std.string : strip;
+            import std.conv : to;
+            Breakpoint bp = item(row);
+            string condition = text.to!string.strip;
+            if (bp && condition != bp.condition && conditionRequested)
+                conditionRequested(bp, condition);
+            return true;
+        };
     }
 
     /// the rows, sorted by project, file and line; the selected breakpoint stays selected
@@ -69,11 +97,13 @@ class BreakpointsWidget : StringGridWidget {
                 return a.line < b.line;
             return a.id < b.id;
         })(_items);
-        resize(3, cast(int)_items.length);
+        resize(COLS, cast(int)_items.length);
         int newRow = -1;
         foreach (i, bp; _items) {
-            setCellText(1, cast(int)i, UIString.fromRaw((shownFile(bp) ~ ":" ~ bp.line.to!string).to!dstring));
-            setCellText(2, cast(int)i, UIString.fromRaw(bp.projectName.to!dstring));
+            setCellText(COL_LOCATION, cast(int)i, UIString.fromRaw((shownFile(bp) ~ ":" ~ bp.line.to!string).to!dstring));
+            setCellText(COL_CONDITION, cast(int)i, UIString.fromRaw(bp.condition.to!dstring));
+            setCellText(COL_PROJECT, cast(int)i, UIString.fromRaw(bp.projectName.to!dstring));
+            fillStateCells(cast(int)i);
             if (bp is selected)
                 newRow = cast(int)i;
         }
@@ -84,6 +114,36 @@ class BreakpointsWidget : StringGridWidget {
             selectCell(_headerCols, newRow + _headerRows, newRow != oldRow || _items[newRow] !is selected, null, false);
         autoFitColumnWidths();
         invalidate();
+    }
+
+    /// the debugger's states, by `Breakpoint.id` (null: no debug session): hit counts and functions
+    @property void states(BreakpointState[int] states) {
+        _states = states;
+        foreach (i; 0 .. cast(int)_items.length)
+            fillStateCells(i);
+        autoFitColumnWidths();
+        invalidate();
+    }
+
+    private void fillStateCells(int r) {
+        import std.conv : to;
+        dstring hits, func;
+        if (BreakpointState* st = _items[r].id in _states) {
+            hits = st.hitCount.to!dstring;
+            if (st.message.length)
+                func = st.message.to!dstring;
+            else if (!st.bound)
+                func = UIString.fromId("BREAKPOINT_PENDING"c).value;
+            else
+                func = st.func.to!dstring;
+        }
+        setCellText(COL_HITS, r, UIString.fromRaw(hits));
+        setCellText(COL_FUNCTION, r, UIString.fromRaw(func));
+    }
+
+    /// opens the editor on the condition of row `r`; false if there is no such row or nothing to send it to
+    bool editCondition(int r) {
+        return item(r) && conditionRequested && editCell(COL_CONDITION, r);
     }
 
     /// the breakpoint of row `r`, or null
@@ -97,6 +157,7 @@ class BreakpointsWidget : StringGridWidget {
         if (hasRow) {
             menu.add(ACTION_BREAKPOINT_GO_TO);
             menu.add(enabled ? ACTION_BREAKPOINT_DISABLE : ACTION_BREAKPOINT_ENABLE);
+            menu.add(ACTION_BREAKPOINT_EDIT_CONDITION);
             menu.add(ACTION_BREAKPOINT_DELETE);
         }
         if (any) {
@@ -120,6 +181,9 @@ class BreakpointsWidget : StringGridWidget {
                 if (bp && enableRequested)
                     enableRequested([bp], actionId == IDEActions.BreakpointEnable);
                 return true;
+            case IDEActions.BreakpointEditCondition:
+                editCondition(cast(int)rowOf(bp));
+                return true;
             case IDEActions.BreakpointDelete:
                 if (bp && removeRequested)
                     removeRequested([bp]);
@@ -138,6 +202,11 @@ class BreakpointsWidget : StringGridWidget {
         }
     }
 
+    private ptrdiff_t rowOf(Breakpoint bp) {
+        import std.algorithm : countUntil;
+        return bp ? _items.countUntil!(a => a is bp) : -1;
+    }
+
     private void goTo(Breakpoint bp) {
         if (bp && goToRequested)
             goToRequested(bp);
@@ -149,7 +218,12 @@ class BreakpointsWidget : StringGridWidget {
     }
 
     override bool onKeyEvent(KeyEvent event) {
-        if (event.action == KeyAction.KeyDown && !(event.flags & (KeyFlag.Control | KeyFlag.Alt | KeyFlag.Shift))) {
+        if (event.action == KeyAction.KeyDown && !(event.flags & (KeyFlag.Control | KeyFlag.Alt | KeyFlag.Shift))
+                && !isEditing) {
+            if (event.keyCode == KeyCode.F2) {
+                editCondition(row); // in any column (the grid would edit the current cell, the check box's)
+                return true;
+            }
             if (event.keyCode == KeyCode.SPACE) {
                 toggle(item(row));
                 return true;
@@ -167,18 +241,21 @@ class BreakpointsWidget : StringGridWidget {
     override bool onMouseEvent(MouseEvent event) {
         // a click on the check box switches it (and selects the row); so does the second click of a double click,
         // which would go to the source elsewhere in the row
-        if (event.action == MouseAction.ButtonDown && event.button == MouseButton.Left) {
+        // a double click on the condition edits it
+        if (event.action == MouseAction.ButtonDown && event.button == MouseButton.Left && !isEditing) {
             int c, r;
             Rect rc;
-            if (pointToCell(event.x - _clientRect.left, event.y - _clientRect.top, c, r, rc)
-                    && c == _headerCols && r >= _headerRows) {
-                if (Breakpoint bp = item(r - _headerRows)) {
+            if (pointToCell(event.x - _clientRect.left, event.y - _clientRect.top, c, r, rc) && r >= _headerRows) {
+                Breakpoint bp = item(r - _headerRows);
+                if (bp && c == _headerCols + COL_CHECK) {
                     if (canFocus && !focused)
                         setFocus();
                     selectCell(c, r);
                     toggle(bp);
                     return true;
                 }
+                if (bp && c == _headerCols + COL_CONDITION && event.doubleClick && editCondition(r - _headerRows))
+                    return true;
             }
         }
         return super.onMouseEvent(event);
@@ -187,7 +264,7 @@ class BreakpointsWidget : StringGridWidget {
     /// the check boxes in the first column (an object of its own: the grid has methods with the adapter's names)
     private class CheckBoxCells : CustomGridCellAdapter {
         bool isCustomCell(int col, int row) {
-            return col == 0 && row >= 0;
+            return col == COL_CHECK && row >= 0;
         }
 
         Point measureCell(int col, int row) {
@@ -243,10 +320,12 @@ unittest {
     auto noPath = bp("p", "", 5);
     noPath.file = "x.d"; // after source/b.d by the shown name, before it by the empty path
     w.breakpoints = [noPath, b1, b4];
-    assert(w.breakpoints == [b4, b1, noPath] && w.cellText(1, 2) == "x.d:5"d);
+    alias W = BreakpointsWidget;
+    assert(w.breakpoints == [b4, b1, noPath] && w.cellText(W.COL_LOCATION, 2) == "x.d:5"d);
     w.breakpoints = [b1, b2, b3, b4];
     assert(w.rows == 4 && w.breakpoints == [b4, b3, b2, b1]);
-    assert(w.cellText(1, 1) == "source/a.d:3"d && w.cellText(2, 1) == "p"d && w.cellText(1, 0) == "z.d:1"d);
+    assert(w.cellText(W.COL_LOCATION, 1) == "source/a.d:3"d && w.cellText(W.COL_PROJECT, 1) == "p"d
+        && w.cellText(W.COL_LOCATION, 0) == "z.d:1"d);
     assert(w.row == 0);
 
     // Space switches the selected row's check box, Delete removes it, Enter goes to it
@@ -276,7 +355,8 @@ unittest {
     // the context menu
     w.breakpoints = [b1, b2];
     MenuItem m = BreakpointsWidget.breakpointMenuItems(true, false, true);
-    assert(m.subitemCount == 7 && m.subitem(1).action.id == IDEActions.BreakpointEnable);
+    assert(m.subitemCount == 8 && m.subitem(1).action.id == IDEActions.BreakpointEnable
+        && m.subitem(2).action.id == IDEActions.BreakpointEditCondition);
     m = BreakpointsWidget.breakpointMenuItems(true, true, true);
     assert(m.subitem(1).action.id == IDEActions.BreakpointDisable);
     assert(BreakpointsWidget.breakpointMenuItems(false, true, false).subitemCount == 0);
@@ -294,7 +374,7 @@ unittest {
     w.measure(1000, 300);
     w.layout(Rect(0, 0, 1000, 300));
     Rect cb = w.cellRect(hc, 1 + hr); // b1's check box (relative to the client area)
-    Rect loc = w.cellRect(hc + 1, hr);
+    Rect loc = w.cellRect(hc + W.COL_LOCATION, hr);
     enabled = disabled = null;
     w.onMouseEvent(new MouseEvent(MouseAction.ButtonDown, MouseButton.Left, 0,
         cast(short)(w.clientRect.left + cb.middlex), cast(short)(w.clientRect.top + cb.middley)));
@@ -319,6 +399,59 @@ unittest {
             cast(short)(w.clientRect.left + cb.middlex), cast(short)(w.clientRect.top + cb.middley)));
     }
     assert(disabled == [[b1], [b1], [b1]] && !wentTo.length); // after the single click above
+
+    // conditions (#78 part 2): shown, edited with F2, a double click on the cell or the menu; Enter applies
+    string[] conditions;
+    b1.condition = "x > 1";
+    w.breakpoints = [b1, b2]; // rows: b2, b1
+    assert(w.cellText(W.COL_CONDITION, 1) == "x > 1"d && w.cellText(W.COL_CONDITION, 0) == ""d);
+    assert(!w.editCondition(1)); // nothing to send it to
+    w.conditionRequested = (Breakpoint b, string c) { conditions ~= (b is b1 ? "b1 " : "b2 ") ~ c; };
+    w.selectCell(hc, 1 + hr);
+    assert(w.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.F2, 0)) && w.isEditing);
+    assert(w.editCol == W.COL_CONDITION && w.editRow == 1 && w.cellEditor.text == "x > 1"d);
+    void enter() {
+        w.cellEditor.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.RETURN, 0));
+        w.cellEditor.onKeyEvent(new KeyEvent(KeyAction.KeyUp, KeyCode.RETURN, 0));
+    }
+    w.cellEditor.text = "  x > 2 "d;
+    enter();
+    assert(conditions == ["b1 x > 2"] && !w.isEditing);
+    assert(w.editCondition(1));
+    enter(); // unchanged: nothing sent
+    assert(conditions.length == 1 && !w.isEditing);
+    assert(w.editCondition(1));
+    w.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.SPACE, 0)); // keys of the open editor: not the grid's
+    assert(disabled.length == 3);
+    w.cancelEdit();
+    assert(!w.editCell(W.COL_LOCATION, 1) && !w.isEditing); // only the condition
+    assert(w.handleBreakpointAction(IDEActions.BreakpointEditCondition, b2) && w.isEditing && w.editRow == 0);
+    w.cellEditor.text = "y"d;
+    enter();
+    assert(conditions == ["b1 x > 2", "b2 y"]);
+    Rect cond = w.cellRect(hc + W.COL_CONDITION, hr); // b2's condition
+    auto dbl = new MouseEvent(MouseAction.ButtonDown, MouseButton.Left, 0,
+        cast(short)(w.clientRect.left + cond.middlex), cast(short)(w.clientRect.top + cond.middley));
+    dbl.lbutton.down(dbl.x, dbl.y, 0); // a down, an up and a down: the second down of a double click
+    dbl.lbutton.up(dbl.x, dbl.y, 0);
+    dbl.lbutton.down(dbl.x, dbl.y, 0);
+    assert(dbl.doubleClick && w.onMouseEvent(dbl) && w.isEditing && w.editRow == 0 && !wentTo.length);
+    w.cancelEdit();
+
+    // the debugger's states: hits and the function, "pending", or its message; none without a session
+    BreakpointState[int] states;
+    states[b1.id] = BreakpointState(b1.id, 3, true, "D main", null);
+    states[b2.id] = BreakpointState(b2.id, 0, false, null, null);
+    w.states = states;
+    assert(w.cellText(W.COL_HITS, 1) == "3"d && w.cellText(W.COL_FUNCTION, 1) == "D main"d);
+    assert(w.cellText(W.COL_HITS, 0) == "0"d && w.cellText(W.COL_FUNCTION, 0) == UIString.fromId("BREAKPOINT_PENDING"c).value);
+    states[b2.id] = BreakpointState(b2.id, 0, false, null, "No symbol \"y\" in current context.");
+    w.states = states;
+    assert(w.cellText(W.COL_FUNCTION, 0) == "No symbol \"y\" in current context."d);
+    w.breakpoints = [b1, b2, b3]; // kept when the list changes
+    assert(w.cellText(W.COL_HITS, 2) == "3"d && w.cellText(W.COL_HITS, 0) == ""d); // rows: b3, b2, b1
+    w.states = null;
+    assert(w.cellText(W.COL_HITS, 2) == ""d && w.cellText(W.COL_FUNCTION, 2) == ""d);
     // drawn without the check box image (none in the test's drawable cache)
     auto buf = new ColorDrawBuf(400, 300);
     scope (exit) destroy(buf);

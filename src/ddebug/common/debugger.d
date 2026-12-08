@@ -44,6 +44,8 @@ class Breakpoint : LocationBase {
     int id;
     bool enabled = true;
     string projectName;
+    /// stops only when this expression is true (empty: always) (#78)
+    string condition;
     this() {
         id = _nextBreakpointId++;
     }
@@ -52,10 +54,25 @@ class Breakpoint : LocationBase {
         id = v.id;
         enabled = v.enabled;
         projectName = v.projectName;
+        condition = v.condition;
     }
     override Breakpoint clone() {
         return new Breakpoint(this);
     }
+}
+
+/// what the debugger reports about a breakpoint during a session (#78)
+struct BreakpointState {
+    /// `Breakpoint.id`
+    int id;
+    /// times the program stopped there in this session
+    int hitCount;
+    /// set in the program's code (false: pending, e.g. in a library not loaded yet, or refused)
+    bool bound;
+    /// the function it is in, if the debugger reports it
+    string func;
+    /// the debugger's error (the breakpoint or its condition was refused) or a note about it, empty if none
+    string message;
 }
 
 class DebugFrame : LocationBase {
@@ -326,6 +343,8 @@ interface DebuggerCallback : ProgramExecutionStatusListener {
     /// the full values requested with `Debugger.requestVariableValues()` (#641): `values[i]` for `ids[i]`, null if
     /// it couldn't be read
     void onVariableValues(ulong generation, string[] ids, string[] values);
+    /// the states of all breakpoints of the session (#78), after each change: inserted, hit, condition set
+    void onBreakpointStates(BreakpointState[] states);
 }
 
 /// the `DebugVariable.id` of a watch expression's value (#650): not a D identifier, so it can't be the id of a local
@@ -441,6 +460,10 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     /// the result of an assignment (#651)
     void onVariableAssigned(ulong generation, string id, bool success, string message) {
         _callbackDelegate( delegate() { _callback.onVariableAssigned(generation, id, success, message); } );
+    }
+    /// the breakpoints' states (#78)
+    void onBreakpointStates(BreakpointState[] states) {
+        _callbackDelegate( delegate() { _callback.onBreakpointStates(states); } );
     }
     /// full values of variables (#641)
     void onVariableValues(ulong generation, string[] ids, string[] values) {
