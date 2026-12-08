@@ -48,12 +48,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         }
         onThemeChanged();
         //setTokenHightlightColor(TokenCategory.Identifier, 0x206000);  // no colors
-        MenuItem editPopupItem = new MenuItem(null);
-        editPopupItem.add(ACTION_EDIT_COPY, ACTION_EDIT_PASTE, ACTION_EDIT_CUT, ACTION_EDIT_UNDO,
-                          ACTION_EDIT_REDO, ACTION_EDIT_INDENT, ACTION_EDIT_UNINDENT, ACTION_EDIT_TOGGLE_LINE_COMMENT,
-                          ACTION_GET_COMPLETIONS, ACTION_GO_TO_DEFINITION, ACTION_DEBUG_TOGGLE_BREAKPOINT,
-                          ACTION_DEBUG_ADD_WATCH);
-        popupMenu = editPopupItem;
+        popupMenu = editorPopupMenuItems();
         showIcons = true;
         //showFolding = true;
         showWhiteSpaceMarks = true;
@@ -165,23 +160,31 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         return filename.endsWith(".xml") || filename.endsWith(".XML");
     }
 
+    /// the editor's context menu (a function for the unittest of the access keys, #630)
+    package static MenuItem editorPopupMenuItems() {
+        MenuItem res = new MenuItem(null);
+        res.add(ACTION_EDIT_COPY, ACTION_EDIT_PASTE, ACTION_EDIT_CUT, ACTION_EDIT_UNDO,
+                ACTION_EDIT_REDO, ACTION_EDIT_INDENT, ACTION_EDIT_UNINDENT, ACTION_EDIT_TOGGLE_LINE_COMMENT,
+                ACTION_GET_COMPLETIONS, ACTION_GO_TO_DEFINITION, ACTION_DEBUG_TOGGLE_BREAKPOINT,
+                ACTION_DEBUG_ADD_WATCH);
+        return res;
+    }
+
     override protected MenuItem getLeftPaneIconsPopupMenu(int line) {
         MenuItem menu = super.getLeftPaneIconsPopupMenu(line);
-        if (isDSourceFile) {
-            Action action = ACTION_DEBUG_TOGGLE_BREAKPOINT.clone();
+        if (isDSourceFile)
+            addBreakpointItems(menu, line, this);
+        return menu;
+    }
+
+    /// the breakpoint items of the left pane's context menu, for `line` of `editor`
+    package static void addBreakpointItems(MenuItem menu, int line, Object editor) {
+        foreach (a; [ACTION_DEBUG_TOGGLE_BREAKPOINT, ACTION_DEBUG_ENABLE_BREAKPOINT, ACTION_DEBUG_DISABLE_BREAKPOINT]) {
+            Action action = a.clone();
             action.longParam = line;
-            action.objectParam = this;
-            menu.add(action);
-            action = ACTION_DEBUG_ENABLE_BREAKPOINT.clone();
-            action.longParam = line;
-            action.objectParam = this;
-            menu.add(action);
-            action = ACTION_DEBUG_DISABLE_BREAKPOINT.clone();
-            action.longParam = line;
-            action.objectParam = this;
+            action.objectParam = editor;
             menu.add(action);
         }
-        return menu;
     }
 
     uint _executionLineHighlightColor = BACKEND_GUI ? 0x808080FF : 0x000080;

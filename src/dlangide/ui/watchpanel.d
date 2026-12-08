@@ -393,16 +393,21 @@ class VariablesWindow : TreeGridWidget {
                 return cast(MenuItem)null;
             _menuItem = item;
             selectItem(item);
-            MenuItem menu = new MenuItem(null);
-            if (watch)
-                menu.add(ACTION_DEBUG_ADD_VARIABLE_WATCH);
-            if (assign)
-                menu.add(ACTION_DEBUG_SET_VARIABLE_VALUE);
-            return menu;
+            return variableMenuItems(watch, assign);
         };
         menuItemAction = delegate(const Action a) {
             return handleVariableAction(a.id, _menuItem);
         };
+    }
+
+    /// the context menu of a variable: Add watch, Set value (a function for the unittest of the access keys, #630)
+    package static MenuItem variableMenuItems(bool watch, bool assign) {
+        MenuItem menu = new MenuItem(null);
+        if (watch)
+            menu.add(ACTION_DEBUG_ADD_VARIABLE_WATCH);
+        if (assign)
+            menu.add(ACTION_DEBUG_SET_VARIABLE_VALUE);
+        return menu;
     }
 
     /// Add watch and Set value for `item`
@@ -606,14 +611,19 @@ class WatchExpressionsWindow : VariablesWindow {
         return -1;
     }
 
+    /// the context menu of the Watch tab (a function for the unittest of the access keys, #630)
+    package static MenuItem watchMenuItems(bool assign) {
+        MenuItem res = new MenuItem(null);
+        res.add(ACTION_DEBUG_NEW_WATCH, ACTION_DEBUG_EDIT_WATCH, ACTION_DEBUG_REMOVE_WATCH,
+            ACTION_DEBUG_REMOVE_ALL_WATCHES);
+        if (assign)
+            res.add(ACTION_DEBUG_SET_VARIABLE_VALUE);
+        return res;
+    }
+
     override protected void initPopupMenu() {
         MenuItem menu() {
-            MenuItem res = new MenuItem(null);
-            res.add(ACTION_DEBUG_NEW_WATCH, ACTION_DEBUG_EDIT_WATCH, ACTION_DEBUG_REMOVE_WATCH,
-                ACTION_DEBUG_REMOVE_ALL_WATCHES);
-            if (_menuItem && assignRequested && (_menuItem.id in _editable))
-                res.add(ACTION_DEBUG_SET_VARIABLE_VALUE); // (#651)
-            return res;
+            return watchMenuItems(_menuItem && assignRequested && (_menuItem.id in _editable)); // (#651)
         }
         popupMenu = delegate(TreeItems source, TreeItem item) {
             _menuItem = item;

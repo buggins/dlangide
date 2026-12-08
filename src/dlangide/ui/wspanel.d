@@ -133,49 +133,68 @@ class WorkspacePanel : DockWindow {
             TreeItemMark(FileMark.Warning, "emblem-warning", OverlayCorner.BottomLeft, 5, UIString.fromId("MARK_BUILD_WARNINGS"c).value, '?'),
         ];
 
-        _workspacePopupMenu = new MenuItem();
-        _workspacePopupMenu.add(ACTION_FILE_NEW_PROJECT,
-                                ACTION_PROJECT_FOLDER_REFRESH,
-                                ACTION_FILE_WORKSPACE_CLOSE,
-                                ACTION_PROJECT_FOLDER_EXPAND_ALL,
-                                ACTION_PROJECT_FOLDER_COLLAPSE_ALL
-                                );
-
-        _projectPopupMenu = new MenuItem();
-        _projectPopupMenu.add(ACTION_PROJECT_SET_STARTUP,
-                              ACTION_PROJECT_FOLDER_REFRESH,
-                              //ACTION_FILE_NEW_DIRECTORY,
-                              //ACTION_PROJECT_FOLDER_OPEN_ITEM,
-                              ACTION_PROJECT_BUILD,
-                              ACTION_PROJECT_REBUILD,
-                              ACTION_PROJECT_CLEAN,
-                              ACTION_PROJECT_UPDATE_DEPENDENCIES,
-                              ACTION_PROJECT_REVEAL_IN_EXPLORER,
-                              ACTION_PROJECT_SETTINGS,
-                              ACTION_PROJECT_FOLDER_EXPAND_ALL,
-                              ACTION_PROJECT_FOLDER_COLLAPSE_ALL
-                              //ACTION_PROJECT_FOLDER_REMOVE_ITEM
-                              );
-
-        _folderPopupMenu = new MenuItem();
-        _folderPopupMenu.add(ACTION_FILE_NEW_SOURCE_FILE, 
-                             ACTION_FILE_NEW_DIRECTORY,
-                             ACTION_PROJECT_FOLDER_REFRESH, ACTION_PROJECT_FOLDER_OPEN_ITEM,
-                             ACTION_PROJECT_REVEAL_IN_EXPLORER,
-                             ACTION_PROJECT_FOLDER_EXPAND_ALL, ACTION_PROJECT_FOLDER_COLLAPSE_ALL
-                             //ACTION_PROJECT_FOLDER_REMOVE_ITEM, 
-                             //ACTION_PROJECT_FOLDER_RENAME_ITEM
-                             );
-
-        _filePopupMenu = new MenuItem();
-        _filePopupMenu.add(ACTION_FILE_NEW_SOURCE_FILE, 
-                           ACTION_PROJECT_FOLDER_REFRESH,
-                           ACTION_PROJECT_FOLDER_OPEN_ITEM,
-                           ACTION_PROJECT_REVEAL_IN_EXPLORER,
-                           ACTION_PROJECT_FOLDER_REMOVE_ITEM,
-                           //ACTION_PROJECT_FOLDER_RENAME_ITEM
-                           );
+        _workspacePopupMenu = workspacePopupMenuItems();
+        _projectPopupMenu = projectPopupMenuItems();
+        _folderPopupMenu = folderPopupMenuItems();
+        _filePopupMenu = filePopupMenuItems();
         return _tree;
+    }
+
+    /// the context menus of the tree: workspace, project, folder and file (functions for the unittest of the
+    /// access keys, #630)
+    package static MenuItem workspacePopupMenuItems() {
+        MenuItem res = new MenuItem();
+        res.add(ACTION_FILE_NEW_PROJECT,
+                ACTION_PROJECT_FOLDER_REFRESH,
+                ACTION_FILE_WORKSPACE_CLOSE,
+                ACTION_PROJECT_FOLDER_EXPAND_ALL,
+                ACTION_PROJECT_FOLDER_COLLAPSE_ALL
+                );
+        return res;
+    }
+
+    package static MenuItem projectPopupMenuItems() {
+        MenuItem res = new MenuItem();
+        res.add(ACTION_PROJECT_SET_STARTUP,
+                ACTION_PROJECT_FOLDER_REFRESH,
+                //ACTION_FILE_NEW_DIRECTORY,
+                //ACTION_PROJECT_FOLDER_OPEN_ITEM,
+                ACTION_PROJECT_BUILD,
+                ACTION_PROJECT_REBUILD,
+                ACTION_PROJECT_CLEAN,
+                ACTION_PROJECT_UPDATE_DEPENDENCIES,
+                ACTION_PROJECT_REVEAL_IN_EXPLORER,
+                ACTION_PROJECT_SETTINGS,
+                ACTION_PROJECT_FOLDER_EXPAND_ALL,
+                ACTION_PROJECT_FOLDER_COLLAPSE_ALL
+                //ACTION_PROJECT_FOLDER_REMOVE_ITEM
+                );
+        return res;
+    }
+
+    package static MenuItem folderPopupMenuItems() {
+        MenuItem res = new MenuItem();
+        res.add(ACTION_FILE_NEW_SOURCE_FILE, 
+                ACTION_FILE_NEW_DIRECTORY,
+                ACTION_PROJECT_FOLDER_REFRESH, ACTION_PROJECT_FOLDER_OPEN_ITEM,
+                ACTION_PROJECT_REVEAL_IN_EXPLORER,
+                ACTION_PROJECT_FOLDER_EXPAND_ALL, ACTION_PROJECT_FOLDER_COLLAPSE_ALL
+                //ACTION_PROJECT_FOLDER_REMOVE_ITEM, 
+                //ACTION_PROJECT_FOLDER_RENAME_ITEM
+                );
+        return res;
+    }
+
+    package static MenuItem filePopupMenuItems() {
+        MenuItem res = new MenuItem();
+        res.add(ACTION_FILE_NEW_SOURCE_FILE, 
+                ACTION_PROJECT_FOLDER_REFRESH,
+                ACTION_PROJECT_FOLDER_OPEN_ITEM,
+                ACTION_PROJECT_REVEAL_IN_EXPLORER,
+                ACTION_PROJECT_FOLDER_REMOVE_ITEM,
+                //ACTION_PROJECT_FOLDER_RENAME_ITEM
+                );
+        return res;
     }
 
     protected MenuItem _workspacePopupMenu;

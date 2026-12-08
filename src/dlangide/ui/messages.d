@@ -90,26 +90,13 @@ unittest {
     }
 }
 
-/// every key of en.ini is in each translation with the same `{name}` placeholders, no file lists a key twice or
-/// starts with a byte order mark, and a translation has no keys en.ini doesn't have (they would never be shown),
-/// except dlangui strings it overrides (#669)
-unittest {
-    import std.file : exists, readText;
-    import std.regex : matchAll, regex;
-    import std.string : indexOf, strip;
-    import std.array : split, array, join;
-    import std.algorithm : sort, uniq, map, maxElement;
-    // dub test runs in the package root; skip elsewhere
-    if (!exists("views/res/i18n/en.ini"))
-        return;
-    // read as dlangui's UIStringList reads them: the line ending style that gives the most lines, keys trimmed of
-    // spaces and tabs, values as they are
-    bool hasBom(string text) {
-        return text.length >= 3 && text[0 .. 3] == "\xEF\xBB\xBF";
-    }
-    string[string] parse(string text, string name) {
-        // dlangui reads a byte order mark as part of the first key
-        assert(!hasBom(text), name ~ " starts with a byte order mark");
+version (unittest) {
+    /// a translation file read as dlangui's UIStringList reads it: the line ending style that gives the most lines,
+    /// keys trimmed of spaces and tabs, values as they are; asserts that no key is listed twice
+    package string[string] parseTranslations(string text, string name) {
+        import std.array : split;
+        import std.algorithm : maxElement;
+        import std.string : indexOf, strip;
         string[string] res;
         foreach (line; [text.split("\r\n"), text.split("\r"), text.split("\n")].maxElement!(a => a.length)) {
             auto eq = line.indexOf('=');
@@ -123,6 +110,73 @@ unittest {
         }
         return res;
     }
+
+    package bool hasByteOrderMark(string text) {
+        return text.length >= 3 && text[0 .. 3] == "\xEF\xBB\xBF";
+    }
+
+    /// the languages DlangIDE has translations for: the names of views/res/i18n/*.ini, en first; null if the
+    /// directory isn't found (dub test runs in the package root)
+    package string[] translationLanguages() {
+        import std.file : exists, dirEntries, SpanMode;
+        import std.path : baseName, stripExtension;
+        import std.algorithm : map, sort, filter;
+        import std.array : array;
+        if (!exists("views/res/i18n/en.ini"))
+            return null;
+        string[] res = dirEntries("views/res/i18n", "*.ini", SpanMode.shallow)
+            .map!(e => e.name.baseName.stripExtension).filter!(l => l != "en").array;
+        sort(res);
+        return "en" ~ res;
+    }
+
+    /// dlangui's std_<lang>.ini (null for languages it has no translation for), without its byte order mark (in
+    /// front of a comment line there, not a key); a translation dlangui adds needs a case here
+    package string dlanguiTranslations(string lang) {
+        string text;
+        switch (lang) {
+            case "en": text = import("res/i18n/std_en.ini"); break;
+            case "ru": text = import("res/i18n/std_ru.ini"); break;
+            case "pl": text = import("res/i18n/std_pl.ini"); break;
+            default: return null;
+        }
+        return hasByteOrderMark(text) ? text[3 .. $] : text;
+    }
+
+    /// the UI strings of `lang` as DlangIDE shows them: its views/res/i18n/<lang>.ini over dlangui's std_<lang>.ini,
+    /// then the English ones; null if the files aren't found (dub test runs in the package root)
+    package string[string] uiStrings(string lang) {
+        import std.file : exists, readText;
+        string[string] res;
+        foreach (l; lang == "en" ? ["en"] : ["en", lang]) {
+            string fn = "views/res/i18n/" ~ l ~ ".ini";
+            if (!exists(fn))
+                return null;
+            foreach (k, v; parseTranslations(dlanguiTranslations(l), "dlangui std_" ~ l ~ ".ini"))
+                res[k] = v;
+            foreach (k, v; parseTranslations(readText(fn), l ~ ".ini"))
+                res[k] = v;
+        }
+        return res;
+    }
+}
+
+/// every key of en.ini is in each translation with the same `{name}` placeholders, no file lists a key twice or
+/// starts with a byte order mark, and a translation has no keys en.ini doesn't have (they would never be shown),
+/// except dlangui strings it overrides (#669)
+unittest {
+    import std.file : exists, readText;
+    import std.regex : matchAll, regex;
+    import std.array : array, join;
+    import std.algorithm : sort, uniq, map;
+    // dub test runs in the package root; skip elsewhere
+    if (!exists("views/res/i18n/en.ini"))
+        return;
+    string[string] parse(string text, string name) {
+        // dlangui reads a byte order mark as part of the first key
+        assert(!hasByteOrderMark(text), name ~ " starts with a byte order mark");
+        return parseTranslations(text, name);
+    }
     auto placeholderRe = regex(`\{[A-Za-z0-9_]+\}`);
     string placeholders(string s) {
         return matchAll(s, placeholderRe).map!(m => m.hit).array.sort().uniq().join(",");
@@ -130,11 +184,11 @@ unittest {
     auto en = parse(readText("views/res/i18n/en.ini"), "en.ini");
     assert(en.length > 300, "en.ini not read");
     // dlangui's strings, which es, cs and de translate (dlangui has no translations for them)
-    // (its byte order mark is in front of a comment line, not a key)
-    string stdEn = import("res/i18n/std_en.ini");
-    auto dlanguiStrings = parse(hasBom(stdEn) ? stdEn[3 .. $] : stdEn, "dlangui std_en.ini");
+    auto dlanguiStrings = parse(dlanguiTranslations("en"), "dlangui std_en.ini");
     assert("ACTION_CANCEL" in dlanguiStrings, "dlangui std_en.ini not read");
-    foreach (lang; ["ru", "de", "es", "cs"]) {
+    string[] langs = translationLanguages();
+    assert(langs.length >= 5, "translations not found");
+    foreach (lang; langs[1 .. $]) {
         auto tr = parse(readText("views/res/i18n/" ~ lang ~ ".ini"), lang ~ ".ini");
         foreach (k, v; en) {
             assert(k in tr, k ~ " is missing in " ~ lang ~ ".ini");
