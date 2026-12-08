@@ -29,7 +29,9 @@ import std.utf : toUTF32;
 import dlangui.core.types : toUTF8;
 
 interface BreakpointListChangeListener {
-    void onBreakpointListChanged(ProjectSourceFile sourceFile, Breakpoint[] breakpoints);
+    /// the breakpoints of the file `filename` (full path) changed: `breakpoints` are all of them; `sourceFile` is its
+    /// project item, null if it has none (#690)
+    void onBreakpointListChanged(ProjectSourceFile sourceFile, string filename, Breakpoint[] breakpoints);
 }
 
 interface BookmarkListChangeListener {
@@ -532,10 +534,9 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     }
 
     protected void notifyBreakpointListChanged() {
-        if (projectSourceFile) {
-            if (breakpointListChanged.assigned)
-                breakpointListChanged(projectSourceFile, getBreakpointList());
-        }
+        // also for files outside the workspace's projects (#690)
+        if (breakpointListChanged.assigned)
+            breakpointListChanged(projectSourceFile, filename, getBreakpointList());
     }
 
     protected void notifyBookmarkListChanged() {
