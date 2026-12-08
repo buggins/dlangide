@@ -82,6 +82,12 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             _watchPanel.onVariableChildren(generation, id, children);
     }
 
+    /// full values of variables shown in a short form (#641)
+    void onVariableValues(ulong generation, string[] ids, string[] values) {
+        if (_watchPanel && !_finished)
+            _watchPanel.onVariableValues(generation, ids, values);
+    }
+
     /// the locals with their types and numbers of children (#637)
     void onVariableInfo(ulong generation, DebugVariable[] variables) {
         if (_watchPanel && !_finished)
@@ -329,6 +335,10 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         _watchPanel.variableChildrenRequested = delegate(ulong threadId, int frame, ulong generation, string id) {
             _debugger.requestVariableChildren(threadId, frame, generation, id);
         };
+        _watchPanel.variableValuesRequested = delegate(ulong threadId, int frame, ulong generation, string[] ids) {
+            if (!_finished && _state == DebuggingState.paused)
+                _debugger.requestVariableValues(threadId, frame, generation, ids);
+        };
         _watchPanel.variableAssignRequested = delegate(ulong threadId, int frame, ulong generation, string id,
                 string expression) {
             if (!_finished && _state == DebuggingState.paused)
@@ -369,6 +379,7 @@ unittest {
     handler.onDebugContextInfo(new DebugThreadList, 1, 0);
     handler.onVariableInfo(1, null);
     handler.onVariableChildren(1, "var1", null);
+    handler.onVariableValues(1, ["var1"], [null]);
 
     // after the exit status, late callbacks change nothing (they return before using the IDE frame, which is null)
     auto finished = new DebuggerUIHandler(null, proxy);

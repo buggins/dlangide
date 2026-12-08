@@ -30,9 +30,12 @@ struct VariableItemsUpdate {
     are marked with `GridCellFlag.Changed` (#638). Not marked: variables without a previous value, values not read
     (`{...}`, either one), and ids with `#` (locals with the same name, numbered by their order). Values are
     compared as the debugger prints them: a change past GDB's print limit (200 elements, then "...") isn't marked.
+
+    A short value (`DebugVariable.valueIncomplete`, #641) is not marked; with `keepShownValues` (the variables are
+    from the place the items show) an item keeps the value it shows until the full value is read.
 */
 VariableItemsUpdate updateVariableItems(TreeItem parent, DebugVariable[] vars, bool[string] expandedIds, bool parentShown,
-        const dstring[string] previousValues = null) {
+        const dstring[string] previousValues = null, bool keepShownValues = false) {
     VariableItemsUpdate res;
     TreeItem[string] existing;
     for (int i = 0; i < parent.childCount; i++)
@@ -43,10 +46,10 @@ VariableItemsUpdate updateVariableItems(TreeItem parent, DebugVariable[] vars, b
         TreeItem* p = v.id in existing;
         TreeGridItem item = p ? cast(TreeGridItem)*p : null;
         dstring value = toUTF32(v.value);
-        const(dstring)* previous = v.id in previousValues;
-        bool changed = previous && *previous != value && *previous != NOT_READ_VALUE && value != NOT_READ_VALUE
-            && v.id.indexOf('#') < 0;
-        uint flags = changed ? GridCellFlag.Changed : 0;
+        // a short value (#641): the one shown is kept until the full value is read (no flicker at each stop)
+        if (v.valueIncomplete && keepShownValues && item && item.cell(1).text.value.length)
+            value = item.cell(1).text.value;
+        uint flags = !v.valueIncomplete && isChangedValue(previousValues, v.id, value) ? GridCellFlag.Changed : 0;
         TreeGridCell[] cells = [TreeGridCell(""d), TreeGridCell(value, flags), TreeGridCell(toUTF32(v.type))];
         if (item) {
             existing.remove(v.id);
@@ -96,6 +99,13 @@ VariableItemsUpdate updateVariableItems(TreeItem parent, DebugVariable[] vars, b
 /// GDB's value of a compound child that wasn't read
 private enum NOT_READ_VALUE = "{...}"d;
 
+/// true if `value` of the variable `id` differs from its value at the previous stop (#638)
+bool isChangedValue(const dstring[string] previousValues, string id, dstring value) {
+    const(dstring)* previous = id in previousValues;
+    return previous && *previous != value && *previous != NOT_READ_VALUE && value != NOT_READ_VALUE
+        && id.indexOf('#') < 0;
+}
+
 /// the generation of a window after a new stop until the stop's variables arrive: replies to older requests don't match
 private enum ulong NO_GENERATION = ulong.max;
 
@@ -136,6 +146,19 @@ class VariablesWindow : TreeGridWidget {
     protected dstring[string][string] _stopValues;
     /// the values received at the previous stop, by place and id: the values that differ are marked (#638)
     protected dstring[string][string] _previousValues;
+    /// called to read the full values of variables shown in a short form (#641)
+    void delegate(ulong generation, string[] ids) valuesRequested;
+    /// the short values (`DebugVariable.valueIncomplete`) of the current generation, by id: shown again if the full
+    /// value can't be read
+    protected string[string] _shortValues;
+    /// ids whose full values this window requested in the current generation
+    protected bool[string] _requestedValueIds;
+    /// full values received in the current generation, by id (also the ones another window requested: a child
+    /// listed later uses them)
+    protected string[string] _fullValues;
+    /// the variables of the current generation are from the place the items showed before (same run): an item
+    /// keeps its value until the full value is read; from another place it would be another variable's (#641)
+    protected bool _samePlaceShown;
 
     this(string ID = null) {
         super(ID);
@@ -183,23 +206,25 @@ class VariablesWindow : TreeGridWidget {
     void delegate(ulong generation, string id, string expression) assignRequested;
     /// ids of the variables that can get a new value (`DebugVariable.editable`)
     protected bool[string] _editable;
-    protected bool _editingEnabled;
+    protected bool _paused;
     /// the text of the editor when the edit started
     protected dstring _editStartText;
 
-    /// values can be edited (the program is paused); an open editor is closed when turned off (#651)
-    @property bool editingEnabled() { return _editingEnabled; }
+    /// the program is paused: values can be edited (#651) and read (#641); an open editor is closed when turned off
+    @property bool paused() { return _paused; }
     /// ditto
-    @property void editingEnabled(bool enabled) {
-        _editingEnabled = enabled;
-        if (!enabled)
+    @property void paused(bool flag) {
+        _paused = flag;
+        if (!flag)
             cancelEdit();
+        else
+            invalidate(); // the rows in view request their values when drawn
     }
 
     /// true if the value of `item` can be edited: not between a new stop and its variables (the rows are the
     /// previous stop's)
     bool canEditValue(TreeItem item) {
-        return item && _editingEnabled && assignRequested && _generation != NO_GENERATION
+        return item && _paused && assignRequested && _generation != NO_GENERATION
             && (item.id in _editable) !is null;
     }
 
@@ -255,6 +280,7 @@ class VariablesWindow : TreeGridWidget {
         _stopValues = null;
         _generation = NO_GENERATION;
         _requestedIds = null;
+        clearValueRequests();
         clearChangedMarks(items);
     }
 
@@ -263,6 +289,7 @@ class VariablesWindow : TreeGridWidget {
     void resetStops() {
         newStop();
         _previousValues = null;
+        _place = null; // the values shown are the old run's
     }
 
     /**
@@ -280,9 +307,73 @@ class VariablesWindow : TreeGridWidget {
     protected void startFrame(ulong generation, string place) {
         if (generation != _generation) {
             _requestedIds = null;
+            _samePlaceShown = place !is null && place == _place;
             _place = place;
+            clearValueRequests();
         }
         _generation = generation;
+    }
+
+    protected void clearValueRequests() {
+        _shortValues = null;
+        _requestedValueIds = null;
+        _fullValues = null;
+    }
+
+    /// requests the full values of the rows in view that show a short value (#641): the visible rows only, so an
+    /// expanded array costs as many commands as rows are shown, not as it has elements
+    protected void requestVisibleValues() {
+        if (!_paused || !valuesRequested || _generation == NO_GENERATION || !_shortValues.length)
+            return;
+        Point ns = nonScrollAreaPixels;
+        int first = rowByAbsoluteY(ns.y + _scrollY);
+        int last = rowByAbsoluteY(_scrollY + _clientRect.height - 1);
+        if (first < _headerRows)
+            first = _headerRows;
+        string[] ids;
+        for (int r = first; r <= last && r < _rows; r++) {
+            auto item = cast(TreeItem)nodeAt(r - _headerRows);
+            if (item && (item.id in _shortValues) && !(item.id in _requestedValueIds)) {
+                _requestedValueIds[item.id] = true;
+                ids ~= item.id;
+            }
+        }
+        if (ids.length)
+            valuesRequested(_generation, ids);
+    }
+
+    /// the rows drawn are the rows in view: their short values are requested (#641)
+    override void onDraw(DrawBuf buf) {
+        super.onDraw(buf);
+        requestVisibleValues();
+    }
+
+    /// full values (#641), requested by this window or another one: shown with their changed marks (#638); a
+    /// value not read at the previous stop (its row wasn't in view) has nothing to be compared with
+    void onVariableValues(ulong generation, string[] ids, string[] values) {
+        if (generation != _generation)
+            return;
+        const(dstring[string])* previous = _place ? _place in _previousValues : null;
+        foreach (i, id; ids) {
+            if (values[i].length)
+                _fullValues[id] = values[i];
+            string* shortValue = id in _shortValues;
+            if (!shortValue)
+                continue;
+            string value = values[i].length ? values[i] : *shortValue;
+            _shortValues.remove(id);
+            auto item = cast(TreeGridItem)items.findItemById(id);
+            if (!item)
+                continue;
+            dstring text = toUTF32(value);
+            bool changed = values[i].length && isChangedValue(previous ? *previous : null, id, text);
+            TreeGridCell cell = item.cell(VALUE_COLUMN);
+            cell.text = UIString.fromRaw(text);
+            cell.flags = changed ? cell.flags | GridCellFlag.Changed : cell.flags & ~GridCellFlag.Changed;
+            item.setCell(VALUE_COLUMN, cell);
+            if (_place && values[i].length)
+                _stopValues[_place][id] = text;
+        }
     }
 
     /// called with the expression of a variable to watch (#650)
@@ -362,12 +453,29 @@ class VariablesWindow : TreeGridWidget {
         _updating = true;
         scope(exit)
             _updating = false;
+        // short values whose full values were received already (#641); copies: the same variables go to all windows
+        vars = vars.dup;
+        foreach (ref v; vars) {
+            if (!v.valueIncomplete)
+                continue;
+            if (string* full = v.id in _fullValues) {
+                v = new DebugVariable(v);
+                v.value = *full;
+                v.valueIncomplete = false;
+            }
+        }
         const(dstring[string])* previous = _place ? _place in _previousValues : null;
         VariableItemsUpdate res = updateVariableItems(parent, vars, _expandedIds, parentShown,
-            previous ? *previous : null);
-        if (_place)
-            foreach (v; vars)
-                _stopValues[_place][v.id] = toUTF32(v.value);
+            previous ? *previous : null, _samePlaceShown);
+        foreach (v; vars) {
+            if (v.valueIncomplete) {
+                _shortValues[v.id] = v.value; // its full value is compared when it is received
+            } else {
+                _shortValues.remove(v.id);
+                if (_place)
+                    _stopValues[_place][v.id] = toUTF32(v.value);
+            }
+        }
         foreach (v; vars) {
             if (v.expr.length)
                 _exprs[v.id] = v.expr;
@@ -742,6 +850,9 @@ class WatchPanel : DockWindow {
         _watches.childrenRequested = &onChildrenRequested;
         _locals.addWatchRequested = &onAddWatchRequested;
         _autos.addWatchRequested = &onAddWatchRequested;
+        _locals.valuesRequested = &onValuesRequested;
+        _autos.valuesRequested = &onValuesRequested;
+        _watches.valuesRequested = &onValuesRequested;
         _locals.assignRequested = &onAssignRequested;
         _autos.assignRequested = &onAssignRequested;
         _watches.assignRequested = &onAssignRequested;
@@ -853,11 +964,33 @@ class WatchPanel : DockWindow {
             variableAssignRequested(_currentThreadId, _currentFrame, generation, id, expression);
     }
 
-    /// values can be edited while the program is paused (#651)
+    /// called to read the full values of variables of the current frame (#641)
+    void delegate(ulong threadId, int frame, ulong generation, string[] ids) variableValuesRequested;
+
+    /// ids whose values were requested in the current generation: once (the reply goes to all windows)
+    protected PendingChildrenRequests _requestedValues;
+
+    protected void onValuesRequested(ulong generation, string[] ids) {
+        string[] toSend;
+        foreach (id; ids)
+            if (_requestedValues.start(generation, id))
+                toSend ~= id;
+        if (toSend.length && variableValuesRequested)
+            variableValuesRequested(_currentThreadId, _currentFrame, generation, toSend);
+    }
+
+    /// full values of variables (#641)
+    void onVariableValues(ulong generation, string[] ids, string[] values) {
+        _locals.onVariableValues(generation, ids, values);
+        _autos.onVariableValues(generation, ids, values);
+        _watches.onVariableValues(generation, ids, values);
+    }
+
+    /// values can be edited and read while the program is paused (#651, #641)
     @property void paused(bool flag) {
-        _locals.editingEnabled = flag;
-        _autos.editingEnabled = flag;
-        _watches.editingEnabled = flag;
+        _locals.paused = flag;
+        _autos.paused = flag;
+        _watches.paused = flag;
     }
 
     /// called to request the children of a variable of the current frame (#637)
@@ -1320,11 +1453,83 @@ unittest {
 // the trimmed text with the generation and id; empty text assigns nothing; F2 on the selected row; Set value in the
 // popup menu; turned off (running): the editor is closed
 unittest {
-    import dlangui.widgets.styles : currentTheme, createDefaultTheme;
-    import dlangui.graphics.fonts : FontManager;
-    // the editor measures its text: one test font with fixed metrics, no glyphs (in a struct, for the import)
-    static struct TestFonts {
+    WatchTestEnv env;
+    if (!env.setUp())
+        return; // a font manager is set: it would be replaced and destroyed
+
+    DebugVariable v(string id, string value, bool editable, int numChildren = 0) {
+        auto res = new DebugVariable();
+        res.id = res.name = id;
+        res.value = value;
+        res.type = "int";
+        res.editable = editable;
+        res.numChildren = numChildren;
+        return res;
+    }
+    auto f = new DebugFrame();
+    f.locals = new DebugVariableList();
+    f.locals.generation = 7;
+    f.locals.variables = [v("a", "1", true), v("s", "{x = 1}", false, 1)];
+    auto w = new VariablesWindow();
+    scope(exit) destroy(w);
+    string[] assigned;
+    w.assignRequested = delegate(ulong generation, string id, string expr) {
+        assigned ~= format("%s %s %s", generation, id, expr);
+    };
+    w.setFrame(f, "place");
+    TreeItem a = w.items.findItemById("a"), s = w.items.findItemById("s");
+    void enter() {
+        w.cellEditor.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.RETURN, 0));
+        w.cellEditor.onKeyEvent(new KeyEvent(KeyAction.KeyUp, KeyCode.RETURN, 0));
+    }
+    // not paused: no editing
+    assert(!w.canEditValue(a) && !w.editValue(a));
+    w.paused = true;
+    assert(w.canEditValue(a) && !w.canEditValue(s) && !w.editValue(s));
+    // the value column only
+    int row = w.rowOf(a);
+    assert(row >= 0 && !w.editCell(0, row) && !w.editCell(2, row));
+    assert(w.editValue(a) && w.isEditing && w.editCol == VALUE_COLUMN && w.cellEditor.text == "1"d);
+    w.cellEditor.text = "  x + 1 "d;
+    enter();
+    assert(assigned == ["7 a x + 1"] && !w.isEditing);
+    // empty or unchanged: nothing assigned
+    assert(w.editValue(a));
+    w.cellEditor.text = " "d;
+    enter();
+    assert(assigned.length == 1 && !w.isEditing);
+    assert(w.editValue(a));
+    enter();
+    assert(assigned.length == 1 && !w.isEditing);
+    // between a new stop and its variables: the rows are the previous stop's
+    w.newStop();
+    assert(!w.canEditValue(a) && !w.editValue(a));
+    w.setFrame(f, "place");
+    // F2 on the selected row
+    w.selectItem(a);
+    assert(w.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.F2, 0)) && w.isEditing);
+    // running: closed, nothing assigned
+    w.paused = false;
+    assert(!w.isEditing && assigned.length == 1);
+    // Set value in the popup menu: for editable variables only
+    w.paused = true;
+    MenuItem menu = w.popupMenu(w.items, a);
+    assert(menu && menu.subitemCount == 1 && menu.subitem(0).action.id == IDEActions.DebugSetVariableValue);
+    assert(w.popupMenu(w.items, s) is null); // no expression, not editable
+    assert(w.menuItemAction(ACTION_DEBUG_SET_VARIABLE_VALUE) && w.isEditing && w.editRow == row);
+    w.cancelEdit();
+}
+
+version (unittest) {
+    /**
+        Unittests of the windows lay out, draw and edit rows, which measure text and the expander's image: a font
+        manager with one test font (fixed metrics, no glyphs), empty image and drawable caches and the default
+        theme, removed at scope end (in a struct, for the imports).
+    */
+    private struct WatchTestEnv {
         import dlangui.graphics.fonts : Font, FontManager, FontRef, FontList, FontFamily, FontFaceProps, Glyph;
+        import dlangui.graphics.resources : drawableCache, DrawableCache, imageCache, ImageCache;
+        import dlangui.widgets.styles : currentTheme, createDefaultTheme;
         import dlangui.core.logger : inGCFinalizer;
         static class TestFont : Font {
             override @property int size() { return 12; }
@@ -1356,90 +1561,141 @@ unittest {
             override void checkpoint() {}
             override protected void forEachFontList(scope void delegate(ref FontList list) callback) { callback(_fonts); }
         }
+        private bool _fontManager, _imageCache, _drawableCache, _theme;
+        @disable this(this);
+        /// false if a font manager is set already (it would be replaced and destroyed): the test returns then
+        bool setUp() {
+            if (FontManager.instance !is null)
+                return false;
+            FontManager.instance = new TestFontManager;
+            _fontManager = true;
+            _imageCache = imageCache is null;
+            if (_imageCache)
+                imageCache = new ImageCache;
+            _drawableCache = drawableCache is null;
+            if (_drawableCache)
+                drawableCache = new DrawableCache;
+            _theme = currentTheme is null;
+            if (_theme)
+                currentTheme = createDefaultTheme();
+            return true;
+        }
+        ~this() {
+            if (inGCFinalizer()) return;
+            if (_theme)
+                currentTheme = null;
+            if (_drawableCache)
+                drawableCache = null;
+            if (_imageCache)
+                imageCache = null;
+            if (_fontManager)
+                FontManager.instance = null;
+        }
     }
-    if (FontManager.instance !is null)
-        return; // the test's own font manager (it would replace and destroy a set one)
-    FontManager.instance = new TestFonts.TestFontManager;
-    scope(exit) FontManager.instance = null;
-    // the tree column's expander measures its image: empty caches (the images aren't found, nothing is drawn)
-    import dlangui.graphics.resources : drawableCache, DrawableCache, imageCache, ImageCache;
-    bool imageCacheCreated = imageCache is null, drawableCacheCreated = drawableCache is null;
-    if (imageCacheCreated)
-        imageCache = new ImageCache;
-    if (drawableCacheCreated)
-        drawableCache = new DrawableCache;
-    scope(exit) {
-        if (drawableCacheCreated)
-            drawableCache = null;
-        if (imageCacheCreated)
-            imageCache = null;
-    }
-    bool themeCreated = currentTheme is null;
-    if (themeCreated)
-        currentTheme = createDefaultTheme();
-    scope(exit)
-        if (themeCreated)
-            currentTheme = null;
+}
 
-    DebugVariable v(string id, string value, bool editable, int numChildren = 0) {
+// full values for the rows in view only (#641): drawn rows with short values are requested once per generation;
+// a reply shows the full value (or the short one again if it couldn't be read) and is used for rows listed later;
+// at the next stop the value shown is kept until the new one is read, which is compared with the previous stop's
+unittest {
+    WatchTestEnv env;
+    if (!env.setUp())
+        return;
+    DebugVariable v(int i) {
         auto res = new DebugVariable();
-        res.id = res.name = id;
-        res.value = value;
-        res.type = "int";
-        res.editable = editable;
-        res.numChildren = numChildren;
+        res.id = res.name = format("v%s", i);
+        res.value = "{...}";
+        res.type = "S";
+        res.valueIncomplete = i != 1; // v1 is complete
         return res;
     }
-    auto f = new DebugFrame();
-    f.locals = new DebugVariableList();
-    f.locals.generation = 7;
-    f.locals.variables = [v("a", "1", true), v("s", "{x = 1}", false, 1)];
+    DebugFrame frame(ulong generation) {
+        auto f = new DebugFrame();
+        f.locals = new DebugVariableList();
+        f.locals.generation = generation;
+        foreach (i; 0 .. 50)
+            f.locals.variables ~= v(i);
+        return f;
+    }
     auto w = new VariablesWindow();
     scope(exit) destroy(w);
-    string[] assigned;
-    w.assignRequested = delegate(ulong generation, string id, string expr) {
-        assigned ~= format("%s %s %s", generation, id, expr);
+    string[][] requests;
+    w.valuesRequested = delegate(ulong generation, string[] ids) {
+        assert(generation == w._generation);
+        requests ~= ids;
     };
-    w.setFrame(f, "place");
-    TreeItem a = w.items.findItemById("a"), s = w.items.findItemById("s");
-    void enter() {
-        w.cellEditor.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.RETURN, 0));
-        w.cellEditor.onKeyEvent(new KeyEvent(KeyAction.KeyUp, KeyCode.RETURN, 0));
+    auto buf = new ColorDrawBuf(400, 200);
+    scope(exit) destroy(buf);
+    void draw() {
+        w.measure(400, 200);
+        w.layout(Rect(0, 0, 400, 200));
+        w.onDraw(buf);
     }
-    // not paused: no editing
-    assert(!w.canEditValue(a) && !w.editValue(a));
-    w.editingEnabled = true;
-    assert(w.canEditValue(a) && !w.canEditValue(s) && !w.editValue(s));
-    // the value column only
-    int row = w.rowOf(a);
-    assert(row >= 0 && !w.editCell(0, row) && !w.editCell(2, row));
-    assert(w.editValue(a) && w.isEditing && w.editCol == VALUE_COLUMN && w.cellEditor.text == "1"d);
-    w.cellEditor.text = "  x + 1 "d;
-    enter();
-    assert(assigned == ["7 a x + 1"] && !w.isEditing);
-    // empty or unchanged: nothing assigned
-    assert(w.editValue(a));
-    w.cellEditor.text = " "d;
-    enter();
-    assert(assigned.length == 1 && !w.isEditing);
-    assert(w.editValue(a));
-    enter();
-    assert(assigned.length == 1 && !w.isEditing);
-    // between a new stop and its variables: the rows are the previous stop's
+    w.setFrame(frame(7), "place");
+    draw();
+    assert(requests.length == 0); // not paused
+    w.paused = true;
+    draw();
+    // the rows in view, without the complete v1
+    assert(requests.length == 1 && requests[0].length > 2 && requests[0].length < 49);
+    assert(requests[0][0] == "v0" && requests[0][1] == "v2");
+    size_t shown = requests[0].length + 1;
+    draw();
+    assert(requests.length == 1); // requested once
+    w.selectItem(w.items.findItemById("v49")); // scrolled to the end
+    draw();
+    assert(requests.length == 2 && requests[1][$ - 1] == "v49" && requests[1].length < 49);
+    foreach (id; requests[1])
+        assert(id != "v0");
+    string valueOf(string id) {
+        return toUTF8((cast(TreeGridItem)w.items.findItemById(id)).cell(VALUE_COLUMN).text.value);
+    }
+    bool changedMark(string id) {
+        return ((cast(TreeGridItem)w.items.findItemById(id)).cell(VALUE_COLUMN).flags & GridCellFlag.Changed) != 0;
+    }
+    w.onVariableValues(6, ["v0"], ["{a = 9}"]); // another generation
+    assert(valueOf("v0") == "{...}");
+    w.onVariableValues(7, ["v0", "v2", "v3"], ["{a = 1}", null, "{a = 3}"]);
+    assert(valueOf("v0") == "{a = 1}" && valueOf("v2") == "{...}" && valueOf("v3") == "{a = 3}");
+    assert(!changedMark("v0")); // the first stop: nothing to compare with
+    // listed again in the same generation: the received value
+    w.setFrame(frame(7), "place");
+    assert(valueOf("v0") == "{a = 1}" && valueOf("v3") == "{a = 3}");
+    // a value received before its row is listed (another window requested it): shown at once, not requested
+    w.onVariableValues(7, ["v0.c"], ["{c = 5}"]);
+    auto c = new DebugVariable();
+    c.id = "v0.c";
+    c.name = "c";
+    c.value = "{...}";
+    c.valueIncomplete = true;
+    w.update(w.items.findItemById("v0"), [c], false);
+    assert(valueOf("v0.c") == "{c = 5}" && !("v0.c" in w._shortValues));
+    // the next stop: the values shown are kept until the new ones are read; changed ones are marked
     w.newStop();
-    assert(!w.canEditValue(a) && !w.editValue(a));
-    w.setFrame(f, "place");
-    // F2 on the selected row
-    w.selectItem(a);
-    assert(w.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.F2, 0)) && w.isEditing);
-    // running: closed, nothing assigned
-    w.editingEnabled = false;
-    assert(!w.isEditing && assigned.length == 1);
-    // Set value in the popup menu: for editable variables only
-    w.editingEnabled = true;
-    MenuItem menu = w.popupMenu(w.items, a);
-    assert(menu && menu.subitemCount == 1 && menu.subitem(0).action.id == IDEActions.DebugSetVariableValue);
-    assert(w.popupMenu(w.items, s) is null); // no expression, not editable
-    assert(w.menuItemAction(ACTION_DEBUG_SET_VARIABLE_VALUE) && w.isEditing && w.editRow == row);
-    w.cancelEdit();
+    w.setFrame(frame(8), "place");
+    assert(valueOf("v0") == "{a = 1}" && valueOf("v3") == "{a = 3}" && !changedMark("v0"));
+    requests = null;
+    w.selectItem(w.items.findItemById("v0"));
+    draw();
+    assert(requests.length == 1 && requests[0][0] == "v0" && requests[0].length + 1 == shown);
+    w.onVariableValues(8, ["v0", "v3"], ["{a = 2}", "{a = 3}"]);
+    assert(valueOf("v0") == "{a = 2}" && changedMark("v0") && valueOf("v3") == "{a = 3}" && !changedMark("v3"));
+    // another place (e.g. another frame selected): the same ids are other variables, their short values are shown
+    w.setFrame(frame(9), "other place");
+    assert(valueOf("v0") == "{...}");
+    w.onVariableValues(9, ["v0"], ["{a = 7}"]);
+    w.setFrame(frame(10), "place");
+    assert(valueOf("v0") == "{...}");
+    // a restart: the values shown are the old run's, also at the same place
+    w.onVariableValues(10, ["v0"], ["{a = 8}"]);
+    w.resetStops();
+    w.setFrame(frame(11), "place");
+    assert(valueOf("v0") == "{...}");
+    // running: nothing requested
+    w.paused = false;
+    w.newStop();
+    w.setFrame(frame(9), "place");
+    requests = null;
+    draw();
+    assert(requests.length == 0);
 }

@@ -213,6 +213,9 @@ class DebugVariable {
     /// true if a new value can be assigned with `Debugger.assignVariable()` (#651): a variable object without
     /// children, or a pointer
     bool editable;
+    /// true if `value` is the debugger's short form (GDB's `{...}` for a compound value): the full value is read
+    /// with `Debugger.requestVariableValues()` when the row is in view (#641)
+    bool valueIncomplete;
     DebugVariable[] children;
 
     this() {}
@@ -225,6 +228,7 @@ class DebugVariable {
         numChildren = v.numChildren;
         expr = v.expr;
         editable = v.editable;
+        valueIncomplete = v.valueIncomplete;
         // deep copy of child vars
         foreach(item; v.children)
             children ~= new DebugVariable(item);
@@ -288,6 +292,9 @@ interface Debugger : ProgramExecution {
     /// assigns an expression to a variable (`DebugVariable.id`, `editable`) of the variables of `generation` (#651);
     /// answered with `DebuggerCallback.onVariableAssigned()`
     void assignVariable(ulong threadId, int frame, ulong generation, string id, string expression);
+    /// reads the full values of variables (`DebugVariable.id`, `valueIncomplete`) of the variables of `generation`
+    /// (#641); answered with `DebuggerCallback.onVariableValues()`, not if the variables were replaced meanwhile
+    void requestVariableValues(ulong threadId, int frame, ulong generation, string[] ids);
 }
 
 interface DebuggerCallback : ProgramExecutionStatusListener {
@@ -316,6 +323,9 @@ interface DebuggerCallback : ProgramExecutionStatusListener {
     /// the result of `Debugger.assignVariable()` (#651): the new value, or the debugger's error message (null if
     /// the variables were replaced before the assignment)
     void onVariableAssigned(ulong generation, string id, bool success, string message);
+    /// the full values requested with `Debugger.requestVariableValues()` (#641): `values[i]` for `ids[i]`, null if
+    /// it couldn't be read
+    void onVariableValues(ulong generation, string[] ids, string[] values);
 }
 
 /// the `DebugVariable.id` of a watch expression's value (#650): not a D identifier, so it can't be the id of a local
@@ -432,6 +442,10 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     void onVariableAssigned(ulong generation, string id, bool success, string message) {
         _callbackDelegate( delegate() { _callback.onVariableAssigned(generation, id, success, message); } );
     }
+    /// full values of variables (#641)
+    void onVariableValues(ulong generation, string[] ids, string[] values) {
+        _callbackDelegate( delegate() { _callback.onVariableValues(generation, ids, values); } );
+    }
 
     void onResponse(ResponseCode code, string msg) {
         _callbackDelegate( delegate() { _callback.onResponse(code, msg); } );
@@ -502,6 +516,11 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     /// assigns an expression to a variable (#651)
     void assignVariable(ulong threadId, int frame, ulong generation, string id, string expression) {
         _debugger.postRequest(delegate() { _debugger.assignVariable(threadId, frame, generation, id, expression); });
+    }
+    /// reads full values of variables (#641)
+    void requestVariableValues(ulong threadId, int frame, ulong generation, string[] ids) {
+        string[] copy = ids.dup;
+        _debugger.postRequest(delegate() { _debugger.requestVariableValues(threadId, frame, generation, copy); });
     }
 
     /// update list of breakpoints
