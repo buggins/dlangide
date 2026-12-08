@@ -585,8 +585,37 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         return super.onMenuItemAction(action);
     }
 
+    /// the line of a breakpoint action: the left pane menu's line, else the caret's
+    package static int breakpointActionLine(const Action a, int caretLine) {
+        return a.longParam >= 0 ? cast(int)a.longParam : caretLine;
+    }
+
+    /// whether Enable (`enable`) or Disable breakpoint changes `bp` (null: no breakpoint on the line) (#689)
+    package static bool canSwitchBreakpoint(const Breakpoint bp, bool enable) {
+        return bp !is null && bp.enabled != enable;
+    }
+
+    /// whether the editor enables the D source action `id` (Go to definition, completions, doc comments, paren
+    /// completion, the breakpoint actions, Add watch): in D source files; Enable and Disable breakpoint only where
+    /// they change `lineBreakpoint`, the breakpoint on the action's line (null: none) (#689)
+    package static bool sourceActionEnabled(int id, bool dSourceFile, const Breakpoint lineBreakpoint) {
+        if (!dSourceFile)
+            return false;
+        if (id == IDEActions.DebugEnableBreakpoint)
+            return canSwitchBreakpoint(lineBreakpoint, true);
+        if (id == IDEActions.DebugDisableBreakpoint)
+            return canSwitchBreakpoint(lineBreakpoint, false);
+        return true;
+    }
+
+    /// the breakpoint on `line`, or null
+    protected Breakpoint breakpointAt(int line) {
+        LineIcon icon = content.lineIcons.findByLineAndType(line, LineIconType.breakpoint);
+        return icon ? cast(Breakpoint)icon.objectParam : null;
+    }
+
     protected void handleBreakpointAction(const Action a) {
-        int line = a.longParam >= 0 ? cast(int)a.longParam : caretPos.line;
+        int line = breakpointActionLine(a, caretPos.line);
         LineIcon icon = content.lineIcons.findByLineAndType(line, LineIconType.breakpoint);
         switch(a.id) {
             case IDEActions.DebugToggleBreakpoint:
@@ -597,9 +626,9 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
                 break;
             case IDEActions.DebugEnableBreakpoint:
             case IDEActions.DebugDisableBreakpoint: {
-                Breakpoint bp = icon ? cast(Breakpoint)icon.objectParam : null;
+                Breakpoint bp = breakpointAt(line);
                 bool enable = a.id == IDEActions.DebugEnableBreakpoint;
-                if (bp && bp.enabled != enable) {
+                if (canSwitchBreakpoint(bp, enable)) {
                     bp.enabled = enable; // the workspace's object: the frame saves it and updates the debugger (#78)
                     invalidate();
                     notifyBreakpointListChanged();
@@ -622,7 +651,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             case IDEActions.DebugEnableBreakpoint:
             case IDEActions.DebugDisableBreakpoint:
             case IDEActions.DebugAddWatch:
-                if (isDSourceFile)
+                if (sourceActionEnabled(a.id, isDSourceFile, breakpointAt(breakpointActionLine(a, caretPos.line))))
                     a.state = ACTION_STATE_ENABLED;
                 else
                     a.state = ACTION_STATE_DISABLE;
@@ -1278,4 +1307,37 @@ unittest {
     assert(expressionAt("x = 42;"d, 4) is null && expressionAt("  "d, 1) is null && expressionAt(""d, 0) is null);
     assert(expressionAt("a = b"d, 5) == "b"d && expressionAt("a = b"d, 6) is null);
     assert(expressionAt("x = items[i].count;"d, 15) is null && expressionAt("x = f().y;"d, 8) is null);
+}
+
+/// Enable and Disable breakpoint are enabled only where they change a breakpoint (#689): the line is the left pane
+/// menu's, else the caret's
+unittest {
+    MenuItem leftPane = new MenuItem();
+    DSourceEdit.addBreakpointItems(leftPane, 7, null);
+    assert(DSourceEdit.breakpointActionLine(leftPane.subitem(1).action, 3) == 7); // Enable, from the left pane
+    assert(DSourceEdit.breakpointActionLine(leftPane.subitem(0).action, 3) == 7);
+    assert(DSourceEdit.breakpointActionLine(ACTION_DEBUG_ENABLE_BREAKPOINT, 3) == 3); // the Debug menu: the caret
+    MenuItem atTop = new MenuItem();
+    DSourceEdit.addBreakpointItems(atTop, 0, null);
+    assert(DSourceEdit.breakpointActionLine(atTop.subitem(2).action, 3) == 0); // line 0 isn't "no line"
+
+    auto bp = new Breakpoint();
+    assert(!DSourceEdit.canSwitchBreakpoint(null, true) && !DSourceEdit.canSwitchBreakpoint(null, false));
+    assert(!DSourceEdit.canSwitchBreakpoint(bp, true) && DSourceEdit.canSwitchBreakpoint(bp, false));
+    bp.enabled = false;
+    assert(DSourceEdit.canSwitchBreakpoint(bp, true) && !DSourceEdit.canSwitchBreakpoint(bp, false));
+
+    // the states handleActionStateRequest gives
+    alias enabled = DSourceEdit.sourceActionEnabled;
+    auto on = new Breakpoint(), off = new Breakpoint();
+    off.enabled = false;
+    foreach (id; [IDEActions.GoToDefinition, IDEActions.GetCompletionSuggestions, IDEActions.GetDocComments,
+            IDEActions.GetParenCompletion, IDEActions.DebugToggleBreakpoint, IDEActions.DebugAddWatch]) {
+        assert(enabled(id, true, null) && enabled(id, true, on) && enabled(id, true, off));
+        assert(!enabled(id, false, null));
+    }
+    assert(!enabled(IDEActions.DebugEnableBreakpoint, true, null) && !enabled(IDEActions.DebugEnableBreakpoint, true, on));
+    assert(enabled(IDEActions.DebugEnableBreakpoint, true, off) && !enabled(IDEActions.DebugEnableBreakpoint, false, off));
+    assert(!enabled(IDEActions.DebugDisableBreakpoint, true, null) && !enabled(IDEActions.DebugDisableBreakpoint, true, off));
+    assert(enabled(IDEActions.DebugDisableBreakpoint, true, on) && !enabled(IDEActions.DebugDisableBreakpoint, false, on));
 }
