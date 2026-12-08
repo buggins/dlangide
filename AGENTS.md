@@ -197,7 +197,7 @@ Other modules:
 | `terminal.d` | `TerminalWidget` + `TerminalDevice` (pty-based VT emulation for program/debuggee I/O, posix) |
 | `searchPanel.d` | `SearchWidget`: find in files |
 | `debuggerui.d` | `DebuggerUIHandler`: links the debugger callbacks to the UI (current line, stack, locals, breakpoints) |
-| `stackpanel.d`, `watchpanel.d` | Debugger stack (`StringGridWidget`) and variables (`TreeGridWidget`: Locals, Autos, Watch; values set by cell editing, `-var-assign`, #651) |
+| `stackpanel.d`, `watchpanel.d` | Debugger stack (`StringGridWidget`) and variables (`TreeGridWidget`: Locals, Autos, Watch; values set by cell editing, `-var-assign`, #651; full values of compound children read only for the rows in view, #641) |
 | `homescreen.d` | Start page (recent workspaces, links) |
 | `newproject.d`, `newfile.d`, `newfolder.d` | Wizards. Project templates: hello world app, DlangUI hello world, vibe.d hello world, empty app, empty library. Sources are embedded as D string literals. |
 | `settings.d` | Builds the `SettingsDialog` pages for the IDE and project settings |

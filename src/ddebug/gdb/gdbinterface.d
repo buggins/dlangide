@@ -939,8 +939,6 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
 
     /// the most children listed for a variable; more are shown as one "..." item
     enum MAX_VARIABLE_CHILDREN = 1000;
-    /// children whose full values are read (one command each, at every stop while expanded); the others show `{...}`
-    enum MAX_EVALUATED_CHILDREN = 100;
 
     private static struct VarObjInfo {
         string varObj; // the variable object's name in GDB
@@ -1071,8 +1069,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             _var.numChildren = shownChildCount(obj.type, obj.numChild);
             _var.editable = isAssignableVarObj(obj.type, obj.numChild); // (an expression like `x + 1` fails: #651)
             // mago-mi's values are complete (#639)
-            if (!isMagoDebugger && (obj.value == "{...}" || isDStringType(obj.type)
-                    || (obj.numChild > 0 && obj.value.startsWith("["))))
+            if (!isMagoDebugger && isShortValue(obj.value, obj.type, obj.numChild))
                 submitRequest(new EvaluateValueRequest(_threadId, _frameId, _var.name, _var, _done));
             else
                 _done();
@@ -1142,7 +1139,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         if (isDDynamicArrayType(info.type) && !isMagoDebugger)
             submitRequest(new ArrayLengthRequest(threadId, frame, id, info));
         else
-            submitRequest(new VarListChildrenRequest(threadId, frame, id, info.varObj, info.expr, false));
+            submitRequest(new VarListChildrenRequest(id, info.varObj, info.expr, false));
     }
 
     /// assigns an expression to a variable with `-var-assign` (#651); the caller requests the context again after a
@@ -1179,12 +1176,43 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         override void onOtherResult() { onError(); }
     }
 
-    /// `-var-list-children` of a variable: the children get variable objects, compound values are read with
-    /// `-data-evaluate-expression` (GDB lists them as "{...}"; mago-mi's values are complete), then the children
-    /// are sent
+    /// reads the full values of variables with `-data-evaluate-expression`, one after another (the GDB requests of
+    /// the next stop don't wait for the values of this one), then sends them (#641)
+    void requestVariableValues(ulong threadId, int frame, ulong generation, string[] ids) {
+        if (generation != _varGeneration || !ids.length)
+            return;
+        string[] values = new string[ids.length];
+        size_t index = 0;
+        void next() {
+            if (generation != _varGeneration)
+                return; // the variables were replaced: the rest isn't needed
+            for (; index < ids.length; index++) {
+                VarObjInfo* p = ids[index] in _varObjects;
+                if (p && p.expr.length) {
+                    auto v = new DebugVariable();
+                    size_t i = index++;
+                    submitRequest(new EvaluateValueRequest(threadId, frame, p.expr, v, delegate() {
+                        values[i] = v.value;
+                        next();
+                    }));
+                    return;
+                }
+            }
+            _callback.onVariableValues(generation, ids, values);
+        }
+        next();
+    }
+
+    /// true if GDB shows a value in a short form (`{...}` for a compound value, a D string as length and pointer, a
+    /// dynamic array's elements in brackets): its full value is read with `-data-evaluate-expression`
+    private static bool isShortValue(string value, string type, int numChild) {
+        return value == "{...}" || isDStringType(type) || (numChild > 0 && value.startsWith("["));
+    }
+
+    /// `-var-list-children` of a variable: the children get variable objects and are sent at once; full values of
+    /// compound children are read for the rows in view (`DebugVariable.valueIncomplete`, #641; mago-mi's values
+    /// are complete)
     class VarListChildrenRequest : GDBRequest {
-        private ulong _threadId;
-        private int _frameId;
         private ulong _generation;
         private string _id;
         private string _expr;
@@ -1192,9 +1220,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         /// true if the array has more elements than listed (a dynamic array's artificial array is shortened)
         bool forceMore;
         /// `elements`: the children are the elements of an array (artificial for a dynamic array)
-        this(ulong threadId, int frameId, string id, string varObj, string expr, bool elements) {
-            _threadId = threadId;
-            _frameId = frameId;
+        this(string id, string varObj, string expr, bool elements) {
             _generation = _varGeneration;
             _id = id;
             _expr = expr;
@@ -1205,8 +1231,6 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             if (_generation != _varGeneration)
                 return;
             DebugVariable[] children;
-            DebugVariable[] toEvaluate;
-            string[] exprs;
             foreach (c; parseVarChildren(params)) {
                 auto v = new DebugVariable();
                 string expr;
@@ -1230,12 +1254,9 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 v.expr = expr;
                 v.editable = isAssignableVarObj(c.type, c.numChild); // (#651)
                 _varObjects[v.id] = VarObjInfo(c.name, expr, c.type);
-                children ~= v;
                 // mago-mi's values are complete (#639)
-                if (expr && !isMagoDebugger && toEvaluate.length < MAX_EVALUATED_CHILDREN && (c.value == "{...}" || isDStringType(c.type) || (c.numChild > 0 && c.value.startsWith("[")))) {
-                    toEvaluate ~= v;
-                    exprs ~= expr;
-                }
+                v.valueIncomplete = expr && !isMagoDebugger && isShortValue(c.value, c.type, c.numChild);
+                children ~= v;
             }
             if (forceMore || (params && params.getInt("has_more"))) {
                 auto more = new DebugVariable();
@@ -1243,19 +1264,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 more.id = _id ~ "[...]";
                 children ~= more;
             }
-            ulong generation = _generation;
-            string id = _id;
-            size_t pending = toEvaluate.length;
-            if (!pending) {
-                _callback.onVariableChildren(generation, id, children);
-                return;
-            }
-            foreach (i, v; toEvaluate) {
-                submitRequest(new EvaluateValueRequest(_threadId, _frameId, exprs[i], v, delegate() {
-                    if (--pending == 0)
-                        _callback.onVariableChildren(generation, id, children);
-                }));
-            }
+            _callback.onVariableChildren(_generation, _id, children);
         }
         override void onError() {
             if (_generation == _varGeneration)
@@ -1391,15 +1400,11 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
 
     /// creates the artificial array of a dynamic array's elements, then lists them
     class ArrayCreateRequest : GDBRequest {
-        private ulong _threadId;
-        private int _frameId;
         private ulong _generation;
         private string _id;
         private string _expr;
         private bool _more;
         this(ulong threadId, int frameId, string id, string expr, string arrayExpr, bool more) {
-            _threadId = threadId;
-            _frameId = frameId;
             _generation = _varGeneration;
             _id = id;
             _expr = expr;
@@ -1418,7 +1423,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 return;
             }
             _rootVarObjects ~= obj.name;
-            auto list = new VarListChildrenRequest(_threadId, _frameId, _id, obj.name, _expr, true);
+            auto list = new VarListChildrenRequest(_id, obj.name, _expr, true);
             if (_more)
                 list.forceMore = true;
             submitRequest(list);
@@ -1763,6 +1768,7 @@ unittest {
         void onVariableChildren(ulong generation, string id, DebugVariable[] children) {}
         void onVariableInfo(ulong generation, DebugVariable[] variables) {}
         void onWatchValues(ulong generation, DebugVariable[] values) {}
+        void onVariableValues(ulong generation, string[] ids, string[] values) {}
         void onVariableAssigned(ulong generation, string id, bool success, string message) {
             results ~= to!string(generation) ~ " " ~ id ~ " " ~ to!string(success) ~ " " ~ (message is null ? "null" : message);
         }
@@ -1783,4 +1789,70 @@ unittest {
     gdb.assignVariable(1, 0, gdb._varGeneration, "a", "x + 1"); // queued until GDB's prompt, answered by its result
     assert(recorder.results.length == 0 && gdb._requests._pendingRequests.length == 1);
     assert(gdb._requests._pendingRequests[0].command == `-var-assign var1 "x + 1"`);
+}
+
+// children are sent at once (#641): compound values in GDB's short form are marked incomplete, and are read for the
+// ids requested, one command after another; a request for replaced variables stops
+unittest {
+    static class Recorder : DebuggerCallback {
+        DebugVariable[] children;
+        string[] valueIds;
+        string[] values;
+        int valueReplies;
+        void onProgramExecutionStatus(ProgramExecution process, ExecutionStatus status, int exitCode) {}
+        void onDebuggerMessage(string msg) {}
+        void onProgramLoaded(bool successful, bool debugInfoLoaded) {}
+        void onDebugState(DebuggingState state, StateChangeReason reason, DebugFrame location, Breakpoint bp) {}
+        void onResponse(ResponseCode code, string msg) {}
+        void onDebugContextInfo(DebugThreadList info, ulong threadId, int frame) {}
+        void onVariableChildren(ulong generation, string id, DebugVariable[] children) { this.children = children; }
+        void onVariableInfo(ulong generation, DebugVariable[] variables) {}
+        void onWatchValues(ulong generation, DebugVariable[] values) {}
+        void onVariableAssigned(ulong generation, string id, bool success, string message) {}
+        void onVariableValues(ulong generation, string[] ids, string[] values) {
+            valueReplies++;
+            valueIds = ids;
+            this.values = values;
+        }
+    }
+    auto gdb = new GDBInterface();
+    auto recorder = new Recorder;
+    gdb.setDebuggerCallback(recorder);
+    gdb._varObjects["p"] = GDBInterface.VarObjInfo("var1", "p", "S");
+    auto list = gdb.new VarListChildrenRequest("p", "var1", "p", false);
+    list.params = parseMI(`numchild="3",children=[child={name="var1.a",exp="a",numchild="2",value="{...}",type="t.T"},`
+        ~ `child={name="var1.x",exp="x",numchild="0",value="1",type="int"},`
+        ~ `child={name="var1.s",exp="s",numchild="2",value="{length = 3, ptr = 0x1}",type="string"}],has_more="0"`);
+    list.onResult();
+    assert(recorder.children.length == 3 && gdb._requests._pendingRequests.length == 0); // nothing evaluated
+    assert(recorder.children[0].valueIncomplete && !recorder.children[1].valueIncomplete
+        && recorder.children[2].valueIncomplete);
+
+    // one command at a time; failures give null; ids without an expression are skipped
+    ulong generation = gdb._varGeneration;
+    gdb.requestVariableValues(1, 0, generation, ["p.a", "unknown", "p.x", "p.s"]);
+    GDBRequest pending(size_t i) { return gdb._requests._pendingRequests[i]; }
+    assert(gdb._requests._pendingRequests.length == 1);
+    assert(pending(0).command == "-data-evaluate-expression --thread 1 --frame 0 p.a");
+    pending(0).params = parseMI(`value="{y = 2}"`);
+    pending(0).onResult();
+    assert(gdb._requests._pendingRequests.length == 2 && pending(1).command.endsWith(" p.x"));
+    pending(1).onError();
+    assert(gdb._requests._pendingRequests.length == 3 && pending(2).command.endsWith(" p.s"));
+    assert(recorder.valueReplies == 0);
+    pending(2).params = parseMI(`value="\"abc\""`);
+    pending(2).onResult();
+    assert(recorder.valueReplies == 1 && recorder.valueIds == ["p.a", "unknown", "p.x", "p.s"]);
+    assert(recorder.values[0] == "{y = 2}" && recorder.values[1] is null && recorder.values[2] is null
+        && recorder.values[3] == `"abc"`);
+
+    // the variables are replaced meanwhile: no more commands, no reply
+    gdb.requestVariableValues(1, 0, generation, ["p.a", "p.s"]);
+    assert(gdb._requests._pendingRequests.length == 4);
+    gdb._varGeneration++;
+    pending(3).params = parseMI(`value="{y = 3}"`);
+    pending(3).onResult();
+    assert(gdb._requests._pendingRequests.length == 4 && recorder.valueReplies == 1);
+    gdb.requestVariableValues(1, 0, generation, ["p.a"]); // an old generation: nothing sent
+    assert(gdb._requests._pendingRequests.length == 4);
 }
