@@ -314,14 +314,40 @@ class WorkspacePanel : DockWindow {
 
     /// true if `filename` is in one of the folders (or below)
     protected static bool isInFolders(string filename, string[] folders) {
-        import std.path : buildNormalizedPath, filenameCmp, isDirSeparator;
-        string fn = buildNormalizedPath(filename);
+        import std.path : filenameCmp;
+        // compared by path components: a cut at the folder's length in bytes could end inside a character that
+        // the file name spells with another number of bytes (#646)
+        string[] fn = pathComponents(filename);
         foreach (folder; folders) {
-            string dir = buildNormalizedPath(folder);
-            if (fn.length > dir.length && isDirSeparator(fn[dir.length]) && filenameCmp(fn[0 .. dir.length], dir) == 0)
+            string[] dir = pathComponents(folder);
+            if (!dir.length || fn.length <= dir.length)
+                continue; // (an empty folder name contains nothing)
+            bool inside = true;
+            foreach (i, part; dir) {
+                // as `std.path.filenameCmp` compares names: case-insensitive on Windows and macOS (by
+                // character, close to the file systems' rules)
+                if (filenameCmp(fn[i], part) != 0) {
+                    inside = false;
+                    break;
+                }
+            }
+            if (inside)
                 return true;
         }
         return false;
+    }
+
+    /// the components of a normalized path; on macOS in Unicode normalization form C (HFS+ stores names
+    /// decomposed, the same name may come precomposed from elsewhere)
+    protected static string[] pathComponents(string path) {
+        import std.path : buildNormalizedPath, pathSplitter;
+        import std.array : array;
+        string p = buildNormalizedPath(path);
+        version (OSX) {
+            import std.uni : normalize, NFC;
+            p = normalize!NFC(p);
+        }
+        return pathSplitter(p).array;
     }
 
     unittest {
@@ -333,6 +359,10 @@ class WorkspacePanel : DockWindow {
             assert(isInFolders(`C:\dub\inilike\1.2.3\inilike\source\inilike\common.d`, folders));
             assert(!isInFolders(`C:\D\dmd2\src\phobos2\std\array.d`, folders)); // a longer folder name
             assert(!isInFolders(`C:\D\dmd2\src\phobos`, folders)); // the folder itself
+            // a character whose other case (as std.uni.toLower maps it) has another length in UTF-8: U+1E9E (3
+            // bytes), lower case U+00DF (2 bytes) (#646)
+            assert(isInFolders("C:\\stra\u00DFe\\x.d", ["C:\\STRA\u1E9EE"]));
+            assert(isInFolders("C:\\STRA\u1E9EE\\x.d", ["C:\\stra\u00DFe"]));
         } else {
             string[] folders = ["/usr/include/dlang/dmd", "/home/u/.dub/packages/inilike/1.2.3/inilike/"];
             assert(isInFolders("/usr/include/dlang/dmd/std/array.d", folders));
@@ -341,12 +371,23 @@ class WorkspacePanel : DockWindow {
             assert(!isInFolders("/usr/include/dlang/dmd2/std/array.d", folders)); // a longer folder name
             assert(!isInFolders("/usr/include/dlang/dmd", folders)); // the folder itself
             // file names as std.path.filenameCmp compares them: case-insensitive on macOS (#644)
-            version (OSX)
+            version (OSX) {
                 assert(isInFolders("/usr/include/dlang/DMD/std/array.d", folders));
-            else
+                // other lengths in UTF-8: another case (U+1E9E, lower case U+00DF), decomposed `e` + U+0301 (#646)
+                assert(isInFolders("/stra\u00DFe/x.d", ["/STRA\u1E9EE"]));
+                assert(isInFolders("/caf\u00E9/x.d", ["/cafe\u0301"]) && isInFolders("/cafe\u0301/x.d", ["/caf\u00E9"]));
+            } else {
                 assert(!isInFolders("/usr/include/dlang/DMD/std/array.d", folders));
+                assert(!isInFolders("/caf\u00E9/x.d", ["/cafe\u0301"])); // other names on Linux
+            }
+            assert(isInFolders("/a/b\u00E9c/x.d", ["/a/b\u00E9c"]) && !isInFolders("/a/b\u00E9cd/x.d", ["/a/b\u00E9c"]));
         }
         assert(!isInFolders("array.d", null));
+        assert(!isInFolders("array.d", [""]) && !isInFolders("/a/array.d", [""])); // (#646)
+        version (Windows)
+            assert(isInFolders(`C:\a\array.d`, [`C:\`]));
+        else
+            assert(isInFolders("/a/array.d", ["/"])); // the root contains every absolute path
     }
 
     /// fills a library group node when it is first expanded (#633)
