@@ -490,11 +490,13 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                     break;
                 }
             if (!found) {
-                for (int j = i; j < _breakpoints.length - 1; j++)
-                    _breakpoints[j] = _breakpoints[j + 1];
+                // read the number before the later entries are shifted over this slot: after the shift it is the
+                // next breakpoint's
                 if (breakpointsToDelete.length)
                     breakpointsToDelete ~= ",";
                 breakpointsToDelete ~= _breakpoints[i].number;
+                for (int j = i; j < _breakpoints.length - 1; j++)
+                    _breakpoints[j] = _breakpoints[j + 1];
                 _breakpoints.length = _breakpoints.length - 1;
             }
         }
@@ -1855,4 +1857,27 @@ unittest {
     assert(gdb._requests._pendingRequests.length == 4 && recorder.valueReplies == 1);
     gdb.requestVariableValues(1, 0, generation, ["p.a"]); // an old generation: nothing sent
     assert(gdb._requests._pendingRequests.length == 4);
+}
+
+// a breakpoint removed in the IDE is deleted in GDB by its own number, also when it isn't the last one
+unittest {
+    Breakpoint bp(int line) {
+        auto b = new Breakpoint();
+        b.fullFilePath = "/src/app.d";
+        b.line = line;
+        return b;
+    }
+    auto gdb = new GDBInterface();
+    auto b1 = bp(7), b2 = bp(9), b3 = bp(11), b4 = bp(13);
+    gdb.setBreakpoints([b1, b2, b3, b4]);
+    foreach (i, number; ["1", "2", "3", "4"]) {
+        auto insert = gdb._requests._pendingRequests[i];
+        insert.params = parseMI(`bkpt={number="` ~ number ~ `",type="breakpoint"}`);
+        insert.onResult();
+    }
+    gdb.setBreakpoints([b1, b3, b4]); // a middle one
+    assert(gdb._requests._pendingRequests[$ - 1].command == "-break-delete 2");
+    gdb.setBreakpoints([b3]); // the first and the last at once (found from the end)
+    assert(gdb._requests._pendingRequests[$ - 1].command == "-break-delete 4,1");
+    assert(gdb._breakpoints.length == 1 && gdb._breakpoints[0].number == "3");
 }
