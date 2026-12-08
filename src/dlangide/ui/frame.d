@@ -927,107 +927,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     private MenuItem _projectConfigurationMenuItem;
     /// create main menu
     override protected MainMenu createMainMenu() {
-
-        mainMenuItems = new MenuItem();
-        MenuItem fileItem = new MenuItem(new Action(1, "MENU_FILE"));
-        MenuItem fileNewItem = new MenuItem(new Action(1, "MENU_FILE_NEW"));
-        fileNewItem.add(ACTION_FILE_NEW_SOURCE_FILE, ACTION_FILE_NEW_WORKSPACE, ACTION_FILE_NEW_PROJECT);
-        fileItem.add(fileNewItem);
-        fileItem.add(ACTION_FILE_OPEN_WORKSPACE, ACTION_FILE_OPEN, 
-            ACTION_FILE_SAVE, ACTION_FILE_SAVE_AS, ACTION_FILE_SAVE_ALL, ACTION_FILE_WORKSPACE_CLOSE, ACTION_FILE_EXIT);
-
-        MenuItem editItem = new MenuItem(new Action(2, "MENU_EDIT"));
-        editItem.add(ACTION_EDIT_COPY, ACTION_EDIT_PASTE, 
-            ACTION_EDIT_CUT, ACTION_EDIT_UNDO, ACTION_EDIT_REDO);
-        editItem.addSeparator();
-        editItem.add(ACTION_EDITOR_FIND, ACTION_EDITOR_FIND_NEXT, ACTION_EDITOR_FIND_PREV, ACTION_EDITOR_REPLACE, ACTION_FIND_TEXT, ACTION_EDITOR_TOGGLE_BOOKMARK);
-        editItem.addSeparator();
-        MenuItem editItemAdvanced = new MenuItem(new Action(221, "MENU_EDIT_ADVANCED"));
-        editItemAdvanced.add(ACTION_EDIT_INDENT, ACTION_EDIT_UNINDENT, ACTION_EDIT_TOGGLE_LINE_COMMENT, ACTION_EDIT_TOGGLE_BLOCK_COMMENT);
-        editItem.add(editItemAdvanced);
-        editItem.add(ACTION_EDIT_PREFERENCES);
-
-        MenuItem viewItem = new MenuItem(new Action(3, "MENU_VIEW"));
-        viewItem.add(ACTION_WINDOW_SHOW_HOME_SCREEN, ACTION_WINDOW_SHOW_WORKSPACE_EXPLORER, ACTION_WINDOW_SHOW_LOG_WINDOW);
-        viewItem.addSeparator();
-        viewItem.addCheck(ACTION_VIEW_TOGGLE_TOOLBAR);
-        viewItem.addCheck(ACTION_VIEW_TOGGLE_STATUSBAR);
-        viewItem.addSeparator();
-        viewItem.addCheck(ACTION_VIEW_TOGGLE_SHOW_WHITESPACES);
-        viewItem.addCheck(ACTION_VIEW_TOGGLE_TAB_POSITIONS);
-
-        MenuItem navItem = new MenuItem(new Action(21, "MENU_NAVIGATE"));
-        navItem.add(ACTION_GO_TO_DEFINITION, ACTION_GET_COMPLETIONS, ACTION_GET_DOC_COMMENTS, 
-            ACTION_GET_PAREN_COMPLETION, ACTION_EDITOR_GOTO_PREVIOUS_BOOKMARK, 
-            ACTION_EDITOR_GOTO_NEXT_BOOKMARK, ACTION_GO_TO_LINE, ACTION_GO_TO_PREV_POSITION, ACTION_GO_TO_NEXT_POSITION);
-
-        MenuItem projectItem = new MenuItem(new Action(21, "MENU_PROJECT"));
-        projectItem.add(ACTION_PROJECT_SET_STARTUP, ACTION_PROJECT_REFRESH, ACTION_PROJECT_UPDATE_DEPENDENCIES, ACTION_PROJECT_SETTINGS);
-
-        MenuItem buildItem = new MenuItem(new Action(22, "MENU_BUILD"));
-        Action configs = ACTION_PROJECT_BUILD_CONFIGURATION.clone;
-        configs.longParam = -1;
-        MenuItem buildConfiguration = new MenuItem(configs);
-        foreach (config; BuildConfiguration.min .. BuildConfiguration.max + 1) {
-            Action a = ACTION_PROJECT_BUILD_CONFIGURATION.clone;
-            a.label = ["Debug"d,"Release"d,"Unittest"d][config];
-            a.longParam = config;
-            MenuItem child = new MenuItem(a);
-            child.type = MenuItemType.Radio;
-            buildConfiguration.add(child);
-        }
-        buildItem.add(buildConfiguration);
-
-        _projectConfigurationMenuItem = new MenuItem(ACTION_PROJECT_CONFIGURATION);
-        Action defaultConfigAction = ACTION_PROJECT_CONFIGURATION.clone;
-        defaultConfigAction.label = "default"d;
-        defaultConfigAction.stringParam = "default";
-        MenuItem defaultConfigItem = new MenuItem(defaultConfigAction);
-        defaultConfigItem.type = MenuItemType.Radio;
-        buildConfiguration.add(defaultConfigItem);
-        buildItem.add(_projectConfigurationMenuItem);
-        buildItem.addSeparator();
-
-        buildItem.add(ACTION_WORKSPACE_BUILD, ACTION_WORKSPACE_REBUILD, ACTION_WORKSPACE_CLEAN,
-            ACTION_PROJECT_BUILD, ACTION_PROJECT_REBUILD, ACTION_PROJECT_CLEAN,
-            ACTION_RUN_WITH_RDMD);
-
-        MenuItem debugItem = new MenuItem(new Action(23, "MENU_DEBUG"));
-        debugItem.add(ACTION_DEBUG_START, ACTION_DEBUG_START_NO_DEBUG,
-            ACTION_DEBUG_CONTINUE, ACTION_DEBUG_STOP, ACTION_DEBUG_PAUSE,
-            ACTION_DEBUG_RESTART,
-            ACTION_DEBUG_STEP_INTO,
-            ACTION_DEBUG_STEP_OVER,
-            ACTION_DEBUG_STEP_OUT,
-            ACTION_DEBUG_TOGGLE_BREAKPOINT, ACTION_DEBUG_ENABLE_BREAKPOINT, ACTION_DEBUG_DISABLE_BREAKPOINT,
-            ACTION_DEBUG_ADD_WATCH
-            );
-
-        
-        MenuItem toolsItem = new MenuItem(new Action(33, "MENU_TOOLS"c));
-        toolsItem.add(ACTION_TOOLS_OPEN_DMD_TRACE_LOG);
-
-        MenuItem windowItem = new MenuItem(new Action(3, "MENU_WINDOW"c));
-        //windowItem.add(new Action(30, "MENU_WINDOW_PREFERENCES"));
-        windowItem.add(ACTION_WINDOW_CLOSE_DOCUMENT, ACTION_WINDOW_CLOSE_ALL_DOCUMENTS);
-
-        MenuItem helpItem = new MenuItem(new Action(4, "MENU_HELP"c));
-        helpItem.add(ACTION_HELP_VIEW_HELP, ACTION_HELP_ABOUT, ACTION_HELP_DONATE);
-        mainMenuItems.add(fileItem);
-        mainMenuItems.add(editItem);
-        mainMenuItems.add(viewItem);
-        mainMenuItems.add(projectItem);
-        mainMenuItems.add(navItem);
-        mainMenuItems.add(buildItem);
-        mainMenuItems.add(debugItem);
-        mainMenuItems.add(toolsItem);
-        //mainMenuItems.add(viewItem);
-        mainMenuItems.add(windowItem);
-        mainMenuItems.add(helpItem);
-
-        MainMenu mainMenu = new MainMenu(mainMenuItems);
-        //mainMenu.backgroundColor = 0xd6dbe9;
-        return mainMenu;
+        mainMenuItems = createMainMenuItems(_projectConfigurationMenuItem);
+        return new MainMenu(mainMenuItems);
     }
 
     /// override it
@@ -2495,3 +2396,164 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     CaretHistory caretHistory;
 }
 
+/// the items of the main menu; `projectConfigurationItem` is the Project configuration submenu, filled when a
+/// project is loaded (a function, so the unittest checks the menus' access keys, #630)
+package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem) {
+    MenuItem mainMenuItems = new MenuItem();
+    MenuItem fileItem = new MenuItem(new Action(1, "MENU_FILE"));
+    MenuItem fileNewItem = new MenuItem(new Action(1, "MENU_FILE_NEW"));
+    fileNewItem.add(ACTION_FILE_NEW_SOURCE_FILE, ACTION_FILE_NEW_WORKSPACE, ACTION_FILE_NEW_PROJECT);
+    fileItem.add(fileNewItem);
+    fileItem.add(ACTION_FILE_OPEN_WORKSPACE, ACTION_FILE_OPEN, 
+        ACTION_FILE_SAVE, ACTION_FILE_SAVE_AS, ACTION_FILE_SAVE_ALL, ACTION_FILE_WORKSPACE_CLOSE, ACTION_FILE_EXIT);
+
+    MenuItem editItem = new MenuItem(new Action(2, "MENU_EDIT"));
+    editItem.add(ACTION_EDIT_COPY, ACTION_EDIT_PASTE, 
+        ACTION_EDIT_CUT, ACTION_EDIT_UNDO, ACTION_EDIT_REDO);
+    editItem.addSeparator();
+    editItem.add(ACTION_EDITOR_FIND, ACTION_EDITOR_FIND_NEXT, ACTION_EDITOR_FIND_PREV, ACTION_EDITOR_REPLACE, ACTION_FIND_TEXT, ACTION_EDITOR_TOGGLE_BOOKMARK);
+    editItem.addSeparator();
+    MenuItem editItemAdvanced = new MenuItem(new Action(221, "MENU_EDIT_ADVANCED"));
+    editItemAdvanced.add(ACTION_EDIT_INDENT, ACTION_EDIT_UNINDENT, ACTION_EDIT_TOGGLE_LINE_COMMENT, ACTION_EDIT_TOGGLE_BLOCK_COMMENT);
+    editItem.add(editItemAdvanced);
+    editItem.add(ACTION_EDIT_PREFERENCES);
+
+    MenuItem viewItem = new MenuItem(new Action(3, "MENU_VIEW"));
+    viewItem.add(ACTION_WINDOW_SHOW_HOME_SCREEN, ACTION_WINDOW_SHOW_WORKSPACE_EXPLORER, ACTION_WINDOW_SHOW_LOG_WINDOW);
+    viewItem.addSeparator();
+    viewItem.addCheck(ACTION_VIEW_TOGGLE_TOOLBAR);
+    viewItem.addCheck(ACTION_VIEW_TOGGLE_STATUSBAR);
+    viewItem.addSeparator();
+    viewItem.addCheck(ACTION_VIEW_TOGGLE_SHOW_WHITESPACES);
+    viewItem.addCheck(ACTION_VIEW_TOGGLE_TAB_POSITIONS);
+
+    MenuItem navItem = new MenuItem(new Action(21, "MENU_NAVIGATE"));
+    navItem.add(ACTION_GO_TO_DEFINITION, ACTION_GET_COMPLETIONS, ACTION_GET_DOC_COMMENTS, 
+        ACTION_GET_PAREN_COMPLETION, ACTION_EDITOR_GOTO_PREVIOUS_BOOKMARK, 
+        ACTION_EDITOR_GOTO_NEXT_BOOKMARK, ACTION_GO_TO_LINE, ACTION_GO_TO_PREV_POSITION, ACTION_GO_TO_NEXT_POSITION);
+
+    MenuItem projectItem = new MenuItem(new Action(21, "MENU_PROJECT"));
+    projectItem.add(ACTION_PROJECT_SET_STARTUP, ACTION_PROJECT_REFRESH, ACTION_PROJECT_UPDATE_DEPENDENCIES, ACTION_PROJECT_SETTINGS);
+
+    MenuItem buildItem = new MenuItem(new Action(22, "MENU_BUILD"));
+    Action configs = ACTION_PROJECT_BUILD_CONFIGURATION.clone;
+    configs.longParam = -1;
+    MenuItem buildConfiguration = new MenuItem(configs);
+    foreach (config; BuildConfiguration.min .. BuildConfiguration.max + 1) {
+        Action a = ACTION_PROJECT_BUILD_CONFIGURATION.clone;
+        a.label = ["Debug"d,"Release"d,"Unittest"d][config];
+        a.longParam = config;
+        MenuItem child = new MenuItem(a);
+        child.type = MenuItemType.Radio;
+        buildConfiguration.add(child);
+    }
+    buildItem.add(buildConfiguration);
+
+    projectConfigurationItem = new MenuItem(ACTION_PROJECT_CONFIGURATION);
+    Action defaultConfigAction = ACTION_PROJECT_CONFIGURATION.clone;
+    defaultConfigAction.label = "default"d;
+    defaultConfigAction.stringParam = "default";
+    MenuItem defaultConfigItem = new MenuItem(defaultConfigAction);
+    defaultConfigItem.type = MenuItemType.Radio;
+    buildConfiguration.add(defaultConfigItem);
+    buildItem.add(projectConfigurationItem);
+    buildItem.addSeparator();
+
+    buildItem.add(ACTION_WORKSPACE_BUILD, ACTION_WORKSPACE_REBUILD, ACTION_WORKSPACE_CLEAN,
+        ACTION_PROJECT_BUILD, ACTION_PROJECT_REBUILD, ACTION_PROJECT_CLEAN,
+        ACTION_RUN_WITH_RDMD);
+
+    MenuItem debugItem = new MenuItem(new Action(23, "MENU_DEBUG"));
+    debugItem.add(ACTION_DEBUG_START, ACTION_DEBUG_START_NO_DEBUG,
+        ACTION_DEBUG_CONTINUE, ACTION_DEBUG_STOP, ACTION_DEBUG_PAUSE,
+        ACTION_DEBUG_RESTART,
+        ACTION_DEBUG_STEP_INTO,
+        ACTION_DEBUG_STEP_OVER,
+        ACTION_DEBUG_STEP_OUT,
+        ACTION_DEBUG_TOGGLE_BREAKPOINT, ACTION_DEBUG_ENABLE_BREAKPOINT, ACTION_DEBUG_DISABLE_BREAKPOINT,
+        ACTION_DEBUG_ADD_WATCH
+        );
+
+    
+    MenuItem toolsItem = new MenuItem(new Action(33, "MENU_TOOLS"c));
+    toolsItem.add(ACTION_TOOLS_OPEN_DMD_TRACE_LOG);
+
+    MenuItem windowItem = new MenuItem(new Action(3, "MENU_WINDOW"c));
+    //windowItem.add(new Action(30, "MENU_WINDOW_PREFERENCES"));
+    windowItem.add(ACTION_WINDOW_CLOSE_DOCUMENT, ACTION_WINDOW_CLOSE_ALL_DOCUMENTS);
+
+    MenuItem helpItem = new MenuItem(new Action(4, "MENU_HELP"c));
+    helpItem.add(ACTION_HELP_VIEW_HELP, ACTION_HELP_ABOUT, ACTION_HELP_DONATE);
+    mainMenuItems.add(fileItem);
+    mainMenuItems.add(editItem);
+    mainMenuItems.add(viewItem);
+    mainMenuItems.add(projectItem);
+    mainMenuItems.add(navItem);
+    mainMenuItems.add(buildItem);
+    mainMenuItems.add(debugItem);
+    mainMenuItems.add(toolsItem);
+    //mainMenuItems.add(viewItem);
+    mainMenuItems.add(windowItem);
+    mainMenuItems.add(helpItem);
+
+    return mainMenuItems;
+}
+
+/// within each menu (the main menu, its submenus and the context menus) no two items have the same access letter in
+/// any language: dlangui then selects them in turn and runs none (#630)
+unittest {
+    import dlangide.ui.messages : uiStrings, translationLanguages;
+    import dlangide.ui.watchpanel : VariablesWindow, WatchExpressionsWindow;
+    import std.uni : toUpper;
+    import std.conv : to;
+    MenuItem projectConfigurations;
+    MenuItem leftPane = new MenuItem();
+    leftPane.add(ACTION_EDITOR_TOGGLE_BOOKMARK); // as dlangui's EditBox makes it
+    DSourceEdit.addBreakpointItems(leftPane, 0, null);
+    MenuItem[string] menus = [
+        "main menu": createMainMenuItems(projectConfigurations),
+        "workspace context menu": WorkspacePanel.workspacePopupMenuItems(),
+        "project context menu": WorkspacePanel.projectPopupMenuItems(),
+        "folder context menu": WorkspacePanel.folderPopupMenuItems(),
+        "file context menu": WorkspacePanel.filePopupMenuItems(),
+        "editor context menu": DSourceEdit.editorPopupMenuItems(),
+        "editor left pane menu": leftPane,
+        "variable context menu": VariablesWindow.variableMenuItems(true, true),
+        "watch context menu": WatchExpressionsWindow.watchMenuItems(true),
+    ];
+    size_t checked;
+    string[] langs = translationLanguages();
+    if (!langs)
+        return; // not run in the package root
+    foreach (lang; langs) {
+        string[string] strings = uiStrings(lang);
+        if (!strings)
+            return; // not run in the package root
+        void check(MenuItem menu, string path) {
+            string[dchar] letters; // letter -> label
+            foreach (i; 0 .. menu.subitemCount) {
+                MenuItem item = menu.subitem(i);
+                if (item.type == MenuItemType.Separator)
+                    continue;
+                string id = item.action.labelValue.id;
+                string label = id ? strings.get(id, null) : to!string(item.action.labelValue.value);
+                assert(label !is null, "no text for " ~ id ~ " in " ~ lang);
+                foreach (j; 0 .. cast(ptrdiff_t)label.length - 1) {
+                    if (label[j] == '&') {
+                        dchar ch = toUpper(to!dstring(label[j + 1 .. $])[0]);
+                        assert(ch !in letters, lang ~ ", " ~ path ~ ": \"" ~ letters.get(ch, null) ~ "\" and \""
+                            ~ label ~ "\" have the same access letter");
+                        letters[ch] = label;
+                        checked++;
+                        break;
+                    }
+                }
+                if (item.subitemCount)
+                    check(item, path ~ " > " ~ label);
+            }
+        }
+        foreach (name, menu; menus)
+            check(menu, name);
+    }
+    assert(checked > 100, "access letters not found");
+}
