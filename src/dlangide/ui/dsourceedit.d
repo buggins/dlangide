@@ -432,6 +432,38 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         return breakpoints;
     }
 
+    /// a disabled breakpoint is drawn as a frame where dlangui draws the enabled one's square (#78)
+    override protected void drawLeftPaneIcon(DrawBuf buf, Rect rc, LineIcon icon) {
+        Breakpoint bp = icon && icon.type == LineIconType.breakpoint ? cast(Breakpoint)icon.objectParam : null;
+        if (!bp || bp.enabled) {
+            super.drawLeftPaneIcon(buf, rc, icon);
+            return;
+        }
+        static if (WIDGET_STYLE_CONSOLE) {
+            buf.fillRect(rc, 0x808080); // one cell: no room for a frame, a gray mark
+            return;
+        } else {
+            // the square of EditWidgetBase.drawLeftPaneIcon
+            if (rc.height > rc.width) {
+                int delta = rc.height - rc.width;
+                rc.top += delta / 2;
+                rc.bottom -= (delta + 1) / 2;
+            } else {
+                int delta = rc.width - rc.height;
+                rc.left += delta / 2;
+                rc.right -= (delta + 1) / 2;
+            }
+            int dh = rc.height / 5;
+            rc.top += dh;
+            rc.bottom -= dh;
+            int dw = rc.width / 5;
+            rc.left += dw;
+            rc.right -= dw;
+            int t = rc.width >= 8 ? rc.width / 4 : 1;
+            buf.drawFrame(rc, _colorIconBreakpoint, Rect(t, t, t, t));
+        }
+    }
+
     void setBookmarkList(EditorBookmark[] bookmarks) {
         // remove all existing breakpoints
         content.lineIcons.removeByType(LineIconType.bookmark);
@@ -564,9 +596,16 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
                     addBreakpoint(line);
                 break;
             case IDEActions.DebugEnableBreakpoint:
+            case IDEActions.DebugDisableBreakpoint: {
+                Breakpoint bp = icon ? cast(Breakpoint)icon.objectParam : null;
+                bool enable = a.id == IDEActions.DebugEnableBreakpoint;
+                if (bp && bp.enabled != enable) {
+                    bp.enabled = enable; // the workspace's object: the frame saves it and updates the debugger (#78)
+                    invalidate();
+                    notifyBreakpointListChanged();
+                }
                 break;
-            case IDEActions.DebugDisableBreakpoint:
-                break;
+            }
             default:
                 break;
         }

@@ -199,6 +199,16 @@ class Workspace : WorkspaceItem {
         _settings.setProjectBookmarks(toUTF8(file.project.name), file.projectFilePath, bookmarks);
     }
 
+    /// saves the breakpoints' changed states (#78)
+    void breakpointsModified() {
+        _settings.updateBreakpoints();
+    }
+
+    /// removes the breakpoints `bps` (the objects of `getBreakpoints()`) (#78)
+    void removeBreakpoints(Breakpoint[] bps) {
+        _settings.removeBreakpoints(bps);
+    }
+
     /// returns all workspace breakpoints
     Breakpoint[] getBreakpoints() {
         Breakpoint[] res = _settings.getBreakpoints();

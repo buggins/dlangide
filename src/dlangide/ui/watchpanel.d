@@ -1536,7 +1536,7 @@ version (unittest) {
         manager with one test font (fixed metrics, no glyphs), empty image and drawable caches and the default
         theme, removed at scope end (in a struct, for the imports).
     */
-    private struct WatchTestEnv {
+    package struct WatchTestEnv { // also used by the Breakpoints panel tests
         import dlangui.graphics.fonts : Font, FontManager, FontRef, FontList, FontFamily, FontFaceProps, Glyph;
         import dlangui.graphics.resources : drawableCache, DrawableCache, imageCache, ImageCache;
         import dlangui.widgets.styles : currentTheme, createDefaultTheme;

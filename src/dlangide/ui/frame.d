@@ -18,6 +18,7 @@ import dlangui.core.stdaction;
 import dlangui.core.files;
 
 import dlangide.ui.commands;
+import dlangide.ui.breakpointspanel;
 import dlangide.ui.wspanel;
 import dlangide.ui.outputpanel;
 import dlangide.ui.newfile;
@@ -991,6 +992,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             case IDEActions.EditPreferences:
                 return true;
             case IDEActions.WindowShowWorkspaceExplorer:
+            case IDEActions.WindowShowBreakpoints:
                 a.state = currentWorkspace !is null ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
                 return true;
             case IDEActions.FileExit:
@@ -1350,6 +1352,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 case IDEActions.WindowShowLogWindow:
                     _logPanel.activateLogTab();
                     return true;
+                case IDEActions.WindowShowBreakpoints:
+                    showBreakpoints();
+                    return true;
                 case IDEActions.ViewToggleWhitespaceMarks:
                     _settings.showWhiteSpaceMarks = !_settings.showWhiteSpaceMarks;
                     _settings.save();
@@ -1591,6 +1596,79 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         }
         if (_debugHandler)
             _debugHandler.onBreakpointListUpdated(currentWorkspace.getBreakpoints());
+        updateBreakpointsPanel();
+    }
+
+    /// the Breakpoints tab of the output panel (#78), or null if it isn't open
+    protected BreakpointsWidget breakpointsWidget() {
+        return _logPanel ? cast(BreakpointsWidget)_logPanel.getTabs.tabBody(BreakpointsWidget.ID) : null;
+    }
+
+    /// opens the Breakpoints tab (#78)
+    void showBreakpoints() {
+        _logPanel.ensureLogVisible();
+        BreakpointsWidget w = breakpointsWidget();
+        if (!w) {
+            w = new BreakpointsWidget();
+            w.goToRequested = &goToBreakpoint;
+            w.enableRequested = &enableBreakpoints;
+            w.removeRequested = &removeBreakpoints;
+            _logPanel.getTabs.addTab(w, UIString.fromId("BREAKPOINTS_TAB"c), null, true);
+            updateBreakpointsPanel();
+        }
+        _logPanel.getTabs.selectTab(BreakpointsWidget.ID);
+        w.setFocus();
+    }
+
+    /// shows the workspace's breakpoints in the Breakpoints tab, if it is open
+    protected void updateBreakpointsPanel() {
+        if (BreakpointsWidget w = breakpointsWidget())
+            w.breakpoints = currentWorkspace ? currentWorkspace.getBreakpoints() : null;
+    }
+
+    /// after the panel changed the workspace's breakpoints: the editors, the debugger and the panel follow (#78)
+    protected void onBreakpointsChangedByPanel() {
+        foreach (ed; allOpenedEditors())
+            if (ed.projectSourceFile) {
+                ed.setBreakpointList(currentWorkspace.getSourceFileBreakpoints(ed.projectSourceFile));
+                ed.invalidate();
+            }
+        if (_debugHandler)
+            _debugHandler.onBreakpointListUpdated(currentWorkspace.getBreakpoints());
+        updateBreakpointsPanel();
+    }
+
+    protected void enableBreakpoints(Breakpoint[] bps, bool enabled) {
+        if (!currentWorkspace)
+            return;
+        foreach (bp; bps)
+            bp.enabled = enabled;
+        currentWorkspace.breakpointsModified();
+        onBreakpointsChangedByPanel();
+    }
+
+    protected void removeBreakpoints(Breakpoint[] bps) {
+        if (!currentWorkspace)
+            return;
+        currentWorkspace.removeBreakpoints(bps);
+        onBreakpointsChangedByPanel();
+    }
+
+    protected void goToBreakpoint(Breakpoint bp) {
+        if (!currentWorkspace)
+            return;
+        // through its own project: another project can have a file with the same relative path
+        Project project = currentWorkspace.findProjectByName(bp.projectName);
+        if (!project)
+            return; // the project is no longer in the workspace
+        string filename = project.relativeToAbsolutePath(bp.projectFilePath);
+        ProjectSourceFile file = project.findSourceFileItem(filename, true);
+        if (openSourceFile(filename, file, true)) {
+            caretHistory.pushNewPosition();
+            currentEditor().setCaretPos(bp.line - 1, 0, true, true);
+            currentEditor().setFocus();
+            caretHistory.pushNewPosition();
+        }
     }
 
     void onBookmarkListChanged(ProjectSourceFile sourcefile, EditorBookmark[] bookmarks) {
@@ -2126,6 +2204,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         closeAllDocuments();
         currentWorkspace = ws;
         _wsPanel.workspace = ws;
+        updateBreakpointsPanel();
         requestActionsUpdate();
         // Open main file for project
         if (ws && ws.startupProject && ws.startupProject.mainSourceFile 
@@ -2438,7 +2517,8 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem) {
     editItem.add(ACTION_EDIT_PREFERENCES);
 
     MenuItem viewItem = new MenuItem(new Action(3, "MENU_VIEW"));
-    viewItem.add(ACTION_WINDOW_SHOW_HOME_SCREEN, ACTION_WINDOW_SHOW_WORKSPACE_EXPLORER, ACTION_WINDOW_SHOW_LOG_WINDOW);
+    viewItem.add(ACTION_WINDOW_SHOW_HOME_SCREEN, ACTION_WINDOW_SHOW_WORKSPACE_EXPLORER, ACTION_WINDOW_SHOW_LOG_WINDOW,
+        ACTION_WINDOW_SHOW_BREAKPOINTS);
     viewItem.addSeparator();
     viewItem.addCheck(ACTION_VIEW_TOGGLE_TOOLBAR);
     viewItem.addCheck(ACTION_VIEW_TOGGLE_STATUSBAR);
@@ -2523,6 +2603,7 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem) {
 unittest {
     import dlangide.ui.messages : uiStrings, translationLanguages;
     import dlangide.ui.watchpanel : VariablesWindow, WatchExpressionsWindow;
+    import dlangide.ui.breakpointspanel : BreakpointsWidget;
     import std.uni : toUpper;
     import std.conv : to;
     MenuItem projectConfigurations;
@@ -2539,6 +2620,8 @@ unittest {
         "editor left pane menu": leftPane,
         "variable context menu": VariablesWindow.variableMenuItems(true, true),
         "watch context menu": WatchExpressionsWindow.watchMenuItems(true),
+        "breakpoint context menu (enabled)": BreakpointsWidget.breakpointMenuItems(true, true, true),
+        "breakpoint context menu (disabled)": BreakpointsWidget.breakpointMenuItems(true, false, true),
     ];
     size_t checked;
     string[] langs = translationLanguages();

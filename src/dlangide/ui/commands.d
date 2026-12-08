@@ -93,6 +93,14 @@ enum IDEActions : int {
     ToolsOpenDMDTraceLog,
 
     DebugSetVariableValue, // (appended: action ids are numbers)
+    WindowShowBreakpoints,
+    BreakpointGoTo,
+    BreakpointEnable,
+    BreakpointDisable,
+    BreakpointDelete,
+    BreakpointsEnableAll,
+    BreakpointsDisableAll,
+    BreakpointsDeleteAll,
 }
 
 __gshared static this() {
@@ -192,6 +200,15 @@ const Action ACTION_WINDOW_CLOSE_ALL_DOCUMENTS = new Action(IDEActions.WindowClo
 const Action ACTION_WINDOW_SHOW_HOME_SCREEN = new Action(IDEActions.WindowShowHomeScreen, "MENU_WINDOW_SHOW_HOME_SCREEN"c);
 const Action ACTION_WINDOW_SHOW_WORKSPACE_EXPLORER = new Action(IDEActions.WindowShowWorkspaceExplorer, "MENU_WINDOW_SHOW_WORKSPACE_EXPLORER"c).disableByDefault();
 const Action ACTION_WINDOW_SHOW_LOG_WINDOW = new Action(IDEActions.WindowShowLogWindow, "MENU_WINDOW_SHOW_LOG_WINDOW"c);
+const Action ACTION_WINDOW_SHOW_BREAKPOINTS = new Action(IDEActions.WindowShowBreakpoints, "MENU_WINDOW_SHOW_BREAKPOINTS"c).disableByDefault();
+// the Breakpoints panel's context menu (#78)
+const Action ACTION_BREAKPOINT_GO_TO = new Action(IDEActions.BreakpointGoTo, "MENU_BREAKPOINT_GO_TO"c);
+const Action ACTION_BREAKPOINT_ENABLE = new Action(IDEActions.BreakpointEnable, "MENU_BREAKPOINT_ENABLE"c);
+const Action ACTION_BREAKPOINT_DISABLE = new Action(IDEActions.BreakpointDisable, "MENU_BREAKPOINT_DISABLE"c);
+const Action ACTION_BREAKPOINT_DELETE = new Action(IDEActions.BreakpointDelete, "MENU_BREAKPOINT_DELETE"c);
+const Action ACTION_BREAKPOINTS_ENABLE_ALL = new Action(IDEActions.BreakpointsEnableAll, "MENU_BREAKPOINTS_ENABLE_ALL"c);
+const Action ACTION_BREAKPOINTS_DISABLE_ALL = new Action(IDEActions.BreakpointsDisableAll, "MENU_BREAKPOINTS_DISABLE_ALL"c);
+const Action ACTION_BREAKPOINTS_DELETE_ALL = new Action(IDEActions.BreakpointsDeleteAll, "MENU_BREAKPOINTS_DELETE_ALL"c);
 
 const Action ACTION_CREATE_NEW_WORKSPACE = new Action(IDEActions.CreateNewWorkspace, "OPTION_CREATE_NEW_WORKSPACE"c);
 const Action ACTION_ADD_TO_CURRENT_WORKSPACE = new Action(IDEActions.AddToCurrentWorkspace, "OPTION_ADD_TO_CURRENT_WORKSPACE"c);
