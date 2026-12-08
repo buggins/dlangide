@@ -100,44 +100,6 @@ class WorkspaceSettings : SettingsFile {
         obj.str = item;
     }
 
-    /// get all breakpoints for project (for specified source file only, if specified)
-    Breakpoint[] getProjectBreakpoints(string projectName, string projectFilePath) {
-        Breakpoint[] res;
-        for (int i = cast(int)_breakpoints.length - 1; i >= 0; i--) {
-            Breakpoint bp = _breakpoints[i];
-            if (!bp.projectName.equal(projectName))
-                continue;
-            if (!projectFilePath.empty && !bp.projectFilePath.equal(projectFilePath))
-                continue;
-            res ~= bp;
-        }
-        return res;
-    }
-
-    /// get all breakpoints for project (for specified source file only, if specified)
-    void setProjectBreakpoints(string projectName, string projectFilePath, Breakpoint[] bps) {
-        bool changed = false;
-        for (int i = cast(int)_breakpoints.length - 1; i >= 0; i--) {
-            Breakpoint bp = _breakpoints[i];
-            if (!bp.projectName.equal(projectName))
-                continue;
-            if (!projectFilePath.empty && !bp.projectFilePath.equal(projectFilePath))
-                continue;
-            for (auto j = i; j < _breakpoints.length - 1; j++)
-                _breakpoints[j] = _breakpoints[j + 1];
-            _breakpoints.length--;
-            changed = true;
-        }
-        if (bps.length) {
-            changed = true;
-            foreach(bp; bps)
-                _breakpoints ~= bp;
-        }
-        if (changed) {
-            setBreakpoints(_breakpoints);
-        }
-    }
-
     void setBreakpoints(Breakpoint[] bps) {
         Setting obj = _setting.settingByPath("breakpoints", SettingType.ARRAY);
         obj.clear(SettingType.ARRAY);
@@ -152,6 +114,9 @@ class WorkspaceSettings : SettingsFile {
                 bpObj.setString("condition", bp.condition); // (#78)
             bpObj.setString("projectName", bp.projectName);
             bpObj.setString("projectFilePath", bp.projectFilePath);
+            // a file without a project (the standard library, any file); others follow their project (#690)
+            if (!bp.projectName.length && bp.fullFilePath.length)
+                bpObj.setString("fullFilePath", bp.fullFilePath);
             obj[index++] = bpObj;
         }
         _breakpoints = bps;
@@ -249,6 +214,7 @@ class WorkspaceSettings : SettingsFile {
             bp.file = item.getString("file");
             bp.projectName = item.getString("projectName");
             bp.projectFilePath = item.getString("projectFilePath");
+            bp.fullFilePath = item.getString("fullFilePath"); // (#690)
             bp.line = cast(int)item.getInteger("line");
             bp.enabled = item.getBoolean("enabled");
             bp.condition = item.getString("condition");

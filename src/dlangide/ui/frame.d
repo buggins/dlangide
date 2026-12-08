@@ -541,10 +541,13 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 editor.modifiedStateChange = &onModifiedStateChange;
                 editor.messageAction = &onEditorMessageAction;
                 editor.deletedFileKeptOpen = &onDeletedFileKeptOpen;
-                if (file) {
+                if (currentWorkspace) {
+                    // by the full path: also in files outside the workspace's projects (#690)
                     editor.breakpointListChanged = this; //onBreakpointListChanged
-                    editor.bookmarkListChanged = this; //onBreakpointListChanged
-                    editor.setBreakpointList(currentWorkspace.getSourceFileBreakpoints(file));
+                    editor.setBreakpointList(currentWorkspace.getFileBreakpoints(filename, file));
+                }
+                if (file) {
+                    editor.bookmarkListChanged = this; //onBookmarkListChanged
                     editor.setBookmarkList(currentWorkspace.getSourceFileBookmarks(file));
                 }
                 applySettings(editor, settings);
@@ -1588,12 +1591,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         setWatchExpressions(list ~ expression, true);
     }
 
-    void onBreakpointListChanged(ProjectSourceFile sourcefile, Breakpoint[] breakpoints) {
+    void onBreakpointListChanged(ProjectSourceFile sourcefile, string filename, Breakpoint[] breakpoints) {
         if (!currentWorkspace)
             return;
-        if (sourcefile) {
-            currentWorkspace.setSourceFileBreakpoints(sourcefile, breakpoints);
-        }
+        currentWorkspace.setFileBreakpoints(filename, sourcefile, breakpoints);
         if (_debugHandler)
             _debugHandler.onBreakpointListUpdated(currentWorkspace.getBreakpoints());
         updateBreakpointsPanel();
@@ -1651,11 +1652,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /// after the panel changed the workspace's breakpoints: the editors, the debugger and the panel follow (#78)
     protected void onBreakpointsChangedByPanel() {
-        foreach (ed; allOpenedEditors())
-            if (ed.projectSourceFile) {
-                ed.setBreakpointList(currentWorkspace.getSourceFileBreakpoints(ed.projectSourceFile));
-                ed.invalidate();
-            }
+        foreach (ed; allOpenedEditors()) {
+            ed.setBreakpointList(currentWorkspace.getFileBreakpoints(ed.filename, ed.projectSourceFile));
+            ed.invalidate();
+        }
         if (_debugHandler)
             _debugHandler.onBreakpointListUpdated(currentWorkspace.getBreakpoints());
         updateBreakpointsPanel();
@@ -1681,11 +1681,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         if (!currentWorkspace)
             return;
         // through its own project: another project can have a file with the same relative path
-        Project project = currentWorkspace.findProjectByName(bp.projectName);
-        if (!project)
-            return; // the project is no longer in the workspace
-        string filename = project.relativeToAbsolutePath(bp.projectFilePath);
-        ProjectSourceFile file = project.findSourceFileItem(filename, true);
+        Project project = bp.projectName.length ? currentWorkspace.findProjectByName(bp.projectName) : null;
+        // else by its full path: a DUB package's file, one without a project (#690)
+        string filename = project ? project.relativeToAbsolutePath(bp.projectFilePath) : bp.fullFilePath;
+        if (!filename.length)
+            return; // its project is no longer in the workspace, and its full path isn't known
+        ProjectSourceFile file = project ? project.findSourceFileItem(filename, true) : null;
         if (openSourceFile(filename, file, true)) {
             caretHistory.pushNewPosition();
             currentEditor().setCaretPos(bp.line - 1, 0, true, true);

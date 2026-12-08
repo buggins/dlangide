@@ -163,12 +163,42 @@ class Workspace : WorkspaceItem {
         }
     }
 
+    /// the full paths of breakpoints follow their project: one of the workspace's, else a DUB package (also after
+    /// an upgrade moved it); breakpoints without a project keep their saved full path (#690)
     private void updateBreakpointFiles(Breakpoint[] breakpoints) {
         foreach(bp; breakpoints) {
+            if (!bp.projectName.length)
+                continue;
             Project project = findProjectByName(bp.projectName);
+            if (!project)
+                project = findDependencyByName(bp.projectName);
             if (project)
                 bp.fullFilePath = project.relativeToAbsolutePath(bp.projectFilePath);
         }
+    }
+
+    /// a DUB package one of the workspace's projects depends on, by its project name, or null
+    private Project findDependencyByName(string name) {
+        foreach (Project p; _projects)
+            foreach (dep; p.dependencies)
+                if (dep.name.toUTF8.equal(name))
+                    return dep;
+        return null;
+    }
+
+    /// true if both full paths name the same file (case-insensitive where file names are)
+    private static bool sameFile(string a, string b) {
+        import std.path : filenameCmp;
+        return a.length && b.length && filenameCmp(buildNormalizedPath(a), buildNormalizedPath(b)) == 0;
+    }
+
+    /// true if `bp` is in the file `filename` (full path), whose project item is `file` (null: none)
+    private static bool isInFile(Breakpoint bp, string filename, ProjectSourceFile file) {
+        if (sameFile(bp.fullFilePath, filename))
+            return true;
+        // by its project and relative path: also before its DUB package is known (#690)
+        return file && bp.projectName.length && bp.projectName == toUTF8(file.project.name)
+            && bp.projectFilePath == file.projectFilePath;
     }
 
     private void updateBookmarkFiles(EditorBookmark[] bookmarks) {
@@ -179,14 +209,32 @@ class Workspace : WorkspaceItem {
         }
     }
 
-    Breakpoint[] getSourceFileBreakpoints(ProjectSourceFile file) {
-        Breakpoint[] res = _settings.getProjectBreakpoints(toUTF8(file.project.name), file.projectFilePath);
-        updateBreakpointFiles(res);
+    /// the breakpoints in the file `filename` (full path), whose project item is `file` (null: none, e.g. outside
+    /// the workspace's projects) (#690)
+    Breakpoint[] getFileBreakpoints(string filename, ProjectSourceFile file = null) {
+        Breakpoint[] res;
+        foreach (bp; getBreakpoints())
+            if (isInFile(bp, filename, file))
+                res ~= bp;
         return res;
     }
 
-    void setSourceFileBreakpoints(ProjectSourceFile file, Breakpoint[] breakpoints) {
-        _settings.setProjectBreakpoints(toUTF8(file.project.name), file.projectFilePath, breakpoints);
+    /// replaces the breakpoints in the file `filename` (full path), whose project item is `file` (null: none),
+    /// with `breakpoints`, e.g. its editor's (#690)
+    void setFileBreakpoints(string filename, ProjectSourceFile file, Breakpoint[] breakpoints) {
+        import std.algorithm : canFind;
+        Breakpoint[] res;
+        foreach (bp; getBreakpoints())
+            if (!isInFile(bp, filename, file) && !breakpoints.canFind!((a, b) => a is b)(bp))
+                res ~= bp;
+        // they describe this file, also after Save As gave the editor another one
+        foreach (bp; breakpoints) {
+            bp.fullFilePath = filename;
+            bp.file = baseName(filename);
+            bp.projectName = file ? toUTF8(file.project.name) : null;
+            bp.projectFilePath = file ? file.projectFilePath : null;
+        }
+        _settings.setBreakpoints(res ~ breakpoints);
     }
 
     EditorBookmark[] getSourceFileBookmarks(ProjectSourceFile file) {
@@ -449,4 +497,101 @@ unittest {
     f = ws.findSourceFile(relative, null);
     assert(f && f.project is projects[0]);
     assert(ws.findSourceFile(buildPath("source", "missing.d"), buildPath(dir, "missing.d")) is null);
+}
+
+/// breakpoints are kept by file, by the full path: also in files outside the workspace's projects, which keep their
+/// saved full path, while those of the projects follow their project (#690)
+unittest {
+    import std.process : thisProcessID;
+    string dir = buildPath(tempDir, "dlangide-filebreakpoints-test-" ~ to!string(thisProcessID));
+    scope(exit) if (exists(dir)) rmdirRecurse(dir);
+    mkdirRecurse(buildPath(dir, "first", "source"));
+    std.file.write(buildPath(dir, "first", "dub.json"), `{"name": "first"}`);
+    std.file.write(buildPath(dir, "first", "source", "app.d"), "void main() {}\n");
+    auto ws = new Workspace(null, buildPath(dir, "test" ~ WORKSPACE_EXTENSION));
+    auto p = new Project(ws, buildPath(dir, "first", "dub.json"));
+    assert(p.load());
+    ws.addProject(p);
+    string app = buildPath(dir, "first", "source", "app.d");
+    ProjectSourceFile appItem = ws.findSourceFileItem(app);
+    assert(appItem);
+    string outside = buildPath(dir, "lib", "util.d"); // no project's
+    Breakpoint bp(int line) {
+        auto b = new Breakpoint();
+        b.line = line;
+        return b;
+    }
+    auto inApp = bp(3), out1 = bp(5), out2 = bp(8);
+    ws.setFileBreakpoints(app, appItem, [inApp]);
+    ws.setFileBreakpoints(outside, null, [out1, out2]);
+    // set from the file
+    assert(inApp.projectName == "first" && inApp.projectFilePath == buildPath("source", "app.d"));
+    assert(inApp.fullFilePath == app && inApp.file == "app.d");
+    assert(out1.projectName is null && out1.fullFilePath == outside && out1.file == "util.d");
+    assert(ws.getFileBreakpoints(app, appItem) == [inApp] && ws.getFileBreakpoints(app) == [inApp]);
+    assert(ws.getFileBreakpoints(buildPath(dir, "lib", ".", "util.d")) == [out1, out2]); // the same file
+    assert(ws.getBreakpoints().length == 3);
+    ws.setFileBreakpoints(outside, null, [out2]); // one removed in the editor
+    assert(ws.getFileBreakpoints(outside) == [out2] && ws.getFileBreakpoints(app) == [inApp]);
+    // Save As: the editor's breakpoints move to its new file, once
+    string renamed = buildPath(dir, "lib", "renamed.d");
+    auto out3 = bp(9);
+    ws.setFileBreakpoints(renamed, null, [out2, out3]);
+    assert(ws.getFileBreakpoints(outside) is null && ws.getFileBreakpoints(renamed) == [out2, out3]);
+    assert(ws.getBreakpoints().length == 3 && out2.fullFilePath == renamed && out2.file == "renamed.d");
+
+    // saved and loaded: the outside ones keep their full path (only they save it); the project's follows its
+    // project (here a stale path, as after moving the workspace)
+    inApp.fullFilePath = buildPath(dir, "old", "app.d");
+    ws._settings.updateBreakpoints();
+    Setting saved = ws._settings.setting.settingByPath("breakpoints", SettingType.ARRAY);
+    assert(saved.length == 3 && saved[0].getString("fullFilePath") is null && saved[1].getString("fullFilePath") == renamed);
+    ws._settings.afterLoad();
+    Breakpoint[] loaded = ws.getFileBreakpoints(renamed);
+    assert(loaded.length == 2 && loaded[0] !is out2 && loaded[0].line == 8 && loaded[0].fullFilePath == renamed);
+    loaded = ws.getFileBreakpoints(app);
+    assert(loaded.length == 1 && loaded[0].line == 3 && loaded[0].fullFilePath == app);
+    assert(ws.getFileBreakpoints(buildPath(dir, "old", "app.d")) is null);
+}
+
+/// a breakpoint in a DUB package's file follows the package: found by its project and relative path before the
+/// package is known, by the package's path after, also when an upgrade moved it (#690)
+unittest {
+    import std.process : thisProcessID;
+    string dir = buildPath(tempDir, "dlangide-depbreakpoints-test-" ~ to!string(thisProcessID));
+    scope(exit) if (exists(dir)) rmdirRecurse(dir);
+    foreach (name; ["first", "dep"]) {
+        mkdirRecurse(buildPath(dir, name, "source"));
+        std.file.write(buildPath(dir, name, "dub.json"), `{"name": "` ~ name ~ `"}`);
+    }
+    string lib = buildPath(dir, "dep", "source", "lib.d");
+    std.file.write(lib, "void f() {}\n");
+    static class TestProject : Project {
+        this(Workspace ws, string fname) { super(ws, fname); }
+        void addDependency(Project dep) { _dependencies ~= dep; }
+    }
+    auto ws = new Workspace(null, buildPath(dir, "test" ~ WORKSPACE_EXTENSION));
+    auto p = new TestProject(ws, buildPath(dir, "first", "dub.json"));
+    assert(p.load());
+    ws.addProject(p);
+    auto dep = new Project(ws, buildPath(dir, "dep", "dub.json"));
+    assert(dep.load());
+    ProjectSourceFile libItem = dep.findSourceFileItem(lib, true);
+    assert(libItem);
+    auto b = new Breakpoint(); // saved before #690: no full path
+    b.projectName = "dep";
+    b.projectFilePath = buildPath("source", "lib.d");
+    b.line = 4;
+    ws._settings.setBreakpoints([b]);
+    // the package isn't known yet: its editor finds it by the project item, a toggle replaces it
+    assert(ws.getFileBreakpoints(lib) is null && ws.getFileBreakpoints(lib, libItem) == [b]);
+    auto b2 = new Breakpoint();
+    b2.line = 6;
+    ws.setFileBreakpoints(lib, libItem, [b, b2]);
+    assert(ws.getBreakpoints() == [b, b2]);
+    p.addDependency(dep);
+    assert(ws.getFileBreakpoints(lib) == [b, b2] && b.fullFilePath == lib);
+    // a path of another version of the package: the package's wins
+    b.fullFilePath = buildPath(dir, "dep-1.0", "source", "lib.d");
+    assert(ws.getFileBreakpoints(lib) == [b, b2] && b.fullFilePath == lib);
 }

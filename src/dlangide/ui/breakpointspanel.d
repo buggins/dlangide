@@ -85,7 +85,10 @@ class BreakpointsWidget : StringGridWidget {
         import std.algorithm : sort;
         import std.conv : to;
         Breakpoint selected = item(row);
-        static string shownFile(Breakpoint bp) { return bp.projectFilePath.length ? bp.projectFilePath : bp.file; }
+        // a file outside the workspace's projects by its full path (#690)
+        static string shownFile(Breakpoint bp) {
+            return bp.projectFilePath.length ? bp.projectFilePath : bp.fullFilePath.length ? bp.fullFilePath : bp.file;
+        }
         int oldRow = row;
         _items = list.dup;
         sort!((a, b) {
