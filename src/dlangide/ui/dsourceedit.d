@@ -400,8 +400,8 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         bp.line = line + 1;
         bp.fullFilePath = filename;
         if (projectSourceFile) {
-            bp.projectName = toUTF8(projectSourceFile.project.name);
-            bp.projectFilePath = projectSourceFile.project.absoluteToRelativePath(filename);
+            Workspace.setBreakpointProject(bp, projectSourceFile.project, // a DUB package's without its version (#700)
+                    projectSourceFile.project.absoluteToRelativePath(filename));
         }
         LineIcon icon = new LineIcon(LineIconType.breakpoint, line, bp);
         content.lineIcons.add(icon);

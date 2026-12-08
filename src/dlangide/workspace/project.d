@@ -534,6 +534,11 @@ class Project : WorkspaceItem {
     }
 
     @property bool isDependency() { return _isDependency; }
+    /// the name without a dependency's version (`foo`, `base:sub` for `foo-1.2.3`, `base:sub-1.2.3`): the same after
+    /// `dub upgrade` changed the version, and the same as a workspace project's name can be; a workspace project's
+    /// name (#700)
+    @property dstring packageName() { return _isDependency && _packageName.length ? _packageName : name; }
+    protected dstring _packageName;
     /// a DUB path dependency (`{"path": "../lib"}`): shown with the DUB packages, but its files are editable (#559)
     @property bool isPathDependency() { return _isPathDependency; }
     /// ditto
@@ -861,6 +866,7 @@ class Project : WorkspaceItem {
             if (_baseProjectName) {
                 _name = _baseProjectName ~ ":" ~ _name;
             }
+            _packageName = _name; // (#700)
             if (_isDependency) {
                 _name ~= "-"d;
                 _name ~= toUTF32(_dependencyVersion.startsWith("~") ? _dependencyVersion[1..$] : _dependencyVersion);

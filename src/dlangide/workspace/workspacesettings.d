@@ -114,6 +114,8 @@ class WorkspaceSettings : SettingsFile {
                 bpObj.setString("condition", bp.condition); // (#78)
             bpObj.setString("projectName", bp.projectName);
             bpObj.setString("projectFilePath", bp.projectFilePath);
+            if (bp.dependencyVersion.length)
+                bpObj.setString("dependencyVersion", bp.dependencyVersion); // (#700)
             // a file without a project (the standard library, any file); others follow their project (#690)
             if (!bp.projectName.length && bp.fullFilePath.length)
                 bpObj.setString("fullFilePath", bp.fullFilePath);
@@ -215,6 +217,7 @@ class WorkspaceSettings : SettingsFile {
             bp.projectName = item.getString("projectName");
             bp.projectFilePath = item.getString("projectFilePath");
             bp.fullFilePath = item.getString("fullFilePath"); // (#690)
+            bp.dependencyVersion = item.getString("dependencyVersion"); // (#700)
             bp.line = cast(int)item.getInteger("line");
             bp.enabled = item.getBoolean("enabled");
             bp.condition = item.getString("condition");

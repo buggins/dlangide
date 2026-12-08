@@ -1681,7 +1681,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         if (!currentWorkspace)
             return;
         // through its own project: another project can have a file with the same relative path
-        Project project = bp.projectName.length ? currentWorkspace.findProjectByName(bp.projectName) : null;
+        // a DUB package's breakpoint never by a workspace project of the same name (#700)
+        Project project = bp.projectName.length && !bp.dependencyVersion.length
+            ? currentWorkspace.findProjectByName(bp.projectName) : null;
         // else by its full path: a DUB package's file, one without a project (#690)
         string filename = project ? project.relativeToAbsolutePath(bp.projectFilePath) : bp.fullFilePath;
         if (!filename.length)
