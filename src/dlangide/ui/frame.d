@@ -880,6 +880,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _wsPanel = new WorkspacePanel("workspace");
         _wsPanel.sourceFileSelectionListener = &onSourceFileSelected;
         _wsPanel.workspaceActionListener = &handleAction;
+        _wsPanel.sourceFilesChanged = &rebindEditorSourceFiles;
         _wsPanel.standardLibraryPaths = delegate(Project project) { return project.builderSourcePaths(_settings); };
         _wsPanel.linkWithEditor = _settings.uiState.getBoolean(LINK_WITH_EDITOR, true);
         _wsPanel.onLinkWithEditorChange = &onLinkWithEditorChange;
@@ -1842,6 +1843,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         FontManager.minAnitialiasedFontSize = settings.minAntialiasedFontSize;
         Platform.instance.uiLanguage = settings.uiLanguage;
         Platform.instance.uiTheme = settings.uiTheme;
+        if (_wsPanel)
+            _wsPanel.watchFolders = settings.watchProjectFolders;
         bool needUpdateTheme = false;
         string oldFontFace = currentTheme.fontFace;
         string newFontFace = settings.uiFontFace;
@@ -2074,7 +2077,23 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     void updateTreeGraph() {
         _logPanel.logLine(trMsg("MSG_REFRESHING_WORKSPACE"));
         _wsPanel.reloadItems();
+        rebindEditorSourceFiles();
         closeRemovedDocuments();
+    }
+
+    /// open editors use the current project item of their file: reloading a folder makes new items for files that
+    /// were deleted and created again, and code compares the items (#486)
+    void rebindEditorSourceFiles() {
+        if (!currentWorkspace)
+            return;
+        for (int i = 0; i < _tabs.tabCount; i++) {
+            DSourceEdit ed = cast(DSourceEdit)_tabs.tabBody(i);
+            if (!ed || !ed.projectSourceFile)
+                continue;
+            ProjectSourceFile item = currentWorkspace.findSourceFileItem(ed.projectSourceFile.filename);
+            if (item && item !is ed.projectSourceFile)
+                ed.projectSourceFile = item;
+        }
     }
 
     void createNewWorkspaceForExistingProject(Project project) {

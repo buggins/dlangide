@@ -29,6 +29,7 @@ class IDESettings : SettingsFile {
         ed.setIntegerDef("fontSize", 11);
         ed.setStringDef("externalChanges", "reload");
         ed.setBooleanDef("atomicSave", true);
+        _setting.objectByPath("common", true).setBooleanDef("watchProjectFolders", true);
         Setting ui = uiSettings();
         ui.setStringDef("theme", "ide_theme_default");
         ui.setStringDef("language", "en");
@@ -346,6 +347,11 @@ class IDESettings : SettingsFile {
         Setting obj = _setting.objectByPath("history", true);
         obj["recentWorkspaces"] = list;
         save();
+    }
+
+    /// update the Workspace Explorer when other programs add or delete files in the source folders (#486)
+    @property bool watchProjectFolders() {
+        return _setting.objectByPath("common", true).getBoolean("watchProjectFolders", true);
     }
 
     @property bool autoOpenLastProject() {

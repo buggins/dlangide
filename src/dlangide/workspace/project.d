@@ -200,6 +200,10 @@ class ProjectFolder : ProjectItem {
         string path = _filename;
         if (exists(path) && isFile(path))
             path = dirName(path);
+        if (!exists(path) || !isDir(path)) {
+            _children.clear(); // the folder was deleted (#486)
+            return;
+        }
         foreach(e; dirEntries(path, SpanMode.shallow)) {
             string fn = baseName(e.name);
             if (e.isDir) {

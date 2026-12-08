@@ -4,6 +4,7 @@ import std.string;
 import dlangui;
 import dlangide.workspace.workspace;
 import dlangide.workspace.project;
+import dlangide.workspace.folderwatch;
 import dlangide.ui.commands;
 
 enum ProjectItemType : int {
@@ -201,8 +202,8 @@ class WorkspacePanel : DockWindow {
     protected MenuItem _projectPopupMenu;
     protected MenuItem _folderPopupMenu;
     protected MenuItem _filePopupMenu;
+    // the item of the context menu or of a key action, by id: the tree can be rebuilt meanwhile (#486)
     protected string _popupMenuSelectedItemId;
-    protected TreeItem _popupMenuSelectedItem;
     protected void onPopupMenuItem(MenuItem item) {
         if (item.action)
             handleAction(item.action);
@@ -211,7 +212,6 @@ class WorkspacePanel : DockWindow {
     protected MenuItem onTreeItemPopupMenu(TreeItems source, TreeItem selectedItem) {
         MenuItem menu = null;
         _popupMenuSelectedItemId = selectedItem.id;
-        _popupMenuSelectedItem = selectedItem;
         ProjectItem projectItem = cast(ProjectItem)selectedItem.objectParam;
         bool library = projectItem && projectItem.readOnly && cast(Project)projectItem is null;
         if (library || selectedItem.intParam == ProjectItemType.LibraryGroup) {
@@ -540,7 +540,7 @@ class WorkspacePanel : DockWindow {
         Action action = _acceleratorMap.findByKey(keyCode, flags);
         if (action) {
             if (TreeItem ti = _tree.items.selectedItem) {
-                _popupMenuSelectedItem = ti;
+                _popupMenuSelectedItemId = ti.id;
                 action.objectParam = ti.objectParam;
             } else {
                 return null;
@@ -553,15 +553,15 @@ class WorkspacePanel : DockWindow {
     void expandAll(const Action a) {
         if (!_workspace)
             return;
-        if (_popupMenuSelectedItem)
-            _popupMenuSelectedItem.expandAll();
+        if (TreeItem ti = _tree.items.findItemById(_popupMenuSelectedItemId))
+            ti.expandAll();
     }
 
     void collapseAll(const Action a) {
         if (!_workspace)
             return;
-        if (_popupMenuSelectedItem)
-            _popupMenuSelectedItem.collapseAll();
+        if (TreeItem ti = _tree.items.findItemById(_popupMenuSelectedItemId))
+            ti.collapseAll();
     }
 
     protected bool[string] _itemStates;
@@ -740,6 +740,99 @@ class WorkspacePanel : DockWindow {
         }
 
         updateDefault();
+        syncFolderWatch();
+    }
+
+    protected WorkspaceFolderWatch _folderWatch;
+    protected bool _watchFolders = true;
+
+    /// watch the source folders of the workspace's projects and update the tree when other programs add or delete
+    /// files there (#486); on by default
+    @property void watchFolders(bool on) {
+        _watchFolders = on;
+        syncFolderWatch();
+    }
+
+    /// watches the source folders shown now (called after each rebuild of the tree: projects and folders change)
+    protected void syncFolderWatch() {
+        ProjectFolder[] folders;
+        if (_watchFolders && _workspace) {
+            foreach (project; _workspace.projects) {
+                // libraries are read-only; path dependencies aren't (#559), but their files are shown in library
+                // groups with items of their own: not updated, Refresh reads them again
+                if (project.isDependency || !project.items)
+                    continue;
+                foreach (i; 0 .. project.items.childCount)
+                    if (auto f = cast(ProjectFolder)project.items.child(i))
+                        folders ~= f; // the source folders (see Project.findItems)
+            }
+        }
+        if (!folders.length) {
+            if (_folderWatch)
+                _folderWatch.cancelAll();
+            return;
+        }
+        if (!_folderWatch)
+            _folderWatch = new WorkspaceFolderWatch(window, &onWatchedFoldersChanged);
+        _folderWatch.sync(folders);
+    }
+
+    /// called after the project items changed (Refresh, changes on disk): items of files deleted and created again
+    /// are new objects, open editors have to use them
+    void delegate() sourceFilesChanged;
+
+    /// folders were reloaded after changes on disk: their tree items are made again, the rest of the tree stays (the
+    /// scroll position, the library groups, expanded folders and the selection); open editors of deleted files stay
+    /// open with their "file deleted" message
+    protected void onWatchedFoldersChanged(ProjectFolder[] folders) {
+        TreeItem[] items;
+        foreach (f; folders) {
+            TreeItem item = folderItem(f);
+            if (!item) {
+                reloadItems(); // not in the tree as expected
+                if (sourceFilesChanged)
+                    sourceFilesChanged();
+                return;
+            }
+            items ~= item;
+        }
+        TreeItem selected = _tree.items.selectedItem;
+        string selectedId = selected ? selected.id : null;
+        _tree.expandedChange.disconnect(&onTreeExpandedStateChange);
+        _tree.selectionChange.disconnect(&onTreeItemSelected);
+        foreach (i, item; items) {
+            item.clear(); // clears the selection if it is below
+            addProjectItems(item, folders[i]);
+        }
+        if (selectedId && !_tree.items.selectedItem)
+            _tree.selectItem(selectedId, false); // the same file, if it is still there; no scrolling
+        _tree.expandedChange.connect(&onTreeExpandedStateChange);
+        _tree.selectionChange.connect(&onTreeItemSelected);
+        applyMarks();
+        if (sourceFilesChanged)
+            sourceFilesChanged();
+    }
+
+    /// the tree item of a folder of the workspace's projects (not of a library group), null if there is none
+    protected TreeItem folderItem(ProjectFolder folder) {
+        TreeItem walk(TreeItem item) {
+            if (item.objectParam is folder)
+                return item;
+            if (item.intParam == ProjectItemType.LibraryGroup)
+                return null;
+            for (int i = 0; i < item.childCount; i++)
+                if (TreeItem res = walk(item.child(i)))
+                    return res;
+            return null;
+        }
+        return walk(_tree.items);
+    }
+
+    ~this() {
+        if (inGCFinalizer())
+            return;
+        if (_folderWatch)
+            _folderWatch.cancelAll();
     }
 
     @property void workspace(Workspace w) {
