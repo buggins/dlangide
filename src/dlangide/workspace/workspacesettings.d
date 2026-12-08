@@ -214,6 +214,21 @@ class WorkspaceSettings : SettingsFile {
         return _breakpoints;
     }
 
+    /// writes the breakpoints to the settings again, e.g. after their enabled state changed (#78)
+    void updateBreakpoints() {
+        setBreakpoints(_breakpoints);
+    }
+
+    /// removes the breakpoints `bps` (the same objects) (#78)
+    void removeBreakpoints(Breakpoint[] bps) {
+        import std.algorithm : canFind;
+        Breakpoint[] rest;
+        foreach (bp; _breakpoints)
+            if (!bps.canFind!((a, b) => a is b)(bp))
+                rest ~= bp;
+        setBreakpoints(rest);
+    }
+
     EditorBookmark[] getBookmarks() {
         return _bookmarks;
     }
@@ -303,4 +318,27 @@ class WorkspaceFile {
     @property void row(int r) {
         _row = r;
     }
+}
+
+// the breakpoints are removed and written to the settings (#78)
+unittest {
+    auto settings = new WorkspaceSettings(null);
+    Breakpoint bp(int line) {
+        Breakpoint b = new Breakpoint();
+        b.projectName = "p";
+        b.projectFilePath = "source/app.d";
+        b.line = line;
+        return b;
+    }
+    auto b1 = bp(1), b2 = bp(2), b3 = bp(3);
+    settings.setBreakpoints([b1, b2, b3]);
+    settings.removeBreakpoints([b3, b1]);
+    assert(settings.getBreakpoints() == [b2]);
+    Setting saved = settings.setting.settingByPath("breakpoints", SettingType.ARRAY);
+    assert(saved.length == 1 && saved[0].getInteger("line") == 2 && saved[0].getBoolean("enabled"));
+    b2.enabled = false;
+    settings.updateBreakpoints();
+    assert(!settings.setting.settingByPath("breakpoints", SettingType.ARRAY)[0].getBoolean("enabled", true));
+    settings.removeBreakpoints(null);
+    assert(settings.getBreakpoints() == [b2]);
 }
