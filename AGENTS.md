@@ -303,7 +303,10 @@ It runs in the internal terminal on posix, or in an external terminal (`terminal
 - i18n: `views/res/i18n/<lang>.ini` is loaded after dlangui's `std_<lang>.ini` and overrides the same keys. dlangui
   ships en/ru/pl only, so es/cs/de here also carry translations of dlangui's external change strings and of
   `ACTION_SAVE`/`ACTION_CLOSE`/`ACTION_IGNORE`/`ACTION_CANCEL`; add new dlangui UI strings there when dlangui adds some.
-  en/ru/de have the settings page strings; es/cs are partial (English fallback).
+  Every key of `en.ini` must be in all translations (ru, de, es, cs) with the same `{name}` placeholders; a
+  unittest in `ui/messages.d` checks this, and also duplicate keys, byte order marks (dlangui reads one as part of
+  the first key) and keys that are neither in `en.ini` nor in dlangui's `std_en.ini` (#669). The es/cs/de texts
+  added in #669 are AI translations.
 - By default the IDE builds against the **dlangui release from code.dlang.org** (`~>0.29.0`, #651), not `../dlangui`. Use a path override when testing dlangui changes.
 - The `libs-windows` gdi32/user32 workaround (#439) is removed in #449: dlangui 0.11 links them itself (buggins/dlangui#711).
 - `src/dlangide.d` has a lot of commented-out test code (`USE_WIN_DEBUG`, `USE_GDB_DEBUG`, lldb tests).

@@ -89,3 +89,63 @@ unittest {
             assert(id in keys, "message " ~ id ~ " is missing in " ~ lang ~ ".ini");
     }
 }
+
+/// every key of en.ini is in each translation with the same `{name}` placeholders, no file lists a key twice or
+/// starts with a byte order mark, and a translation has no keys en.ini doesn't have (they would never be shown),
+/// except dlangui strings it overrides (#669)
+unittest {
+    import std.file : exists, readText;
+    import std.regex : matchAll, regex;
+    import std.string : indexOf, strip;
+    import std.array : split, array, join;
+    import std.algorithm : sort, uniq, map, maxElement;
+    // dub test runs in the package root; skip elsewhere
+    if (!exists("views/res/i18n/en.ini"))
+        return;
+    // read as dlangui's UIStringList reads them: the line ending style that gives the most lines, keys trimmed of
+    // spaces and tabs, values as they are
+    bool hasBom(string text) {
+        return text.length >= 3 && text[0 .. 3] == "\xEF\xBB\xBF";
+    }
+    string[string] parse(string text, string name) {
+        // dlangui reads a byte order mark as part of the first key
+        assert(!hasBom(text), name ~ " starts with a byte order mark");
+        string[string] res;
+        foreach (line; [text.split("\r\n"), text.split("\r"), text.split("\n")].maxElement!(a => a.length)) {
+            auto eq = line.indexOf('=');
+            if (eq <= 0)
+                continue;
+            string k = line[0 .. eq].strip(" \t");
+            if (!k.length)
+                continue;
+            assert(k !in res, k ~ " is listed twice in " ~ name);
+            res[k] = line[eq + 1 .. $];
+        }
+        return res;
+    }
+    auto placeholderRe = regex(`\{[A-Za-z0-9_]+\}`);
+    string placeholders(string s) {
+        return matchAll(s, placeholderRe).map!(m => m.hit).array.sort().uniq().join(",");
+    }
+    auto en = parse(readText("views/res/i18n/en.ini"), "en.ini");
+    assert(en.length > 300, "en.ini not read");
+    // dlangui's strings, which es, cs and de translate (dlangui has no translations for them)
+    // (its byte order mark is in front of a comment line, not a key)
+    string stdEn = import("res/i18n/std_en.ini");
+    auto dlanguiStrings = parse(hasBom(stdEn) ? stdEn[3 .. $] : stdEn, "dlangui std_en.ini");
+    assert("ACTION_CANCEL" in dlanguiStrings, "dlangui std_en.ini not read");
+    foreach (lang; ["ru", "de", "es", "cs"]) {
+        auto tr = parse(readText("views/res/i18n/" ~ lang ~ ".ini"), lang ~ ".ini");
+        foreach (k, v; en) {
+            assert(k in tr, k ~ " is missing in " ~ lang ~ ".ini");
+            assert(placeholders(tr[k]) == placeholders(v), k ~ " in " ~ lang ~ ".ini: other placeholders than in en.ini");
+        }
+        foreach (k, v; tr) {
+            if (k in en)
+                continue; // checked above
+            auto d = k in dlanguiStrings;
+            assert(d, k ~ " in " ~ lang ~ ".ini is not in en.ini nor in dlangui's std_en.ini");
+            assert(placeholders(v) == placeholders(*d), k ~ " in " ~ lang ~ ".ini: other placeholders than in dlangui");
+        }
+    }
+}
