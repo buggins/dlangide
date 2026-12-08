@@ -373,14 +373,38 @@ struct ProjectConfiguration {
 
 /// a name as part of a file name: characters not allowed in file names on Windows (and control characters) replaced
 /// with '-', e.g. DUB subpackage names `parent:sub` (#634: on NTFS `dlangui:d3d.settings` is a stream of a file
-/// `dlangui`; FAT and many network shares refuse it). Names that differ only there map to the same name: rare.
+/// `dlangui`; FAT and many network shares refuse it). A Windows device name before the first dot (`nul`, `con.x`:
+/// the device, also with an extension) gets a '-' appended (`nul-`, `con-.x`, #679); on all platforms, so a
+/// workspace shared between them uses the same names. Names that differ only in these changes map to the same
+/// name (`a:b` and `a-b`, `nul` and `nul-`): rare. The result is followed by an extension, so trailing dots and
+/// spaces stay (Windows drops them only at the end of a file name).
 string fileNamePart(string name) {
     import std.array : appender;
     import std.string : indexOf;
-    auto res = appender!string;
+    auto res = appender!(char[]);
     foreach (dchar ch; name)
         res.put(ch < ' ' || `<>:"/\|?*`.indexOf(ch) >= 0 ? '-' : ch);
-    return res.data;
+    char[] s = res.data;
+    ptrdiff_t dot = s.indexOf('.');
+    size_t baseEnd = dot < 0 ? s.length : cast(size_t)dot;
+    if (isWindowsDeviceName(s[0 .. baseEnd]))
+        return (s[0 .. baseEnd] ~ "-" ~ s[baseEnd .. $]).idup;
+    return s.idup;
+}
+
+/// true for a Windows reserved device name (case-insensitive; trailing spaces ignored, as Windows does): CON,
+/// PRN, AUX, NUL, CONIN$, CONOUT$, COM0-COM9, LPT0-LPT9, and COM/LPT with a superscript 1-3
+bool isWindowsDeviceName(const(char)[] name) pure {
+    import std.string : stripRight, toUpper;
+    import std.algorithm : canFind;
+    string n = name.stripRight(" ").toUpper.idup;
+    if (["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].canFind(n))
+        return true;
+    if (n.length < 4 || (n[0 .. 3] != "COM" && n[0 .. 3] != "LPT"))
+        return false;
+    string digit = n[3 .. $];
+    return (digit.length == 1 && digit[0] >= '0' && digit[0] <= '9') || digit == "\u00B9" || digit == "\u00B2"
+        || digit == "\u00B3";
 }
 
 /// the project settings from `fileName`, or once from `oldFileName` (the name before #634) if only that file
@@ -1186,8 +1210,10 @@ unittest {
     assert(splitCommandLine(`C:\dir\file.txt "C:\Program Files\x"`) == [`C:\dir\file.txt`, `C:\Program Files\x`]);
 }
 
+/// a name for a new project or workspace: letters, digits, '_' and '-'; not a Windows device name (`con`: the
+/// directory and files named after it can't be created on Windows, #679)
 bool isValidProjectName(in string s) pure {
-    if (s.empty)
+    if (s.empty || isWindowsDeviceName(s))
         return false;
     return reduce!((a, b) => a && (b == '_' || b == '-' || isAlphaNum(b)))(true, s);
 }
@@ -1212,6 +1238,8 @@ unittest {
     assert(!isValidProjectName("project.png"));
     assert(!isValidProjectName("[project]"));
     assert(!isValidProjectName("<project/>"));
+    assert(!isValidProjectName("con") && !isValidProjectName("NUL") && !isValidProjectName("com1"));
+    assert(isValidProjectName("console") && isValidProjectName("com10"));
     assert(!isValidModuleName(""));
     assert(isValidModuleName("module"));
     assert(isValidModuleName("awesome_module2"));
@@ -1339,6 +1367,14 @@ unittest {
     assert(fileNamePart("a<b>c\"d/e\\f|g?h*i\tj") == "a-b-c-d-e-f-g-h-i-j");
     assert(fileNamePart("plain-name_1.x") == "plain-name_1.x");
     assert(fileNamePart("ünï") == "ünï");
+    // device names and trailing dots and spaces (#679)
+    assert(fileNamePart("nul") == "nul-" && fileNamePart("CON") == "CON-" && fileNamePart("Com1") == "Com1-");
+    assert(fileNamePart("con.x") == "con-.x" && fileNamePart("lpt9.a.b") == "lpt9-.a.b" && fileNamePart("aux ") == "aux -");
+    assert(fileNamePart("conin$") == "conin$-" && fileNamePart("CONOUT$.x") == "CONOUT$-.x" && fileNamePart("aux .x") == "aux -.x");
+    assert(fileNamePart("x:nul") == "x-nul" && fileNamePart("nulx") == "nulx" && fileNamePart("com10") == "com10");
+    assert(fileNamePart("COM\u00B9") == "COM\u00B9-" && fileNamePart("com") == "com" && fileNamePart("console") == "console");
+    // followed by an extension: trailing dots and spaces stay
+    assert(fileNamePart("name.") == "name." && fileNamePart("a b ") == "a b " && fileNamePart("") == "");
 
     string dir = buildPath(tempDir, "dlangide-test-634-" ~ thisProcessID.to!string);
     mkdirRecurse(dir);
