@@ -668,6 +668,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /// close tab w/o confirmation
     void closeTab(string tabId) {
+        // changes not saved are discarded: breakpoints and bookmarks go back to their lines in the file (#708)
+        if (DSourceEdit ed = cast(DSourceEdit)_tabs.tabBody(tabId))
+            ed.discardMarkChanges();
         _wsPanel.setFileMark(tabId, FileMark.Unsaved, false); // closed, changes saved or discarded
         if (_wsPanel.linkWithEditor)
             _wsPanel.selectItem(null);
@@ -680,6 +683,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         int index = _tabs.tabIndex(newfilename);
         if (index >= 0) {
             // file is already opened in tab - close it
+            if (DSourceEdit ed = cast(DSourceEdit)_tabs.tabBody(newfilename))
+                ed.discardMarkChanges(); // as in closeTab (#708)
             _tabs.removeTab(newfilename);
         }
         int oldindex = _tabs.tabIndex(oldfilename);
@@ -2226,7 +2231,11 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     //}
 
     void setWorkspace(Workspace ws) {
+        Workspace old = currentWorkspace;
         closeAllDocuments();
+        // saved again: closing the editors put back the breakpoints and bookmarks of discarded changes (#708)
+        if (old && old !is ws)
+            old.save();
         currentWorkspace = ws;
         _wsPanel.workspace = ws;
         updateBreakpointsPanel();

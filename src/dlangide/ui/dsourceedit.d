@@ -40,6 +40,80 @@ interface BookmarkListChangeListener {
     void onBookmarkListChanged(ProjectSourceFile sourceFile, string filename, EditorBookmark[] bookmarks);
 }
 
+/// the lines breakpoints and bookmarks have in the saved file, to put them back when the text's changes are
+/// discarded (#708)
+struct SavedMarkLines {
+    /// the line in the saved file of each breakpoint (by its `Breakpoint`) and bookmark (by its icon)
+    private int[Object] _lines;
+    /// marks removed with their lines since
+    private LineIcon[] _removed;
+
+    private static bool isMark(LineIcon icon) {
+        return icon.type == LineIconType.breakpoint || icon.type == LineIconType.bookmark;
+    }
+
+    /// a breakpoint's icon is made again for the same `Breakpoint` (`setBreakpointList`); a bookmark is its icon
+    private static Object key(LineIcon icon) {
+        return icon.type == LineIconType.breakpoint && icon.objectParam ? icon.objectParam : icon;
+    }
+
+    /// the marks of `icons` are as in the saved file (loaded, saved, or set while the text is unmodified)
+    void remember(ref LineIcons icons) {
+        _lines = null;
+        _removed = null;
+        foreach (i; 0 .. icons.length) {
+            LineIcon icon = icons[i];
+            if (isMark(icon))
+                _lines[key(icon)] = icon.line;
+        }
+    }
+
+    /// an edit removed `removed` with their lines
+    void removedByEdit(LineIcon[] removed) {
+        foreach (icon; removed)
+            if (isMark(icon) && key(icon) in _lines)
+                _removed ~= icon;
+    }
+
+    /// puts the marks of the saved file back to their lines, also those removed with their lines; marks set since
+    /// keep their line unless one of the file's of the same kind goes there; marks the user removed stay removed;
+    /// sets which kinds changed
+    void restore(ref LineIcons icons, out bool breakpoints, out bool bookmarks) {
+        LineIcon[] restored;
+        for (int i = cast(int)icons.length - 1; i >= 0; i--) {
+            LineIcon icon = icons[i];
+            if (!isMark(icon))
+                continue;
+            if (int* line = key(icon) in _lines) {
+                if (*line != icon.line) {
+                    icons.remove(i);
+                    icon.line = *line;
+                    restored ~= icon;
+                }
+            }
+        }
+        foreach (icon; _removed) {
+            if (int* line = key(icon) in _lines) {
+                icon.line = *line;
+                restored ~= icon;
+            }
+        }
+        _removed = null;
+        foreach (icon; restored) {
+            bool* changed = icon.type == LineIconType.breakpoint ? &breakpoints : &bookmarks;
+            // one mark of a kind per line: the file's wins over one set since
+            while (LineIcon other = icons.findByLineAndType(icon.line, icon.type)) {
+                icons.remove(other);
+                *changed = true;
+            }
+            icons.add(icon);
+            if (Breakpoint bp = icon.type == LineIconType.breakpoint ? cast(Breakpoint)icon.objectParam : null)
+                bp.line = icon.line + 1;
+            *changed = true;
+        }
+    }
+}
+
 /// DIDE source file editor
 class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     this(string ID) {
@@ -73,6 +147,27 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
 
     Signal!BreakpointListChangeListener breakpointListChanged;
     Signal!BookmarkListChangeListener bookmarkListChanged;
+
+    /// the lines of the breakpoints and bookmarks in the saved file (#708)
+    protected SavedMarkLines _savedMarks;
+
+    /// the user set or removed a mark: while the text is unmodified, the marks are as in the file (#708)
+    protected void rememberMarksIfUnmodified() {
+        if (!content.modified)
+            _savedMarks.remember(content.lineIcons);
+    }
+
+    /// the text's changes are discarded (its tab is closed, saved or not): its breakpoints and bookmarks go back to
+    /// their lines in the saved file, also those deleted with their lines (as after Undo back to the saved text,
+    /// which doesn't restore them); the listeners are told (#708)
+    void discardMarkChanges() {
+        bool breakpoints, bookmarks;
+        _savedMarks.restore(content.lineIcons, breakpoints, bookmarks);
+        if (breakpoints)
+            notifyBreakpointListChanged();
+        if (bookmarks)
+            notifyBookmarkListChanged();
+    }
 
     /// handle theme change: e.g. reload some themed resources
     override void onThemeChanged() {
@@ -305,6 +400,10 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             ref TextRange rangeAfter, Object source) {
         _afterSaveQuestion = null;
         super.onContentChange(content, operation, rangeBefore, rangeAfter, source);
+        // loaded, saved or reloaded: the marks are where they are in the file (#708)
+        if (operation.action == EditAction.ReplaceContent || operation.action == EditAction.SaveContent
+                || operation.action == EditAction.Reload)
+            _savedMarks.remember(content.lineIcons);
     }
 
     /// the file was deleted: Save / Keep, and Close (closes the tab, asking about unsaved changes as usual)
@@ -367,6 +466,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
                     return true;
                 case EditorActions.ToggleBookmark:
                     super.handleAction(a);
+                    rememberMarksIfUnmodified();
                     notifyBookmarkListChanged();
                     return true;
                 default:
@@ -407,11 +507,13 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         }
         LineIcon icon = new LineIcon(LineIconType.breakpoint, line, bp);
         content.lineIcons.add(icon);
+        rememberMarksIfUnmodified();
         notifyBreakpointListChanged();
     }
 
     protected void removeBreakpoint(int line, LineIcon icon) {
         content.lineIcons.remove(icon);
+        rememberMarksIfUnmodified();
         notifyBreakpointListChanged();
     }
 
@@ -423,6 +525,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             LineIcon icon = new LineIcon(LineIconType.breakpoint, bp.line - 1, bp);
             content.lineIcons.add(icon);
         }
+        rememberMarksIfUnmodified(); // (#708)
     }
 
     Breakpoint[] getBreakpointList() {
@@ -476,6 +579,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             LineIcon icon = new LineIcon(LineIconType.bookmark, bp.line - 1);
             content.lineIcons.add(icon);
         }
+        rememberMarksIfUnmodified(); // (#708)
     }
 
     /// the editor's bookmarks: their lines; the workspace sets their file and project (#699)
@@ -512,6 +616,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
                 }
             }
         }
+        _savedMarks.removedByEdit(removedMarks); // back if the changes are discarded (#708)
         if (changed)
             notifyBreakpointListChanged();
         if (bookmarkChanged)
@@ -1015,6 +1120,68 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
 /// returns true if character is valid ident character
 bool isIdentChar(dchar ch) {
     return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+}
+
+/// discarded changes: the marks of the saved file go back to their lines, also those deleted with their lines; marks
+/// set since keep their line unless one of the file's goes there; marks the user removed stay removed (#708)
+unittest {
+    static class MarksListener : EditableContentMarksChangeListener {
+        LineIcon[] removed;
+        void onMarksChange(EditableContent content, LineIcon[] movedMarks, LineIcon[] removedMarks) {
+            removed ~= removedMarks;
+        }
+    }
+    auto content = new EditableContent(true);
+    scope(exit) destroy(content);
+    content.text = "a\nb\nc\nd\ne"d;
+    auto listener = new MarksListener();
+    content.marksChanged = listener;
+    auto bp = new Breakpoint();
+    bp.line = 2;
+    content.lineIcons.add(new LineIcon(LineIconType.breakpoint, 1, bp));
+    content.lineIcons.toggleBookmark(3);
+    SavedMarkLines saved;
+    saved.remember(content.lineIcons);
+    // two lines inserted above, the bookmark's line deleted, a bookmark set
+    content.performOperation(new EditOperation(EditAction.Replace, TextRange(TextPosition(0, 0), TextPosition(0, 0)),
+            ["x"d, "y"d, ""d]), null);
+    content.performOperation(new EditOperation(EditAction.Replace, TextRange(TextPosition(5, 0), TextPosition(6, 0)),
+            [""d]), null);
+    assert(content.lineIcons.findByType(LineIconType.breakpoint)[0].line == 3);
+    bp.line = 4; // as DSourceEdit.onMarksChange does
+    assert(content.lineIcons.findByType(LineIconType.bookmark).length == 0 && listener.removed.length == 1);
+    saved.removedByEdit(listener.removed);
+    content.lineIcons.toggleBookmark(0);
+    bool breakpoints, bookmarks;
+    saved.restore(content.lineIcons, breakpoints, bookmarks);
+    assert(breakpoints && bookmarks);
+    assert(content.lineIcons.findByType(LineIconType.breakpoint)[0].line == 1 && bp.line == 2);
+    LineIcon[] marks = content.lineIcons.findByType(LineIconType.bookmark);
+    assert(marks.length == 2 && marks[0].line == 0 && marks[1].line == 3);
+    assert(content.lineIcons.findByLineAndType(3, LineIconType.bookmark)); // sorted again
+    // a bookmark set on the line of one deleted with its line, or of one moved: the file's, once
+    saved.remember(content.lineIcons);
+    listener.removed = null;
+    content.performOperation(new EditOperation(EditAction.Replace, TextRange(TextPosition(3, 0), TextPosition(4, 0)),
+            [""d]), null);
+    saved.removedByEdit(listener.removed);
+    content.lineIcons.toggleBookmark(3);
+    saved.restore(content.lineIcons, breakpoints, bookmarks);
+    marks = content.lineIcons.findByType(LineIconType.bookmark);
+    assert(marks.length == 2 && marks[1] is listener.removed[0] && marks[1].line == 3);
+    LineIcon first = marks[0];
+    saved.remember(content.lineIcons);
+    content.performOperation(new EditOperation(EditAction.Replace, TextRange(TextPosition(0, 0), TextPosition(0, 0)),
+            ["z"d, ""d]), null);
+    content.lineIcons.toggleBookmark(0);
+    saved.restore(content.lineIcons, breakpoints, bookmarks);
+    marks = content.lineIcons.findByType(LineIconType.bookmark);
+    assert(bookmarks && marks.length == 2 && marks[0] is first && marks[0].line == 0 && marks[1].line == 3);
+    // nothing moved: nothing changes; a breakpoint the user removed stays removed
+    saved.remember(content.lineIcons);
+    content.lineIcons.remove(content.lineIcons.findByType(LineIconType.breakpoint)[0]);
+    saved.restore(content.lineIcons, breakpoints, bookmarks);
+    assert(!breakpoints && !bookmarks && content.lineIcons.findByType(LineIconType.breakpoint).length == 0);
 }
 
 /// true if `marks` include a bookmark (#705)
