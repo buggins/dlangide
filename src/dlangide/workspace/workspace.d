@@ -163,12 +163,12 @@ class Workspace : WorkspaceItem {
         }
     }
 
-    /// the full paths of breakpoints follow their project: a DUB package's (its saved version, else another one, as
-    /// after `dub upgrade`), else one of the workspace's (a moved workspace); breakpoints without a project keep their
-    /// saved full path (#690, #700)
-    private void updateBreakpointFiles(Breakpoint[] breakpoints) {
+    /// the full paths of breakpoints or bookmarks follow their project: a DUB package's (its saved version, else
+    /// another one, as after `dub upgrade`), else one of the workspace's (a moved workspace); those without a project
+    /// keep their saved full path (#690, #700, #699); true if some saved with a package's versioned name were converted
+    private bool updateFiles(T)(T[] items) {
         bool migrated = false;
-        foreach(bp; breakpoints) {
+        foreach(bp; items) {
             if (!bp.projectName.length)
                 continue;
             Project project;
@@ -180,7 +180,7 @@ class Workspace : WorkspaceItem {
                     // saved before #700 with a package's name with its version: from now on without it
                     project = findDependencyByVersionedName(bp.projectName);
                     if (project) {
-                        setBreakpointProject(bp, project, bp.projectFilePath);
+                        setLocationProject(bp, project, bp.projectFilePath);
                         migrated = true;
                     }
                 }
@@ -188,8 +188,7 @@ class Workspace : WorkspaceItem {
             if (project)
                 bp.fullFilePath = project.relativeToAbsolutePath(bp.projectFilePath);
         }
-        if (migrated)
-            _settings.updateBreakpoints();
+        return migrated;
     }
 
     /// the Breakpoints panel's project of `bp`: a DUB package's with the version in use (after `dub upgrade`
@@ -241,9 +240,9 @@ class Workspace : WorkspaceItem {
         return res;
     }
 
-    /// sets the project of a breakpoint in a file of `project` at `projectFilePath`: a DUB package's name without the
-    /// version and its version, or a workspace project's name (#700)
-    static void setBreakpointProject(Breakpoint bp, Project project, string projectFilePath) {
+    /// sets the project of a breakpoint or bookmark in a file of `project` at `projectFilePath`: a DUB package's name
+    /// without the version and its version, or a workspace project's name (#700)
+    static void setLocationProject(T)(T bp, Project project, string projectFilePath) {
         bool dep = project && project.isDependency;
         bp.projectName = project ? toUTF8(dep ? project.packageName : project.name) : null;
         bp.dependencyVersion = dep ? project.dependencyVersion : null;
@@ -256,8 +255,9 @@ class Workspace : WorkspaceItem {
         return a.length && b.length && filenameCmp(buildNormalizedPath(a), buildNormalizedPath(b)) == 0;
     }
 
-    /// true if `bp` is in the file `filename` (full path), whose project item is `file` (null: none)
-    private static bool isInFile(Breakpoint bp, string filename, ProjectSourceFile file) {
+    /// true if the breakpoint or bookmark `bp` is in the file `filename` (full path), whose project item is `file`
+    /// (null: none)
+    private static bool isInFile(T)(T bp, string filename, ProjectSourceFile file) {
         if (sameFile(bp.fullFilePath, filename))
             return true;
         // by its project and relative path: also before its DUB package is known (#690)
@@ -269,49 +269,62 @@ class Workspace : WorkspaceItem {
         return bp.projectName == toUTF8(p.name); // a workspace project's, or a package's name with its version
     }
 
-    private void updateBookmarkFiles(EditorBookmark[] bookmarks) {
-        foreach(bp; bookmarks) {
-            Project project = findProjectByName(bp.projectName);
-            if (project)
-                bp.fullFilePath = project.relativeToAbsolutePath(bp.projectFilePath);
-        }
-    }
-
-    /// the breakpoints in the file `filename` (full path), whose project item is `file` (null: none, e.g. outside
-    /// the workspace's projects) (#690)
-    Breakpoint[] getFileBreakpoints(string filename, ProjectSourceFile file = null) {
-        Breakpoint[] res;
-        foreach (bp; getBreakpoints())
+    /// the items of `all` in the file `filename` (full path), whose project item is `file` (null: none)
+    private static T[] fileItems(T)(T[] all, string filename, ProjectSourceFile file) {
+        T[] res;
+        foreach (bp; all)
             if (isInFile(bp, filename, file))
                 res ~= bp;
         return res;
     }
 
+    /// `all` with the items in the file `filename` (full path), whose project item is `file` (null: none), replaced
+    /// by `items`, e.g. its editor's; sets their file and project
+    private static T[] replaceFileItems(T)(T[] all, string filename, ProjectSourceFile file, T[] items) {
+        import std.algorithm : canFind;
+        T[] res;
+        foreach (bp; all)
+            if (!isInFile(bp, filename, file) && !items.canFind!((a, b) => a is b)(bp))
+                res ~= bp;
+        // they describe this file, also after Save As gave the editor another one
+        foreach (bp; items) {
+            bp.fullFilePath = filename;
+            bp.file = baseName(filename);
+            setLocationProject(bp, file ? file.project : null, file ? file.projectFilePath : null);
+        }
+        return res ~ items;
+    }
+
+    /// the breakpoints in the file `filename` (full path), whose project item is `file` (null: none, e.g. outside
+    /// the workspace's projects) (#690)
+    Breakpoint[] getFileBreakpoints(string filename, ProjectSourceFile file = null) {
+        return fileItems(getBreakpoints(), filename, file);
+    }
+
     /// replaces the breakpoints in the file `filename` (full path), whose project item is `file` (null: none),
     /// with `breakpoints`, e.g. its editor's (#690)
     void setFileBreakpoints(string filename, ProjectSourceFile file, Breakpoint[] breakpoints) {
-        import std.algorithm : canFind;
-        Breakpoint[] res;
-        foreach (bp; getBreakpoints())
-            if (!isInFile(bp, filename, file) && !breakpoints.canFind!((a, b) => a is b)(bp))
-                res ~= bp;
-        // they describe this file, also after Save As gave the editor another one
-        foreach (bp; breakpoints) {
-            bp.fullFilePath = filename;
-            bp.file = baseName(filename);
-            setBreakpointProject(bp, file ? file.project : null, file ? file.projectFilePath : null);
-        }
-        _settings.setBreakpoints(res ~ breakpoints);
+        _settings.setBreakpoints(replaceFileItems(getBreakpoints(), filename, file, breakpoints));
     }
 
-    EditorBookmark[] getSourceFileBookmarks(ProjectSourceFile file) {
-        EditorBookmark[] res = _settings.getProjectBookmarks(toUTF8(file.project.name), file.projectFilePath);
-        updateBookmarkFiles(res);
+    /// all bookmarks, with the full paths of their files (#699)
+    EditorBookmark[] getBookmarks() {
+        EditorBookmark[] res = _settings.getBookmarks();
+        if (updateFiles(res))
+            _settings.updateBookmarks();
         return res;
     }
 
-    void setSourceFileBookmarks(ProjectSourceFile file, EditorBookmark[] bookmarks) {
-        _settings.setProjectBookmarks(toUTF8(file.project.name), file.projectFilePath, bookmarks);
+    /// the bookmarks in the file `filename` (full path), whose project item is `file` (null: none, e.g. outside
+    /// the workspace's projects) (#699)
+    EditorBookmark[] getFileBookmarks(string filename, ProjectSourceFile file = null) {
+        return fileItems(getBookmarks(), filename, file);
+    }
+
+    /// replaces the bookmarks in the file `filename` (full path), whose project item is `file` (null: none), with
+    /// `bookmarks`, e.g. its editor's (#699)
+    void setFileBookmarks(string filename, ProjectSourceFile file, EditorBookmark[] bookmarks) {
+        _settings.setBookmarks(replaceFileItems(getBookmarks(), filename, file, bookmarks));
     }
 
     /// saves the breakpoints' changed states (#78)
@@ -327,7 +340,8 @@ class Workspace : WorkspaceItem {
     /// returns all workspace breakpoints
     Breakpoint[] getBreakpoints() {
         Breakpoint[] res = _settings.getBreakpoints();
-        updateBreakpointFiles(res);
+        if (updateFiles(res))
+            _settings.updateBreakpoints();
         return res;
     }
 
@@ -766,4 +780,83 @@ unittest {
     ws._settings.afterLoad();
     assert(ws.getFileBreakpoints(lib("dep-1.1.0")).length == 5 && ws.getFileBreakpoints(lib("dep-1.0.0")).length == 1);
     assert(ws.getFileBreakpoints(lib("dep")).length == 1);
+}
+
+/// bookmarks are kept by file like breakpoints: also in files outside the workspace's projects (saved with their full
+/// path) and in DUB packages' files (the package's name and version, following it to another version); names saved
+/// with the version are converted (#699)
+unittest {
+    import std.process : thisProcessID;
+    string dir = buildPath(tempDir, "dlangide-filebookmarks-test-" ~ to!string(thisProcessID));
+    scope(exit) if (exists(dir)) rmdirRecurse(dir);
+    string[string] folders = ["first": "first", "dep-1.0.0": buildPath("pkg", "dep-1.0.0"),
+            "dep-1.1.0": buildPath("pkg", "dep-1.1.0")];
+    foreach (key, folder; folders) {
+        mkdirRecurse(buildPath(dir, folder, "source"));
+        std.file.write(buildPath(dir, folder, "dub.json"), `{"name": "` ~ (key == "first" ? "first" : "dep") ~ `"}`);
+        std.file.write(buildPath(dir, folder, "source", "lib.d"), "void g() {}\n");
+    }
+    static class TestProject : Project {
+        this(Workspace ws, string fname) { super(ws, fname); }
+        void setDependencies(Project[] deps) { _dependencies = deps; }
+    }
+    auto ws = new Workspace(null, buildPath(dir, "test" ~ WORKSPACE_EXTENSION));
+    auto first = new TestProject(ws, buildPath(dir, "first", "dub.json"));
+    assert(first.load());
+    ws.addProject(first);
+    Project dependency(string ver) {
+        auto d = new Project(ws, buildPath(dir, folders["dep-" ~ ver], "dub.json"), ver);
+        assert(d.load());
+        return d;
+    }
+    auto dep10 = dependency("1.0.0"), dep11 = dependency("1.1.0");
+    string lib(string key) { return buildPath(dir, folders[key], "source", "lib.d"); }
+    ProjectSourceFile item(Project p, string key) {
+        ProjectSourceFile f = p.findSourceFileItem(lib(key), true);
+        assert(f);
+        return f;
+    }
+    EditorBookmark bm(int line) {
+        auto b = new EditorBookmark();
+        b.line = line;
+        return b;
+    }
+    string outside = buildPath(dir, "other", "util.d"); // no project's
+    auto inApp = bm(2), out1 = bm(3), out2 = bm(4);
+    ws.setFileBookmarks(lib("first"), item(first, "first"), [inApp]);
+    ws.setFileBookmarks(outside, null, [out1, out2]);
+    assert(inApp.projectName == "first" && inApp.projectFilePath == buildPath("source", "lib.d") && inApp.file == "lib.d");
+    assert(out1.projectName is null && out1.fullFilePath == outside && out1.file == "util.d");
+    assert(ws.getFileBookmarks(lib("first")) == [inApp] && ws.getFileBookmarks(outside) == [out1, out2]);
+    ws.setFileBookmarks(outside, null, [bm(4)]); // the editor's: new objects
+    assert(ws.getFileBookmarks(outside).length == 1 && ws.getBookmarks().length == 2);
+    // in a package's file: its name and version
+    first.setDependencies([dep10]);
+    auto inDep = bm(5);
+    ws.setFileBookmarks(lib("dep-1.0.0"), item(dep10, "dep-1.0.0"), [inDep]);
+    assert(inDep.projectName == "dep" && inDep.dependencyVersion == "1.0.0");
+    // saved before #699 with the package's name with its version
+    auto old = bm(6);
+    old.projectName = "dep-1.0.0";
+    old.projectFilePath = buildPath("source", "lib.d");
+    ws._settings.setBookmarks(ws._settings.getBookmarks() ~ old);
+
+    // saved and loaded: only the outside one keeps its full path; upgraded: the package's follow it
+    inApp.fullFilePath = buildPath(dir, "old", "lib.d");
+    ws._settings.updateBookmarks();
+    Setting saved = ws._settings.setting.settingByPath("bookmarks", SettingType.ARRAY);
+    assert(saved.length == 4 && saved[0].getString("fullFilePath") is null && saved[1].getString("fullFilePath") == outside);
+    assert(saved[2].getString("projectName") == "dep" && saved[2].getString("dependencyVersion") == "1.0.0");
+    ws._settings.afterLoad();
+    first.setDependencies([dep11]);
+    EditorBookmark[] loaded = ws.getFileBookmarks(outside);
+    assert(loaded.length == 1 && loaded[0].line == 4);
+    loaded = ws.getFileBookmarks(lib("first"));
+    assert(loaded.length == 1 && loaded[0].line == 2 && loaded[0].fullFilePath == lib("first"));
+    loaded = ws.getFileBookmarks(lib("dep-1.1.0"));
+    assert(loaded.length == 2 && loaded[0].line == 5 && loaded[1].line == 6);
+    assert(loaded[1].projectName == "dep" && loaded[1].dependencyVersion == "1.1.0"); // converted: the version found
+    saved = ws._settings.setting.settingByPath("bookmarks", SettingType.ARRAY);
+    assert(saved[3].getString("projectName") == "dep" && saved[3].getString("dependencyVersion") == "1.1.0");
+    assert(ws.getFileBookmarks(lib("dep-1.0.0")) is null);
 }
