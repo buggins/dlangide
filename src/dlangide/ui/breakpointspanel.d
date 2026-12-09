@@ -27,6 +27,13 @@ class BreakpointsWidget : StringGridWidget {
     void delegate(Breakpoint[] bps) removeRequested;
     /// set the breakpoint's condition (empty: none)
     void delegate(Breakpoint bp, string condition) conditionRequested;
+    /// the Project column's text, e.g. a DUB package with the version in use; null: `projectLabel()`
+    string delegate(Breakpoint bp) projectLabelOf;
+
+    /// the project name; a DUB package's with the version the breakpoint was set in (#700)
+    static string projectLabel(const Breakpoint bp) {
+        return bp.dependencyVersion.length ? bp.projectName ~ " " ~ bp.dependencyVersion : bp.projectName;
+    }
 
     enum COL_CHECK = 0;
     enum COL_LOCATION = 1;
@@ -105,8 +112,8 @@ class BreakpointsWidget : StringGridWidget {
         foreach (i, bp; _items) {
             setCellText(COL_LOCATION, cast(int)i, UIString.fromRaw((shownFile(bp) ~ ":" ~ bp.line.to!string).to!dstring));
             setCellText(COL_CONDITION, cast(int)i, UIString.fromRaw(bp.condition.to!dstring));
-            // a DUB package with its version, as in the Workspace Explorer (#700)
-            string project = bp.dependencyVersion.length ? bp.projectName ~ " " ~ bp.dependencyVersion : bp.projectName;
+            // a DUB package with its version (#700)
+            string project = projectLabelOf ? projectLabelOf(bp) : projectLabel(bp);
             setCellText(COL_PROJECT, cast(int)i, UIString.fromRaw(project.to!dstring));
             fillStateCells(cast(int)i);
             if (bp is selected)
@@ -331,6 +338,16 @@ unittest {
     assert(w.rows == 4 && w.breakpoints == [b4, b3, b2, b1]);
     assert(w.cellText(W.COL_LOCATION, 1) == "source/a.d:3"d && w.cellText(W.COL_PROJECT, 1) == "p"d
         && w.cellText(W.COL_LOCATION, 0) == "z.d:1"d);
+    // a DUB package with its version: the one set in, or as the IDE says (the one in use)
+    b4.dependencyVersion = "1.2.3";
+    w.breakpoints = [b1, b2, b3, b4];
+    assert(w.cellText(W.COL_PROJECT, 0) == "lib 1.2.3"d && w.cellText(W.COL_PROJECT, 1) == "p"d);
+    w.projectLabelOf = (Breakpoint b) => b is b4 ? "lib 1.2.4" : W.projectLabel(b);
+    w.breakpoints = [b1, b2, b3, b4];
+    assert(w.cellText(W.COL_PROJECT, 0) == "lib 1.2.4"d && w.cellText(W.COL_PROJECT, 1) == "p"d);
+    w.projectLabelOf = null;
+    b4.dependencyVersion = null;
+    w.breakpoints = [b1, b2, b3, b4];
     assert(w.row == 0);
 
     // Space switches the selected row's check box, Delete removes it, Enter goes to it
