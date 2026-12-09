@@ -1615,6 +1615,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             w.enableRequested = &enableBreakpoints;
             w.removeRequested = &removeBreakpoints;
             w.conditionRequested = &setBreakpointCondition;
+            w.projectLabelOf = (Breakpoint bp) => currentWorkspace ? currentWorkspace.breakpointProjectLabel(bp)
+                : BreakpointsWidget.projectLabel(bp);
             _logPanel.getTabs.addTab(w, UIString.fromId("BREAKPOINTS_TAB"c), null, true);
             updateBreakpointsPanel();
         }
@@ -2262,6 +2264,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         if (currentWorkspace && project.loadSelections()) {
             currentWorkspace.cleanupUnusedDependencies();
             updateTreeGraph();
+            updateBreakpointsPanel(); // the versions of DUB packages in use (after Upgrade)
         }
     }
 

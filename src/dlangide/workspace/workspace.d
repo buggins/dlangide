@@ -192,13 +192,23 @@ class Workspace : WorkspaceItem {
             _settings.updateBreakpoints();
     }
 
+    /// the Breakpoints panel's project of `bp`: a DUB package's with the version in use (after `dub upgrade`
+    /// another than the one it was set in), else its project name
+    string breakpointProjectLabel(Breakpoint bp) {
+        import dlangide.ui.breakpointspanel : BreakpointsWidget;
+        if (bp.dependencyVersion.length)
+            if (Project dep = findDependency(bp.projectName, bp.dependencyVersion)) // also a path dependency's
+                return dep.dependencyVersion.length ? bp.projectName ~ " " ~ dep.dependencyVersion : bp.projectName;
+        return BreakpointsWidget.projectLabel(bp);
+    }
+
     /// the DUB package `name` (without a version) one of the workspace's projects depends on: version `ver` if
     /// there, else any; null if none
     private Project findDependency(string name, string ver) {
         Project res;
         foreach (Project p; _projects)
             foreach (dep; p.dependencies)
-                if (dep.packageName.toUTF8.equal(name)) {
+                if (dep.packageName.equal(name)) { // without converting: once per dependency and breakpoint
                     if (dep.dependencyVersion == ver)
                         return dep;
                     if (!res)
@@ -730,9 +740,16 @@ unittest {
     assert(sameSet(ws.getFileBreakpoints(lib("dep-1.0.0"), item(dep10, "dep-1.0.0")), [old, old2, old3, b]));
     assert(b.fullFilePath == lib("dep-1.0.0") && mine.fullFilePath == lib("dep"));
 
-    // upgraded: they follow the package
+    assert(ws.breakpointProjectLabel(b) == "dep 1.0.0" && ws.breakpointProjectLabel(mine) == "dep");
+    // upgraded: they follow the package; the panel shows the version in use
     first.setDependencies([dep11]);
     assert(sameSet(ws.getFileBreakpoints(lib("dep-1.1.0")), [old, old2, old3, b]) && b.fullFilePath == lib("dep-1.1.0"));
+    assert(ws.breakpointProjectLabel(b) == "dep 1.1.0" && b.dependencyVersion == "1.0.0");
+    first.setDependencies([local]); // a path dependency, also a workspace project: no version
+    assert(ws.breakpointProjectLabel(b) == "dep");
+    first.setDependencies(null);
+    assert(ws.breakpointProjectLabel(b) == "dep 1.0.0"); // not loaded: the version it was set in
+    first.setDependencies([dep11]);
     assert(ws.getFileBreakpoints(lib("dep"), item(local, "dep")) == [mine]);
     // two versions used: their own version first
     second.setDependencies([dep10]);
