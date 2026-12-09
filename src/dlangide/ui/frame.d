@@ -542,13 +542,11 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 editor.messageAction = &onEditorMessageAction;
                 editor.deletedFileKeptOpen = &onDeletedFileKeptOpen;
                 if (currentWorkspace) {
-                    // by the full path: also in files outside the workspace's projects (#690)
+                    // by the full path: also in files outside the workspace's projects (#690, #699)
                     editor.breakpointListChanged = this; //onBreakpointListChanged
                     editor.setBreakpointList(currentWorkspace.getFileBreakpoints(filename, file));
-                }
-                if (file) {
                     editor.bookmarkListChanged = this; //onBookmarkListChanged
-                    editor.setBookmarkList(currentWorkspace.getSourceFileBookmarks(file));
+                    editor.setBookmarkList(currentWorkspace.getFileBookmarks(filename, file));
                 }
                 applySettings(editor, settings);
                 if (file ? file.readOnly : isStandardLibraryFile(filename)) {
@@ -1699,11 +1697,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         }
     }
 
-    void onBookmarkListChanged(ProjectSourceFile sourcefile, EditorBookmark[] bookmarks) {
+    void onBookmarkListChanged(ProjectSourceFile sourcefile, string filename, EditorBookmark[] bookmarks) {
         if (!currentWorkspace)
             return;
-        if (sourcefile)
-            currentWorkspace.setSourceFileBookmarks(sourcefile, bookmarks);
+        currentWorkspace.setFileBookmarks(filename, sourcefile, bookmarks);
     }
 
     void refreshProjectItem(const Object obj) {

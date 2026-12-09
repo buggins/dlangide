@@ -5,7 +5,6 @@ import dlangui.core.i18n;
 import ddebug.common.debugger;
 import dlangide.workspace.project;
 
-import std.array : empty;
 import std.algorithm : equal;
 
 /// local settings for workspace (not supposed to put under source control)
@@ -125,44 +124,6 @@ class WorkspaceSettings : SettingsFile {
         //save();
     }
 
-    /// get all bookmarks for project (for specified source file only, if specified)
-    EditorBookmark[] getProjectBookmarks(string projectName, string projectFilePath) {
-        EditorBookmark[] res;
-        for (int i = cast(int)_bookmarks.length - 1; i >= 0; i--) {
-            EditorBookmark bp = _bookmarks[i];
-            if (!bp.projectName.equal(projectName))
-                continue;
-            if (!projectFilePath.empty && !bp.projectFilePath.equal(projectFilePath))
-                continue;
-            res ~= bp;
-        }
-        return res;
-    }
-
-    /// get all bookmarks for project (for specified source file only, if specified)
-    void setProjectBookmarks(string projectName, string projectFilePath, EditorBookmark[] bps) {
-        bool changed = false;
-        for (int i = cast(int)_bookmarks.length - 1; i >= 0; i--) {
-            EditorBookmark bp = _bookmarks[i];
-            if (!bp.projectName.equal(projectName))
-                continue;
-            if (!projectFilePath.empty && !bp.projectFilePath.equal(projectFilePath))
-                continue;
-            for (auto j = i; j < _bookmarks.length - 1; j++)
-                _bookmarks[j] = _bookmarks[j + 1];
-            _bookmarks.length--;
-            changed = true;
-        }
-        if (bps.length) {
-            changed = true;
-            foreach(bp; bps)
-                _bookmarks ~= bp;
-        }
-        if (changed) {
-            setBookmarks(_bookmarks);
-        }
-    }
-
     void setBookmarks(EditorBookmark[] bps) {
         Setting obj = _setting.settingByPath("bookmarks", SettingType.ARRAY);
         obj.clear(SettingType.ARRAY);
@@ -173,6 +134,11 @@ class WorkspaceSettings : SettingsFile {
             bpObj.setInteger("line", bp.line);
             bpObj.setString("projectName", bp.projectName);
             bpObj.setString("projectFilePath", bp.projectFilePath);
+            if (bp.dependencyVersion.length)
+                bpObj.setString("dependencyVersion", bp.dependencyVersion);
+            // a file without a project (the standard library, any file); others follow their project (#699)
+            if (!bp.projectName.length && bp.fullFilePath.length)
+                bpObj.setString("fullFilePath", bp.fullFilePath);
             obj[index++] = bpObj;
         }
         _bookmarks = bps;
@@ -200,6 +166,11 @@ class WorkspaceSettings : SettingsFile {
 
     EditorBookmark[] getBookmarks() {
         return _bookmarks;
+    }
+
+    /// writes the bookmarks to the settings again, e.g. after their project names were converted (#699)
+    void updateBookmarks() {
+        setBookmarks(_bookmarks);
     }
 
     /// override to do something after loading - e.g. set defaults
@@ -235,6 +206,8 @@ class WorkspaceSettings : SettingsFile {
             bp.file = item.getString("file");
             bp.projectName = item.getString("projectName");
             bp.projectFilePath = item.getString("projectFilePath");
+            bp.fullFilePath = item.getString("fullFilePath"); // (#699)
+            bp.dependencyVersion = item.getString("dependencyVersion"); // (#699)
             bp.line = cast(int)item.getInteger("line");
             _bookmarks ~= bp;
         }

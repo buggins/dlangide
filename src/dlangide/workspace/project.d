@@ -1272,6 +1272,9 @@ class EditorBookmark {
     string projectFilePath;
     int line;
     string projectName;
+    /// in a file of a DUB package: its version when the bookmark was set, and `projectName` is the package's name
+    /// without a version (empty in other files) (#699, as for breakpoints #700)
+    string dependencyVersion;
 }
 
 

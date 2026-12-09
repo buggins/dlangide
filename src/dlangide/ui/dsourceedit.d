@@ -35,7 +35,9 @@ interface BreakpointListChangeListener {
 }
 
 interface BookmarkListChangeListener {
-    void onBookmarkListChanged(ProjectSourceFile sourceFile, EditorBookmark[] bookmarks);
+    /// the bookmarks of the file `filename` (full path) changed: `bookmarks` are all of them; `sourceFile` is its
+    /// project item, null if it has none (#699)
+    void onBookmarkListChanged(ProjectSourceFile sourceFile, string filename, EditorBookmark[] bookmarks);
 }
 
 /// DIDE source file editor
@@ -400,7 +402,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         bp.line = line + 1;
         bp.fullFilePath = filename;
         if (projectSourceFile) {
-            Workspace.setBreakpointProject(bp, projectSourceFile.project, // a DUB package's without its version (#700)
+            Workspace.setLocationProject(bp, projectSourceFile.project, // a DUB package's without its version (#700)
                     projectSourceFile.project.absoluteToRelativePath(filename));
         }
         LineIcon icon = new LineIcon(LineIconType.breakpoint, line, bp);
@@ -476,20 +478,14 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         }
     }
 
+    /// the editor's bookmarks: their lines; the workspace sets their file and project (#699)
     EditorBookmark[] getBookmarkList() {
-        import std.path;
         LineIcon[] icons = content.lineIcons.findByType(LineIconType.bookmark);
         EditorBookmark[] bookmarks;
-        if (projectSourceFile) {
-            foreach(icon; icons) {
-                EditorBookmark bp = new EditorBookmark();
-                bp.line = icon.line + 1;
-                bp.file = baseName(filename);
-                bp.projectName = projectSourceFile.project.name8;
-                bp.fullFilePath = filename;
-                bp.projectFilePath = projectSourceFile.project.absoluteToRelativePath(filename);
-                bookmarks ~= bp;
-            }
+        foreach(icon; icons) {
+            EditorBookmark bp = new EditorBookmark();
+            bp.line = icon.line + 1;
+            bookmarks ~= bp;
         }
         return bookmarks;
     }
@@ -529,10 +525,9 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     }
 
     protected void notifyBookmarkListChanged() {
-        if (projectSourceFile) {
-            if (bookmarkListChanged.assigned)
-                bookmarkListChanged(projectSourceFile, getBookmarkList());
-        }
+        // also for files outside the workspace's projects (#699)
+        if (bookmarkListChanged.assigned)
+            bookmarkListChanged(projectSourceFile, filename, getBookmarkList());
     }
 
     /// the expression to watch at `pos` (#650): the selection if it is on one line and contains `pos`, else the
