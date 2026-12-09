@@ -496,7 +496,8 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
 
     protected void onMarksChange(EditableContent content, LineIcon[] movedMarks, LineIcon[] removedMarks) {
         bool changed = false;
-        bool bookmarkChanged = false;
+        // bookmark icons have no object: the editor's list is made from the icons (#705)
+        bool bookmarkChanged = hasBookmark(movedMarks) || hasBookmark(removedMarks);
         foreach(moved; movedMarks) {
             if (moved.type == LineIconType.breakpoint) {
                 Breakpoint bp = cast(Breakpoint)moved.objectParam;
@@ -505,13 +506,6 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
                     bp.line = moved.line + 1;
                     changed = true;
                 }
-            } else if (moved.type == LineIconType.bookmark) {
-                EditorBookmark bp = cast(EditorBookmark)moved.objectParam;
-                if (bp) {
-                    // update Breakpoint line
-                    bp.line = moved.line + 1;
-                    bookmarkChanged = true;
-                }
             }
         }
         foreach(removed; removedMarks) {
@@ -519,11 +513,6 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
                 Breakpoint bp = cast(Breakpoint)removed.objectParam;
                 if (bp) {
                     changed = true;
-                }
-            } else if (removed.type == LineIconType.bookmark) {
-                EditorBookmark bp = cast(EditorBookmark)removed.objectParam;
-                if (bp) {
-                    bookmarkChanged = true;
                 }
             }
         }
@@ -1031,6 +1020,40 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
 /// returns true if character is valid ident character
 bool isIdentChar(dchar ch) {
     return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+}
+
+/// true if `marks` include a bookmark (#705)
+bool hasBookmark(LineIcon[] marks) {
+    import std.algorithm : canFind;
+    return marks.canFind!(m => m.type == LineIconType.bookmark);
+}
+
+/// bookmarks have no object (dlangui's toggle makes them so): moved or removed by an edit, they are reported (#705)
+unittest {
+    static class MarksListener : EditableContentMarksChangeListener {
+        LineIcon[] moved, removed;
+        void onMarksChange(EditableContent content, LineIcon[] movedMarks, LineIcon[] removedMarks) {
+            moved = movedMarks;
+            removed = removedMarks;
+        }
+    }
+    auto content = new EditableContent(true);
+    scope(exit) destroy(content);
+    content.text = "a\nb\nc\nd"d;
+    auto listener = new MarksListener();
+    content.marksChanged = listener;
+    content.lineIcons.toggleBookmark(2);
+    content.lineIcons.add(new LineIcon(LineIconType.breakpoint, 3));
+    // a line inserted above
+    content.performOperation(new EditOperation(EditAction.Replace, TextRange(TextPosition(0, 0), TextPosition(0, 0)),
+            ["new"d, ""d]), null);
+    assert(content.lineIcons.findByType(LineIconType.bookmark)[0].line == 3);
+    assert(hasBookmark(listener.moved) && !hasBookmark(listener.removed));
+    // its line deleted
+    content.performOperation(new EditOperation(EditAction.Replace, TextRange(TextPosition(3, 0), TextPosition(4, 0)),
+            [""d]), null);
+    assert(hasBookmark(listener.removed) && !hasBookmark(listener.moved));
+    assert(!hasBookmark([new LineIcon(LineIconType.breakpoint, 1)]) && !hasBookmark(null));
 }
 
 /// true for the text of a typed space: ' ' or a non-breaking space (AltGr+Space in some layouts) (#605)
