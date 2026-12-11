@@ -2148,8 +2148,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     [ACTION_ADD_TO_CURRENT_WORKSPACE, ACTION_CREATE_NEW_WORKSPACE, ACTION_CANCEL], 0, delegate(const Action result) {
                         if (result.id == IDEActions.CreateNewWorkspace) {
                             // new ws
-                            createNewWorkspaceForExistingProject(project);
-                            hideHomeScreen();
+                            if (createNewWorkspaceForExistingProject(project))
+                                hideHomeScreen();
                         } else if (result.id == IDEActions.AddToCurrentWorkspace) {
                             // add to current
                             currentWorkspace.addProject(project);
@@ -2166,14 +2166,16 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 import std.file : exists, isFile;
                 if (exists(defWsFile) && isFile(defWsFile)) {
                     Workspace ws = new Workspace(this);
-                    if (ws.load(defWsFile) && workspaceHasProject(ws, project.filename)) {
+                    if (!ws.load(defWsFile))
+                        _logPanel.logLine(trMsg("MSG_WORKSPACE_NOT_LOADED", "file", defWsFile));
+                    else if (workspaceHasProject(ws, project.filename)) {
                         _logPanel.logLine(trMsg("MSG_OPENING_WORKSPACE", "file", defWsFile));
                         openLoadedWorkspace(ws, defWsFile);
                         return;
-                    }
-                    _logPanel.logLine(trMsg("MSG_WORKSPACE_WITHOUT_PROJECT", "file", defWsFile));
+                    } else
+                        _logPanel.logLine(trMsg("MSG_WORKSPACE_WITHOUT_PROJECT", "file", defWsFile));
                 }
-                // new workspace file
+                // new workspace file; the existing one is copied first (#711)
                 createNewWorkspaceForExistingProject(project);
             }
         } else {
@@ -2204,8 +2206,24 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         }
     }
 
-    void createNewWorkspaceForExistingProject(Project project) {
+    /// creates the project's workspace file next to it and opens the workspace; an existing file of that name (one
+    /// that can't be loaded, or without the project) and its .wssettings file are copied first, and the user is told
+    /// where the copies are, and if the new workspace can't be saved; if they can't be copied, nothing is replaced and
+    /// false is returned (#711)
+    bool createNewWorkspaceForExistingProject(Project project) {
+        import std.algorithm : map;
+        import std.array : join;
         string defWsFile = project.defWorkspaceFile;
+        string[] copies;
+        try {
+            copies = backupWorkspaceFiles(defWsFile);
+        } catch (Exception e) {
+            Log.e("Cannot copy workspace file ", defWsFile, ": ", e.msg);
+            dstring msg = trMsg("MSG_WORKSPACE_NOT_REPLACED", "file", defWsFile, "error", e.msg);
+            _logPanel.logLine(msg);
+            window.showMessageBox(UIString.fromId("ERROR_OPEN_WORKSPACE"c), UIString.fromRaw(msg));
+            return false;
+        }
         _logPanel.logLine(trMsg("MSG_CREATING_WORKSPACE", "file", defWsFile));
         // new ws
         Workspace ws = new Workspace(this);
@@ -2216,9 +2234,20 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         ws.addProject(project);
         // Load project data
         loadProject(project);
-        ws.save(defWsFile);
+        bool saved = ws.save(defWsFile);
         setWorkspace(ws);
         _logPanel.logLine(trMsg("MSG_DONE"));
+        if (copies.length || !saved) {
+            // the workspace is open either way; a failed save is reported, not the replaced file
+            dstring msg = saved ? trMsg("MSG_WORKSPACE_REPLACED", "file", defWsFile)
+                : trMsg("MSG_WORKSPACE_NOT_SAVED", "file", defWsFile);
+            if (copies.length)
+                msg ~= " "d ~ trMsg("MSG_WORKSPACE_COPIES", "copy",
+                    copies.map!(f => baseName(f)).join(", ")); // in the same folder
+            _logPanel.logLine(msg);
+            window.showMessageBox(UIString.fromId("MSG_OPEN_PROJECT"c), UIString.fromRaw(msg));
+        }
+        return true;
     }
 
     //bool loadWorkspace(string path) {
