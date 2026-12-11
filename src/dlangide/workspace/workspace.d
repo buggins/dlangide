@@ -5,7 +5,7 @@ import dlangide.workspace.workspacesettings;
 import dlangide.ui.frame;
 import dlangui.core.logger;
 import dlangui.core.settings;
-import std.algorithm : map, equal, endsWith;
+import std.algorithm : any, map, equal, endsWith;
 import std.array : empty;
 import std.conv;
 import std.file;
@@ -47,6 +47,32 @@ immutable string WORKSPACE_SETTINGS_EXTENSION = ".wssettings";
 /// return true if filename matches rules for workspace file names
 bool isWorkspaceFile(string filename) {
     return filename.endsWith(WORKSPACE_EXTENSION);
+}
+
+/// copies a workspace file and its `.wssettings` file (breakpoints, bookmarks, open files) to `<name>.bak`, or
+/// `.bak1`, ... if one of the two names is taken, before a new workspace replaces them (#711); missing and empty files
+/// are not copied; returns the names of the copies; throws if a copy can't be made
+string[] backupWorkspaceFiles(string wsFile) {
+    static bool keep(string f) {
+        return exists(f) && isFile(f) && getSize(f) > 0;
+    }
+    string[] both = [wsFile, wsFile ~ WORKSPACE_SETTINGS_EXTENSION];
+    string[] files;
+    foreach (f; both)
+        if (keep(f))
+            files ~= f;
+    if (!files.length)
+        return null;
+    // a name free for both files, so that copies with the same suffix belong together
+    string suffix = ".bak";
+    for (int i = 1; both.any!(f => exists(f ~ suffix)); i++)
+        suffix = ".bak" ~ to!string(i);
+    string[] copies;
+    foreach (f; files) {
+        std.file.copy(f, f ~ suffix);
+        copies ~= f ~ suffix;
+    }
+    return copies;
 }
 
 /// DlangIDE workspace
@@ -859,4 +885,46 @@ unittest {
     saved = ws._settings.setting.settingByPath("bookmarks", SettingType.ARRAY);
     assert(saved[3].getString("projectName") == "dep" && saved[3].getString("dependencyVersion") == "1.1.0");
     assert(ws.getFileBookmarks(lib("dep-1.0.0")) is null);
+}
+
+/// a workspace file that a new workspace replaces is copied first, with its .wssettings file; older copies are kept
+/// (#711)
+unittest {
+    import std.process : thisProcessID;
+    string dir = buildPath(tempDir, "dlangide-wsbackup-test-" ~ to!string(thisProcessID));
+    scope(exit) if (exists(dir)) rmdirRecurse(dir);
+    mkdirRecurse(dir);
+    string ws = buildPath(dir, "test" ~ WORKSPACE_EXTENSION);
+    string wss = ws ~ WORKSPACE_SETTINGS_EXTENSION;
+    // nothing to keep: no file, an empty file
+    assert(backupWorkspaceFiles(ws) is null);
+    std.file.write(ws, "");
+    assert(backupWorkspaceFiles(ws) is null && !exists(ws ~ ".bak"));
+    // both files
+    std.file.write(ws, `{"name": "broken"`);
+    std.file.write(wss, `{"breakpoints": 1}`);
+    assert(backupWorkspaceFiles(ws) == [ws ~ ".bak", wss ~ ".bak"]);
+    assert(readText(ws ~ ".bak") == `{"name": "broken"` && readText(wss ~ ".bak") == `{"breakpoints": 1}`);
+    // the next copy gets the next free name, for both files, also when only one of the names is taken
+    std.file.write(ws, `{"name": "second"`);
+    std.file.remove(wss ~ ".bak");
+    assert(backupWorkspaceFiles(ws) == [ws ~ ".bak1", wss ~ ".bak1"]);
+    assert(readText(ws ~ ".bak") == `{"name": "broken"` && readText(ws ~ ".bak1") == `{"name": "second"`);
+    assert(!exists(wss ~ ".bak"));
+    // the settings file alone: not next to an older copy of a workspace file
+    std.file.remove(ws);
+    std.file.write(wss, `{"breakpoints": 2}`);
+    assert(backupWorkspaceFiles(ws) == [wss ~ ".bak2"] && readText(wss ~ ".bak2") == `{"breakpoints": 2}`);
+    assert(!exists(wss ~ ".bak"));
+    // a copy that can't be made throws
+    version (Posix) {
+        import std.exception : assertThrown;
+        import core.sys.posix.unistd : geteuid;
+        if (geteuid() != 0) {
+            std.file.write(ws, `{"name": "third"`);
+            setAttributes(dir, octal!500);
+            scope(exit) setAttributes(dir, octal!700);
+            assertThrown!Exception(backupWorkspaceFiles(ws));
+        }
+    }
 }
