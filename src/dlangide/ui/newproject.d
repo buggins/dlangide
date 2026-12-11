@@ -519,7 +519,7 @@ extern (C) int UIAppMain(string[] args) {
 immutable string DUB_JSON_DLANGUI_HELLOWORLD = q{
 {
     "dependencies": {
-        "dlangui": "~>0.29.0"
+        "dlangui": "~>0.30.0"
     }
 }
 
