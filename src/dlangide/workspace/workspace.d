@@ -228,7 +228,8 @@ class Workspace : WorkspaceItem {
     }
 
     /// the DUB package `name` (without a version) one of the workspace's projects depends on: version `ver` if
-    /// there, else any; null if none
+    /// there, else the highest version in use, so that the choice doesn't depend on the order of the projects (#703);
+    /// null if none
     private Project findDependency(string name, string ver) {
         Project res;
         foreach (Project p; _projects)
@@ -238,12 +239,18 @@ class Workspace : WorkspaceItem {
                         return dep;
                     if (!res)
                         res = dep;
+                    else if (int c = compareDependencyVersions(dep.dependencyVersion, res.dependencyVersion)) {
+                        if (c > 0)
+                            res = dep;
+                    } else if (filenameCmp(dep.filename, res.filename) < 0) // the same label, e.g. path dependencies
+                        res = dep;
                 }
         return res;
     }
 
     /// the DUB package of the project name `name` saved with a version (`foo-1.2.3`, `base:sub-1.2.3`): this
-    /// version, else another one of the package (the name, `-` and a version starting with a digit); null if none
+    /// version, else another one of the package (the name, `-` and a version starting with a digit) as chosen by
+    /// findDependency(); null if none
     private Project findDependencyByVersionedName(string name) {
         import std.ascii : isDigit;
         import std.algorithm : startsWith;
@@ -251,19 +258,16 @@ class Workspace : WorkspaceItem {
             foreach (dep; p.dependencies)
                 if (dep.name.toUTF8.equal(name))
                     return dep;
-        Project res;
-        size_t resLength;
+        string packageName;
         foreach (Project p; _projects)
             foreach (dep; p.dependencies) {
                 string prefix = toUTF8(dep.packageName) ~ "-";
                 // the longest name: `foo-bar-1.0` is foo-bar's, not foo's
                 if (name.length > prefix.length && name.startsWith(prefix) && isDigit(name[prefix.length])
-                        && prefix.length > resLength) {
-                    res = dep;
-                    resLength = prefix.length;
-                }
+                        && prefix.length > packageName.length + 1)
+                    packageName = prefix[0 .. $ - 1];
             }
-        return res;
+        return packageName.length ? findDependency(packageName, name[packageName.length + 1 .. $]) : null;
     }
 
     /// sets the project of a breakpoint or bookmark in a file of `project` at `projectFilePath`: a DUB package's name
@@ -926,5 +930,77 @@ unittest {
             scope(exit) setAttributes(dir, octal!700);
             assertThrown!Exception(backupWorkspaceFiles(ws));
         }
+    }
+}
+
+/// a DUB package breakpoint whose version is no longer used goes to the highest version in use, whatever the order of
+/// the projects; also one saved with the versioned name; same labels (path dependencies) by file name (#703)
+unittest {
+    import std.process : thisProcessID;
+    import std.algorithm : canFind, reverse, startsWith;
+    string dir = buildPath(tempDir, "dlangide-depchoice-test-" ~ to!string(thisProcessID));
+    scope(exit) if (exists(dir)) rmdirRecurse(dir);
+    string[string] folders = ["first": "first", "second": "second", "dep-1.1.0": buildPath("pkg", "dep-1.1.0"),
+            "dep-1.2.0": buildPath("pkg", "dep-1.2.0"), "dep-a": buildPath("a", "dep"), "dep-b": buildPath("b", "dep")];
+    foreach (key, folder; folders) {
+        mkdirRecurse(buildPath(dir, folder, "source"));
+        string name = key.startsWith("dep") ? "dep" : key;
+        std.file.write(buildPath(dir, folder, "dub.json"), `{"name": "` ~ name ~ `"}`);
+        std.file.write(buildPath(dir, folder, "source", "lib.d"), "void g() {}\n");
+    }
+    static class TestProject : Project {
+        this(Workspace ws, string fname) { super(ws, fname); }
+        void setDependencies(Project[] deps) { _dependencies = deps; }
+    }
+    auto ws = new Workspace(null, buildPath(dir, "test" ~ WORKSPACE_EXTENSION));
+    TestProject project(string key) {
+        auto p = new TestProject(ws, buildPath(dir, folders[key], "dub.json"));
+        assert(p.load());
+        ws.addProject(p);
+        return p;
+    }
+    Project dependency(string key, string ver) {
+        auto d = new Project(ws, buildPath(dir, folders[key], "dub.json"), ver);
+        assert(d.load());
+        return d;
+    }
+    string lib(string key) { return buildPath(dir, folders[key], "source", "lib.d"); }
+    auto first = project("first"), second = project("second");
+    auto dep11 = dependency("dep-1.1.0", "1.1.0"), dep12 = dependency("dep-1.2.0", "1.2.0");
+    Breakpoint bp(string projectName, string ver) {
+        auto b = new Breakpoint();
+        b.line = 1;
+        b.projectName = projectName;
+        b.dependencyVersion = ver;
+        b.projectFilePath = buildPath("source", "lib.d");
+        return b;
+    }
+    // set in 1.0.0, saved with the version; and saved before #700 with the versioned name
+    foreach (order; 0 .. 2) {
+        foreach (deps; [[dep11, dep12], [dep12, dep11]]) {
+            first.setDependencies([deps[0]]);
+            second.setDependencies([deps[1]]);
+            auto b = bp("dep", "1.0.0"), old = bp("dep-1.0.0", null);
+            ws._settings.setBreakpoints([b, old]);
+            ws.getBreakpoints();
+            assert(b.fullFilePath == lib("dep-1.2.0") && ws.breakpointProjectLabel(b) == "dep 1.2.0");
+            assert(old.projectName == "dep" && old.dependencyVersion == "1.2.0" && old.fullFilePath == lib("dep-1.2.0"));
+            // its own version still wins
+            auto b11 = bp("dep", "1.1.0");
+            ws._settings.setBreakpoints([b11]);
+            ws.getBreakpoints();
+            assert(b11.fullFilePath == lib("dep-1.1.0"));
+        }
+        ws._projects.reverse();
+    }
+    // a release before other labels; the same label by file name
+    auto pathA = dependency("dep-a", "../dep"), pathB = dependency("dep-b", "../dep");
+    foreach (deps; [[pathA, dep11], [dep11, pathA], [pathA, pathB], [pathB, pathA]]) {
+        first.setDependencies([deps[0]]);
+        second.setDependencies([deps[1]]);
+        auto b = bp("dep", "1.0.0");
+        ws._settings.setBreakpoints([b]);
+        ws.getBreakpoints();
+        assert(b.fullFilePath == lib(deps.canFind(dep11) ? "dep-1.1.0" : "dep-a"));
     }
 }

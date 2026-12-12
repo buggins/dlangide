@@ -1025,6 +1025,76 @@ unittest {
     assert(dependencyVersionLabel("3164e4f2") == "3164e4f2");
 }
 
+/// orders version labels of dependencies (#703): versions of releases by SemVer precedence (1.10.0 after 1.9.0,
+/// 1.0.0-beta.2 before 1.0.0, build metadata ignored) come after all other labels (branches like `~master`, commit
+/// hashes, paths), which are ordered as text; returns < 0, 0 or > 0
+int compareDependencyVersions(string a, string b) pure @safe {
+    import std.ascii : isDigit;
+    import std.array : split;
+    static int cmpNumbers(string x, string y) { // digits only, without a limit on their count
+        x = x.stripLeft('0');
+        y = y.stripLeft('0');
+        if (x.length != y.length)
+            return x.length < y.length ? -1 : 1;
+        return cmp(x, y);
+    }
+    // MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]
+    static bool parse(string v, out string[] numbers, out string[] pre) {
+        auto plus = v.countUntil('+');
+        if (plus >= 0)
+            v = v[0 .. plus];
+        auto dash = v.countUntil('-');
+        numbers = (dash >= 0 ? v[0 .. dash] : v).split('.');
+        if (numbers.length != 3 || !numbers.all!(n => n.length && n.all!isDigit))
+            return false;
+        if (dash >= 0) {
+            pre = v[dash + 1 .. $].split('.');
+            if (!pre.length || pre.any!(id => !id.length))
+                return false;
+        }
+        return true;
+    }
+    string[] na, nb, pa, pb;
+    bool sa = parse(a, na, pa), sb = parse(b, nb, pb);
+    if (sa != sb)
+        return sa ? 1 : -1;
+    if (!sa)
+        return cmp(a, b);
+    foreach (i; 0 .. 3)
+        if (int c = cmpNumbers(na[i], nb[i]))
+            return c;
+    if (!pa.length || !pb.length) // a release after its pre-releases
+        return pa.length == pb.length ? 0 : (pa.length ? -1 : 1);
+    foreach (i; 0 .. min(pa.length, pb.length)) {
+        bool da = pa[i].all!isDigit, db = pb[i].all!isDigit;
+        int c = da && db ? cmpNumbers(pa[i], pb[i]) : da != db ? (da ? -1 : 1) : cmp(pa[i], pb[i]);
+        if (c)
+            return c;
+    }
+    return pa.length == pb.length ? 0 : (pa.length < pb.length ? -1 : 1);
+}
+
+unittest {
+    int c(string x, string y) { // also checks the order the other way round
+        int r = compareDependencyVersions(x, y);
+        int back = compareDependencyVersions(y, x);
+        assert((r > 0) == (back < 0) && (r == 0) == (back == 0));
+        return r;
+    }
+    assert(c("1.10.0", "1.9.0") > 0 && c("2.0.0", "1.99.99") > 0 && c("1.0.1", "1.0.0") > 0);
+    assert(c("1.2.3", "1.2.3") == 0 && c("1.2.3+build.5", "1.2.3") == 0);
+    // pre-releases: before the release; numeric identifiers before others and by value; more identifiers after
+    assert(c("1.0.0", "1.0.0-rc.1") > 0 && c("1.0.0-beta.11", "1.0.0-beta.2") > 0);
+    assert(c("1.0.0-beta", "1.0.0-alpha.1") > 0 && c("1.0.0-alpha.beta", "1.0.0-alpha.1") > 0);
+    assert(c("1.0.0-alpha.1", "1.0.0-alpha") > 0 && c("1.0.0-rc.1", "1.0.0-beta.11") > 0);
+    // numbers longer than any integer type
+    assert(c("1.0.123456789012345678901234567890", "1.0.99999999999999999999999999999") > 0);
+    // other labels: before releases, by text
+    assert(c("0.0.1", "~master") > 0 && c("0.0.1", "3164e4f2") > 0 && c("0.0.1", "../mylib") > 0);
+    assert(c("~master", "~develop") > 0 && c("1.2", "1.10") > 0 && c("1.0.0-a..b", "1.0.0-") > 0);
+    assert(c("1.0.0-", "0.0.1") < 0 && c("", "~master") < 0);
+}
+
 class DubPackageFinder {
     /// directories with DUB packages, in search order: project local, user, system
     string[] packageDirs;
