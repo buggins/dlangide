@@ -2424,15 +2424,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 };
             }
             if (_projectConfigurationMenuItem) {
-                _projectConfigurationMenuItem.clear();
-                foreach (config; currentWorkspace.startupProject.configurations) {
-                    Action a = ACTION_PROJECT_CONFIGURATION.clone;
-                    a.label = config.name.toUTF32;
-                    a.stringParam = config.name;
-                    MenuItem child = new MenuItem(a);
-                    child.type = MenuItemType.Radio;
-                    _projectConfigurationMenuItem.add(child);
-                }
+                string[] names;
+                foreach (config; currentWorkspace.startupProject.configurations)
+                    names ~= config.name;
+                fillProjectConfigurationMenu(_projectConfigurationMenuItem, names);
             }
         } else {
             if (_projectConfigurationCombo) {
@@ -2440,9 +2435,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 _projectConfigurationCombo.enabled = false;
                 _projectConfigurationCombo.items = ["default"d];
             }
-            if (_projectConfigurationMenuItem) {
-                // TODO
-            }
+            if (_projectConfigurationMenuItem) // as the combo box: "default", disabled (#686)
+                fillProjectConfigurationMenu(_projectConfigurationMenuItem, null);
         }
     }
 
@@ -2627,12 +2621,7 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem) {
     buildItem.add(buildConfiguration);
 
     projectConfigurationItem = new MenuItem(ACTION_PROJECT_CONFIGURATION);
-    Action defaultConfigAction = ACTION_PROJECT_CONFIGURATION.clone;
-    defaultConfigAction.label = "default"d;
-    defaultConfigAction.stringParam = "default";
-    MenuItem defaultConfigItem = new MenuItem(defaultConfigAction);
-    defaultConfigItem.type = MenuItemType.Radio;
-    buildConfiguration.add(defaultConfigItem);
+    fillProjectConfigurationMenu(projectConfigurationItem, null); // until a startup project is loaded (#686)
     buildItem.add(projectConfigurationItem);
     buildItem.addSeparator();
 
@@ -2674,6 +2663,54 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem) {
     mainMenuItems.add(helpItem);
 
     return mainMenuItems;
+}
+
+/// replaces the items of the Build > Project configuration submenu `item` with radio items for the startup project's
+/// configurations `names`; without any (no startup project), a single "default" item, as in the toolbar's combo box
+/// (disabled by its action's state) (#686)
+package void fillProjectConfigurationMenu(MenuItem item, string[] names) {
+    item.clear();
+    foreach (name; names.length ? names : ["default"]) {
+        Action a = ACTION_PROJECT_CONFIGURATION.clone;
+        a.label = name.toUTF32;
+        a.stringParam = name;
+        MenuItem child = new MenuItem(a);
+        child.type = MenuItemType.Radio;
+        item.add(child);
+    }
+}
+
+/// Build > Build type lists only the build types, Build > Project configuration the project configurations: "default"
+/// until a startup project is loaded, and again when there is none (#686)
+unittest {
+    import std.conv : to;
+    MenuItem configurations;
+    MenuItem menu = createMainMenuItems(configurations);
+    MenuItem build, buildType;
+    foreach (i; 0 .. menu.subitemCount)
+        if (menu.subitem(i).action && menu.subitem(i).action.labelValue.id == "MENU_BUILD")
+            build = menu.subitem(i);
+    assert(build);
+    foreach (i; 0 .. build.subitemCount)
+        if (build.subitem(i).action && build.subitem(i).action.id == IDEActions.BuildSetConfiguration)
+            buildType = build.subitem(i);
+    assert(buildType && configurations);
+    string[] items(MenuItem m) {
+        string[] res;
+        foreach (i; 0 .. m.subitemCount) {
+            MenuItem item = m.subitem(i);
+            assert(item.type == MenuItemType.Radio && item.action.id == m.action.id);
+            res ~= to!string(item.action.labelValue.value) ~ "=" ~ (m is buildType
+                ? to!string(item.action.longParam) : item.action.stringParam);
+        }
+        return res;
+    }
+    assert(items(buildType) == ["Debug=0", "Release=1", "Unittest=2"], items(buildType).to!string);
+    assert(items(configurations) == ["default=default"], items(configurations).to!string);
+    fillProjectConfigurationMenu(configurations, ["application", "library"]);
+    assert(items(configurations) == ["application=application", "library=library"]);
+    fillProjectConfigurationMenu(configurations, null);
+    assert(items(configurations) == ["default=default"]);
 }
 
 /// within each menu (the main menu, its submenus and the context menus) no two items have the same access letter in
