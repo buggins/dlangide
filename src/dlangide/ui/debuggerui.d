@@ -300,6 +300,18 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
                     _debugger.execStepOut(currentThreadId);
                 }
                 return true;
+            case IDEActions.DebugStepIntoInstruction:
+                if (_state == DebuggingState.paused) {
+                    Log.d("DebugStepIntoInstruction threadId=", currentThreadId);
+                    _debugger.execStepInstruction(currentThreadId);
+                }
+                return true;
+            case IDEActions.DebugStepOverInstruction:
+                if (_state == DebuggingState.paused) {
+                    Log.d("DebugStepOverInstruction threadId=", currentThreadId);
+                    _debugger.execNextInstruction(currentThreadId);
+                }
+                return true;
             case IDEActions.DebugRestart:
                 _currentThreadId = 0;
                 if (_watchPanel)
@@ -325,6 +337,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             case IDEActions.DebugStepInto:
             case IDEActions.DebugStepOver:
             case IDEActions.DebugStepOut:
+            case IDEActions.DebugStepIntoInstruction:
+            case IDEActions.DebugStepOverInstruction:
                 if (_state == DebuggingState.paused)
                     a.state = ACTION_STATE_ENABLED;
                 else

@@ -47,6 +47,8 @@ enum IDEActions : int {
     DebugStepInto,
     DebugStepOver,
     DebugStepOut,
+    DebugStepIntoInstruction,
+    DebugStepOverInstruction,
     DebugAddWatch,
     DebugAddVariableWatch,
     DebugNewWatch,
@@ -157,6 +159,10 @@ const Action ACTION_DEBUG_RESTART = new Action(IDEActions.DebugRestart, "MENU_DE
 const Action ACTION_DEBUG_STEP_INTO = (new Action(IDEActions.DebugStepInto, "MENU_DEBUG_STEP_INTO"c, "debug-step-into"c, KeyCode.F11, 0)).disableByDefault();
 const Action ACTION_DEBUG_STEP_OVER = (new Action(IDEActions.DebugStepOver, "MENU_DEBUG_STEP_OVER"c, "debug-step-over"c, KeyCode.F10, 0)).disableByDefault();
 const Action ACTION_DEBUG_STEP_OUT = (new Action(IDEActions.DebugStepOut, "MENU_DEBUG_STEP_OUT"c, "debug-step-out"c, KeyCode.F11, KeyFlag.Shift)).disableByDefault();
+/// one machine instruction, into or over calls (#652); Ctrl+Shift: Ctrl+F10 is a KDE shortcut, Shift+F10 opens
+/// context menus
+const Action ACTION_DEBUG_STEP_INTO_INSTRUCTION = (new Action(IDEActions.DebugStepIntoInstruction, "MENU_DEBUG_STEP_INTO_INSTRUCTION"c, null, KeyCode.F11, KeyFlag.Control | KeyFlag.Shift)).disableByDefault();
+const Action ACTION_DEBUG_STEP_OVER_INSTRUCTION = (new Action(IDEActions.DebugStepOverInstruction, "MENU_DEBUG_STEP_OVER_INSTRUCTION"c, null, KeyCode.F10, KeyFlag.Control | KeyFlag.Shift)).disableByDefault();
 
 /// the editor's expression at the caret, the right click or the selection as a watch (#650)
 const Action ACTION_DEBUG_ADD_WATCH = (new Action(IDEActions.DebugAddWatch, "MENU_DEBUG_ADD_WATCH"c, null)).disableByDefault();
@@ -243,6 +249,8 @@ const Action[] STD_IDE_ACTIONS = [
     ACTION_DEBUG_STEP_INTO,
     ACTION_DEBUG_STEP_OVER,
     ACTION_DEBUG_STEP_OUT,
+    ACTION_DEBUG_STEP_INTO_INSTRUCTION,
+    ACTION_DEBUG_STEP_OVER_INSTRUCTION,
     ACTION_WINDOW_CLOSE_DOCUMENT, ACTION_WINDOW_CLOSE_ALL_DOCUMENTS, ACTION_HELP_ABOUT,
     ACTION_GET_DOC_COMMENTS,
     ACTION_GO_TO_DEFINITION,

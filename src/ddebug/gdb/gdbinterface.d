@@ -393,6 +393,14 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
     void execStepOut(ulong threadId) {
         _stepOutRequestId = submitRequest("-exec-finish".appendThreadParam(threadId));
     }
+    /// step one machine instruction, into calls (#652); GDB and mago-mi stop with reason end-stepping-range
+    void execStepInstruction(ulong threadId) {
+        submitRequest("-exec-step-instruction".appendThreadParam(threadId));
+    }
+    /// step one machine instruction, over calls (#652)
+    void execNextInstruction(ulong threadId) {
+        submitRequest("-exec-next-instruction".appendThreadParam(threadId));
+    }
     /// restart
     int _restartRequestId;
     void execRestart() {
@@ -1875,6 +1883,18 @@ string appendThreadParam(string src, ulong threadId) {
     if (!threadId)
         return src;
     return src ~= " --thread " ~ to!string(threadId);
+}
+
+// stepping by instruction (#652): the MI commands, for the thread when one is given
+unittest {
+    auto gdb = new GDBInterface();
+    gdb.execStepInstruction(2);
+    gdb.execNextInstruction(2);
+    gdb.execStepInstruction(0);
+    assert(gdb._requests._pendingRequests.length == 3);
+    assert(gdb._requests._pendingRequests[0].command == "-exec-step-instruction --thread 2");
+    assert(gdb._requests._pendingRequests[1].command == "-exec-next-instruction --thread 2");
+    assert(gdb._requests._pendingRequests[2].command == "-exec-step-instruction");
 }
 
 // -var-assign (#651): the command quotes the expression; an assignment to variables that were replaced, or to an id
