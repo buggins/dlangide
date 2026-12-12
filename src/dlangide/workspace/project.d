@@ -765,6 +765,8 @@ class Project : WorkspaceItem {
     }
 
     protected Project[] _subPackages;
+    /// the subpackages of the package (`subPackages` of dub.json), loaded with it
+    @property Project[] subPackages() { return _subPackages; }
 
     /// add item to string array ignoring duplicates
     protected static void addUnique(ref string[] list, string item) {

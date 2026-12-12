@@ -191,7 +191,8 @@ class Workspace : WorkspaceItem {
 
     /// the full paths of breakpoints or bookmarks follow their project: a DUB package's (its saved version, else
     /// another one, as after `dub upgrade`), else one of the workspace's (a moved workspace); those without a project
-    /// keep their saved full path (#690, #700, #699); true if some saved with a package's versioned name were converted
+    /// keep their saved full path (#690, #700, #699); those whose project isn't in the workspace get none (#706); true
+    /// if some saved with a package's versioned name were converted
     private bool updateFiles(T)(T[] items) {
         bool migrated = false;
         foreach(bp; items) {
@@ -211,8 +212,9 @@ class Workspace : WorkspaceItem {
                     }
                 }
             }
-            if (project)
-                bp.fullFilePath = project.relativeToAbsolutePath(bp.projectFilePath);
+            // without its project in the workspace its file isn't known: shown as unresolved in the Breakpoints
+            // panel, and not given to the debugger; kept for when the project comes back (#706)
+            bp.fullFilePath = project ? project.relativeToAbsolutePath(bp.projectFilePath) : null;
         }
         return migrated;
     }
@@ -227,24 +229,38 @@ class Workspace : WorkspaceItem {
         return BreakpointsWidget.projectLabel(bp);
     }
 
+    /// the DUB packages the workspace's projects depend on, with their subpackages (`base:sub`, not listed as
+    /// dependencies) (#706)
+    private Project[] usedPackages() {
+        Project[] res;
+        void add(Project dep) {
+            res ~= dep;
+            foreach (sub; dep.subPackages)
+                add(sub);
+        }
+        foreach (Project p; _projects)
+            foreach (dep; p.dependencies)
+                add(dep);
+        return res;
+    }
+
     /// the DUB package `name` (without a version) one of the workspace's projects depends on: version `ver` if
     /// there, else the highest version in use, so that the choice doesn't depend on the order of the projects (#703);
     /// null if none
     private Project findDependency(string name, string ver) {
         Project res;
-        foreach (Project p; _projects)
-            foreach (dep; p.dependencies)
-                if (dep.packageName.equal(name)) { // without converting: once per dependency and breakpoint
-                    if (dep.dependencyVersion == ver)
-                        return dep;
-                    if (!res)
+        foreach (dep; usedPackages())
+            if (dep.packageName.equal(name)) { // without converting: once per dependency and breakpoint
+                if (dep.dependencyVersion == ver)
+                    return dep;
+                if (!res)
+                    res = dep;
+                else if (int c = compareDependencyVersions(dep.dependencyVersion, res.dependencyVersion)) {
+                    if (c > 0)
                         res = dep;
-                    else if (int c = compareDependencyVersions(dep.dependencyVersion, res.dependencyVersion)) {
-                        if (c > 0)
-                            res = dep;
-                    } else if (filenameCmp(dep.filename, res.filename) < 0) // the same label, e.g. path dependencies
-                        res = dep;
-                }
+                } else if (filenameCmp(dep.filename, res.filename) < 0) // the same label, e.g. path dependencies
+                    res = dep;
+            }
         return res;
     }
 
@@ -254,19 +270,17 @@ class Workspace : WorkspaceItem {
     private Project findDependencyByVersionedName(string name) {
         import std.ascii : isDigit;
         import std.algorithm : startsWith;
-        foreach (Project p; _projects)
-            foreach (dep; p.dependencies)
-                if (dep.name.toUTF8.equal(name))
-                    return dep;
+        foreach (dep; usedPackages())
+            if (dep.name.toUTF8.equal(name))
+                return dep;
         string packageName;
-        foreach (Project p; _projects)
-            foreach (dep; p.dependencies) {
-                string prefix = toUTF8(dep.packageName) ~ "-";
-                // the longest name: `foo-bar-1.0` is foo-bar's, not foo's
-                if (name.length > prefix.length && name.startsWith(prefix) && isDigit(name[prefix.length])
-                        && prefix.length > packageName.length + 1)
-                    packageName = prefix[0 .. $ - 1];
-            }
+        foreach (dep; usedPackages()) {
+            string prefix = toUTF8(dep.packageName) ~ "-";
+            // the longest name: `foo-bar-1.0` is foo-bar's, not foo's
+            if (name.length > prefix.length && name.startsWith(prefix) && isDigit(name[prefix.length])
+                    && prefix.length > packageName.length + 1)
+                packageName = prefix[0 .. $ - 1];
+        }
         return packageName.length ? findDependency(packageName, name[packageName.length + 1 .. $]) : null;
     }
 
@@ -1003,4 +1017,78 @@ unittest {
         ws.getBreakpoints();
         assert(b.fullFilePath == lib(deps.canFind(dep11) ? "dep-1.1.0" : "dep-a"));
     }
+}
+
+/// breakpoints and bookmarks of a project removed from the workspace, or of a DUB package no longer used, are kept
+/// without a file (unresolved: greyed in the Breakpoints panel, not given to the debugger) and get it back with their
+/// project; those outside the projects keep their full path (#706)
+unittest {
+    import std.process : thisProcessID;
+    string dir = buildPath(tempDir, "dlangide-unresolved-test-" ~ to!string(thisProcessID));
+    scope(exit) if (exists(dir)) rmdirRecurse(dir);
+    foreach (folder; ["first", buildPath("pkg", "dep-1.0.0")]) {
+        mkdirRecurse(buildPath(dir, folder, "source"));
+        std.file.write(buildPath(dir, folder, "dub.json"), folder == "first" ? `{"name": "first"}`
+                : `{"name": "dep", "subPackages": ["./sub/"]}`);
+        std.file.write(buildPath(dir, folder, "source", "app.d"), "void main() {}\n");
+    }
+    // a subpackage: loaded with the package, not listed as a dependency
+    mkdirRecurse(buildPath(dir, "pkg", "dep-1.0.0", "sub", "source"));
+    std.file.write(buildPath(dir, "pkg", "dep-1.0.0", "sub", "dub.json"), `{"name": "sub"}`);
+    std.file.write(buildPath(dir, "pkg", "dep-1.0.0", "sub", "source", "app.d"), "void f() {}\n");
+    static class TestProject : Project {
+        this(Workspace ws, string fname) { super(ws, fname); }
+        void setDependencies(Project[] deps) { _dependencies = deps; }
+    }
+    auto ws = new Workspace(null, buildPath(dir, "test" ~ WORKSPACE_EXTENSION));
+    auto p = new TestProject(ws, buildPath(dir, "first", "dub.json"));
+    assert(p.load());
+    ws.addProject(p);
+    auto dep = new Project(ws, buildPath(dir, "pkg", "dep-1.0.0", "dub.json"), "1.0.0");
+    assert(dep.load());
+    p.setDependencies([dep]);
+    assert(dep.subPackages.length == 1);
+    Project sub = dep.subPackages[0];
+    string app = buildPath(dir, "first", "source", "app.d"), depApp = buildPath(dir, "pkg", "dep-1.0.0", "source", "app.d");
+    string subApp = buildPath(dir, "pkg", "dep-1.0.0", "sub", "source", "app.d");
+    string outside = buildPath(dir, "lib", "util.d");
+    auto inApp = new Breakpoint(), inDep = new Breakpoint(), out1 = new Breakpoint(), inSub = new Breakpoint();
+    inApp.line = inDep.line = out1.line = inSub.line = 1;
+    auto mark = new EditorBookmark(), depMark = new EditorBookmark();
+    ws.setFileBreakpoints(app, ws.findSourceFileItem(app), [inApp]);
+    ws.setFileBreakpoints(depApp, dep.findSourceFileItem(depApp, true), [inDep]);
+    ws.setFileBreakpoints(outside, null, [out1]);
+    ws.setFileBreakpoints(subApp, sub.findSourceFileItem(subApp, true), [inSub]);
+    ws.setFileBookmarks(app, ws.findSourceFileItem(app), [mark]);
+    ws.setFileBookmarks(depApp, dep.findSourceFileItem(depApp, true), [depMark]);
+    assert(inDep.projectName == "dep" && inDep.dependencyVersion == "1.0.0");
+    // the subpackage's: found with its package
+    assert(inSub.projectName == "dep:sub" && inSub.dependencyVersion == "1.0.0");
+    assert(ws.getBreakpoints().length == 4 && inSub.fullFilePath == subApp);
+    assert(ws.getFileBreakpoints(subApp) == [inSub] && ws.breakpointProjectLabel(inSub) == "dep:sub 1.0.0");
+    // the package no longer used: its marks lose the file
+    p.setDependencies(null);
+    assert(ws.getBreakpoints().length == 4 && inDep.fullFilePath is null && inApp.fullFilePath == app);
+    assert(inSub.fullFilePath is null);
+    assert(ws.getBookmarks().length == 2 && depMark.fullFilePath is null && mark.fullFilePath == app);
+    assert(ws.getFileBreakpoints(depApp) is null && ws.getFileBookmarks(depApp) is null);
+    // the project removed: the same; an editor of its file (no longer a project item) shows none of them
+    assert(ws.removeProject(0) is p);
+    assert(ws.getBreakpoints().length == 4 && inApp.fullFilePath is null && out1.fullFilePath == outside);
+    assert(ws.getBookmarks().length == 2 && mark.fullFilePath is null);
+    assert(ws.getFileBreakpoints(app) is null && ws.getFileBookmarks(app) is null);
+    // kept in the settings with their project
+    Setting saved = ws._settings.setting.settingByPath("breakpoints", SettingType.ARRAY);
+    assert(saved.length == 4 && saved[0].getString("projectName") == "first" && saved[0].getString("fullFilePath") is null);
+    // back with their project and package
+    ws.addProject(p);
+    p.setDependencies([dep]);
+    assert(ws.getBreakpoints().length == 4 && inApp.fullFilePath == app && inDep.fullFilePath == depApp);
+    assert(inSub.fullFilePath == subApp);
+    assert(ws.getBookmarks().length == 2 && mark.fullFilePath == app && depMark.fullFilePath == depApp);
+    assert(ws.getFileBreakpoints(app, ws.findSourceFileItem(app)) == [inApp] && ws.getFileBookmarks(depApp) == [depMark]);
+    // a deleted file's marks are dropped (the Workspace Explorer's Remove)
+    ws.setFileBreakpoints(app, ws.findSourceFileItem(app), null);
+    ws.setFileBookmarks(app, ws.findSourceFileItem(app), null);
+    assert(ws.getBreakpoints().length == 3 && ws.getBookmarks() == [depMark]);
 }

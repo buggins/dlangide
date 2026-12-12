@@ -30,6 +30,12 @@ class BreakpointsWidget : StringGridWidget {
     /// the Project column's text, e.g. a DUB package with the version in use; null: `projectLabel()`
     string delegate(Breakpoint bp) projectLabelOf;
 
+    /// true if the breakpoint's file isn't known: its project or DUB package isn't in the workspace (#706); its row is
+    /// greyed, and Go to does nothing
+    static bool isUnresolved(const Breakpoint bp) {
+        return !bp.fullFilePath.length;
+    }
+
     /// the project name; a DUB package's with the version the breakpoint was set in (#700)
     static string projectLabel(const Breakpoint bp) {
         return bp.dependencyVersion.length ? bp.projectName ~ " " ~ bp.dependencyVersion : bp.projectName;
@@ -66,7 +72,8 @@ class BreakpointsWidget : StringGridWidget {
         cellPopupMenu = delegate(GridWidgetBase source, int col, int row) {
             _popupRow = row;
             Breakpoint bp = item(row);
-            MenuItem menu = breakpointMenuItems(bp !is null, bp is null || bp.enabled, _items.length > 0);
+            MenuItem menu = breakpointMenuItems(bp !is null, bp is null || bp.enabled, _items.length > 0,
+                bp && !isUnresolved(bp));
             return menu.subitemCount ? menu : null; // no empty popup in an empty panel
         };
         menuItemAction = delegate(const Action a) { return handleBreakpointAction(a.id, item(_popupRow)); };
@@ -148,7 +155,8 @@ class BreakpointsWidget : StringGridWidget {
                 func = UIString.fromId("BREAKPOINT_PENDING"c).value;
             else
                 func = st.func.to!dstring;
-        }
+        } else if (isUnresolved(_items[r]))
+            func = UIString.fromId("BREAKPOINT_UNRESOLVED"c).value; // (#706)
         setCellText(COL_HITS, r, UIString.fromRaw(hits));
         setCellText(COL_FUNCTION, r, UIString.fromRaw(func));
     }
@@ -163,11 +171,14 @@ class BreakpointsWidget : StringGridWidget {
         return r >= 0 && r < _items.length ? _items[r] : null;
     }
 
-    /// the context menu: the items for one row (`hasRow`, Enable or Disable by `enabled`), then the ones for all
-    package static MenuItem breakpointMenuItems(bool hasRow, bool enabled, bool any) {
+    /// the context menu: the items for one row (`hasRow`, Enable or Disable by `enabled`, Go to disabled without
+    /// `canGoTo`), then the ones for all
+    package static MenuItem breakpointMenuItems(bool hasRow, bool enabled, bool any, bool canGoTo = true) {
         MenuItem menu = new MenuItem(null);
         if (hasRow) {
-            menu.add(ACTION_BREAKPOINT_GO_TO);
+            menu.add(canGoTo ? ACTION_BREAKPOINT_GO_TO : ACTION_BREAKPOINT_GO_TO.clone().state(ACTION_STATE_DISABLE));
+            if (!canGoTo) // also before the menu takes the state of its actions when it opens
+                menu.subitem(menu.subitemCount - 1).enabled = false;
             menu.add(enabled ? ACTION_BREAKPOINT_DISABLE : ACTION_BREAKPOINT_ENABLE);
             menu.add(ACTION_BREAKPOINT_EDIT_CONDITION);
             menu.add(ACTION_BREAKPOINT_DELETE);
@@ -220,8 +231,28 @@ class BreakpointsWidget : StringGridWidget {
     }
 
     private void goTo(Breakpoint bp) {
-        if (bp && goToRequested)
+        if (bp && !isUnresolved(bp) && goToRequested)
             goToRequested(bp);
+    }
+
+    /// the texts of unresolved breakpoints are greyed (#706)
+    override protected void drawCell(DrawBuf buf, Rect rc, int col, int row) {
+        Breakpoint bp = item(row);
+        if (!bp || !isUnresolved(bp) || (_customCellAdapter && _customCellAdapter.isCustomCell(col, row)))
+            return super.drawCell(buf, rc, col, row);
+        dstring txt = cellText(col, row);
+        if (!txt.length)
+            return;
+        rc = cellTextRect(rc);
+        FontRef fnt = font;
+        applyTextAlign(rc, fnt.textSize(txt), Align.Left, Align.VCenter, fnt.get);
+        fnt.drawText(buf, rc.left, rc.top, txt, greyed(textColor));
+    }
+
+    /// `color` half transparent (dlangui's alpha: 0 opaque, 0xFF transparent)
+    static uint greyed(uint color) pure nothrow @nogc @safe {
+        uint alpha = color >> 24;
+        return ((alpha + (0x100 - alpha) / 2) << 24) | (color & 0xFFFFFF);
     }
 
     private void toggle(Breakpoint bp) {
@@ -295,7 +326,8 @@ class BreakpointsWidget : StringGridWidget {
             Rect r = Rect(rc.left + (rc.width - w) / 2, rc.top + (rc.height - h) / 2, 0, 0);
             r.right = r.left + w;
             r.bottom = r.top + h;
-            img.drawTo(buf, r, State.Enabled | (bp.enabled ? State.Checked : 0));
+            // greyed for an unresolved breakpoint; it can still be switched (#706)
+            img.drawTo(buf, r, (isUnresolved(bp) ? 0 : State.Enabled) | (bp.enabled ? State.Checked : 0));
         }
     }
 }
@@ -310,6 +342,7 @@ unittest {
         b.projectName = project;
         b.projectFilePath = file;
         b.file = file;
+        b.fullFilePath = file.length ? "/src/" ~ file : null; // resolved: the file is known (#706)
         b.line = line;
         b.enabled = enabled;
         return b;
@@ -477,5 +510,34 @@ unittest {
     // drawn without the check box image (none in the test's drawable cache)
     auto buf = new ColorDrawBuf(400, 300);
     scope (exit) destroy(buf);
+    w.onDraw(buf);
+
+    // unresolved (#706): its project isn't in the workspace; greyed, with a note, no Go to; can be switched, removed
+    auto lost = bp("gone", "source/c.d", 4);
+    lost.fullFilePath = null;
+    w.breakpoints = [b1, lost]; // rows: lost, b1
+    assert(W.isUnresolved(lost) && !W.isUnresolved(b1));
+    assert(w.cellText(W.COL_FUNCTION, 0) == UIString.fromId("BREAKPOINT_UNRESOLVED"c).value
+        && w.cellText(W.COL_FUNCTION, 1) == ""d && w.cellText(W.COL_LOCATION, 0) == "source/c.d:4"d);
+    wentTo = enabled = disabled = removed = null;
+    assert(w.handleBreakpointAction(IDEActions.BreakpointGoTo, lost) && !wentTo.length);
+    w.selectCell(hc, hr);
+    w.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.RETURN, 0));
+    assert(!wentTo.length);
+    MenuItem pm = w.cellPopupMenu(w, 1, 0);
+    assert(pm.subitem(0).action.id == IDEActions.BreakpointGoTo && !pm.subitem(0).enabled);
+    pm = w.cellPopupMenu(w, 1, 1);
+    assert(pm.subitem(0).action.id == IDEActions.BreakpointGoTo && pm.subitem(0).enabled);
+    w.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.SPACE, 0));
+    w.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.DEL, 0));
+    assert(disabled == [[lost]] && removed == [[lost]]);
+    // the debugger's state, if any, instead of the note
+    states = null;
+    states[lost.id] = BreakpointState(lost.id, 0, false, null, null);
+    w.states = states;
+    assert(w.cellText(W.COL_FUNCTION, 0) == UIString.fromId("BREAKPOINT_PENDING"c).value);
+    w.states = null;
+    // half transparent: dlangui's alpha is 0 for opaque
+    assert(W.greyed(0x000000) == 0x80000000 && W.greyed(0x40123456) == 0xA0123456 && W.greyed(0xFF00FF00) == 0xFF00FF00);
     w.onDraw(buf);
 }
