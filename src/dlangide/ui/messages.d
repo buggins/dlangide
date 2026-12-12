@@ -16,6 +16,24 @@ dstring trMsg(Args...)(string id, Args args) {
     return fillPlaceholders(UIString.fromId(id).value, args);
 }
 
+/// the translation of the string resource `id`, with `\n` in it as a line break (translation files have one line per
+/// string), e.g. for multiline descriptions (#684)
+dstring trText(string id) {
+    return expandLineBreaks(UIString.fromId(id).value);
+}
+
+/// `text` with each `\n` (a backslash and n) replaced by a line break
+dstring expandLineBreaks(dstring text) pure @safe {
+    return text.replace("\\n"d, "\n"d);
+}
+
+unittest {
+    assert(expandLineBreaks("Hello world application\\nbased on DlangUI library"d)
+        == "Hello world application\nbased on DlangUI library"d);
+    assert(expandLineBreaks("one line"d) == "one line"d);
+    assert(expandLineBreaks("\\n\\n"d) == "\n\n"d);
+}
+
 /// `text` with its `{name}` placeholders replaced; the arguments are name/value pairs. The text is scanned once:
 /// placeholder names inside inserted values (e.g. a path with "{code}" in it) are not replaced.
 dstring fillPlaceholders(Args...)(dstring text, Args args) {
@@ -88,6 +106,26 @@ unittest {
         foreach (id; ids)
             assert(id in keys, "message " ~ id ~ " is missing in " ~ lang ~ ".ini");
     }
+}
+
+/// every string id given in the sources to UIString.fromId or trText as a literal is in en.ini or dlangui's
+/// std_en.ini (#684): a missing one would show "UNTRANSLATED: <id>"; the translations are checked against en.ini
+/// below (#669)
+unittest {
+    import std.file : dirEntries, SpanMode, readText, exists;
+    import std.regex : matchAll, regex;
+    // dub test runs in the package root; skip elsewhere
+    if (!exists("src/dlangide/ui/messages.d") || !exists("views/res/i18n/en.ini"))
+        return;
+    auto en = parseTranslations(readText("views/res/i18n/en.ini"), "en.ini");
+    auto dlanguiStrings = parseTranslations(dlanguiTranslations("en"), "dlangui std_en.ini");
+    size_t checked;
+    foreach (entry; dirEntries("src", "*.d", SpanMode.depth))
+        foreach (m; matchAll(readText(entry.name), regex(`(?:UIString\.fromId|trText)\("([A-Za-z0-9_]+)"`))) {
+            assert(m[1] in en || m[1] in dlanguiStrings, "string " ~ m[1] ~ " (" ~ entry.name ~ ") is missing in en.ini");
+            checked++;
+        }
+    assert(checked > 100, "UIString.fromId ids not found in the sources");
 }
 
 version (unittest) {

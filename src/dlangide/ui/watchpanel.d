@@ -166,9 +166,9 @@ class VariablesWindow : TreeGridWidget {
         treeColumn = 0;
         layoutHeight = FILL_PARENT;
         layoutWidth = FILL_PARENT;
-        setColTitle(0, "Variable"d);
-        setColTitle(1, "Value"d);
-        setColTitle(2, "Type"d);
+        setColTitle(0, UIString.fromId("WATCH_COL_VARIABLE"c));
+        setColTitle(1, UIString.fromId("WATCH_COL_VALUE"c));
+        setColTitle(2, UIString.fromId("WATCH_COL_TYPE"c));
         childrenNeeded = delegate(TreeItems source, TreeItem item) {
             // a placeholder until the children are received
             item.addChild(new TreeGridItem(item.id ~ LOADING_ITEM_ID_SUFFIX, "..."d));
@@ -541,7 +541,7 @@ class WatchExpressionsWindow : VariablesWindow {
 
     this(string ID = null) {
         super(ID);
-        setColTitle(0, "Expression"d);
+        setColTitle(0, UIString.fromId("WATCH_COL_EXPRESSION"c));
         _alive = true;
     }
 
@@ -870,9 +870,9 @@ class WatchPanel : DockWindow {
             if (watchExpressionsChanged)
                 watchExpressionsChanged(list);
         };
-        _tabs.addTab(_locals, "Locals"d);
-        _tabs.addTab(_autos, "Autos"d);
-        _tabs.addTab(_watches, "Watch"d);
+        _tabs.addTab(_locals, UIString.fromId("WATCH_TAB_LOCALS"c));
+        _tabs.addTab(_autos, UIString.fromId("WATCH_TAB_AUTOS"c));
+        _tabs.addTab(_watches, UIString.fromId("WATCH_TAB_WATCH"c));
         _tabs.selectTab("watchAutos");
 
         return _tabs;

@@ -2,6 +2,7 @@ module dlangide.ui.newfile;
 
 import dlangui.core.types;
 import dlangui.core.i18n;
+import dlangide.ui.messages : trText;
 import dlangui.platforms.common.platform;
 import dlangui.dialogs.dialog;
 import dlangui.dialogs.filedlg;
@@ -119,7 +120,7 @@ class NewFileDlg : Dialog {
         _edLocation.filetypeIcons["package.json"] = "project-d";
         _edLocation.filetypeIcons[".dlangidews"] = "project-development";
         _edLocation.addFilter(FileFilterEntry(UIString.fromId("IDE_FILES"c), "*.dlangidews;*.d;*.dd;*.di;*.ddoc;*.dh;*.json;*.xml;*.ini;*.dt"));
-        _edLocation.caption = "Select directory"d;
+        _edLocation.caption = UIString.fromId("MSG_SELECT_DIR"c);
 
         _edFileName.enterKey.connect(&onEnterKey);
         _edFilePath.enterKey.connect(&onEnterKey);
@@ -290,15 +291,15 @@ class NewFileDlg : Dialog {
     }
 
     void initTemplates() {
-        _templates ~= new ProjectTemplate("Empty module"d, "Empty D module file."d, ".d",
+        _templates ~= new ProjectTemplate(trText("NEW_FILE_MODULE"), trText("NEW_FILE_MODULE_DESC"), ".d",
             "\n", FileKind.MODULE);
-        _templates ~= new ProjectTemplate("Package"d, "D package."d, ".d",
+        _templates ~= new ProjectTemplate(trText("NEW_FILE_PACKAGE"), trText("NEW_FILE_PACKAGE_DESC"), ".d",
             "\n", FileKind.PACKAGE);
-        _templates ~= new ProjectTemplate("Text file"d, "Empty text file."d, ".txt",
+        _templates ~= new ProjectTemplate(trText("NEW_FILE_TEXT"), trText("NEW_FILE_TEXT_DESC"), ".txt",
             "\n", FileKind.TEXT);
-        _templates ~= new ProjectTemplate("JSON file"d, "Empty json file."d, ".json",
+        _templates ~= new ProjectTemplate(trText("NEW_FILE_JSON"), trText("NEW_FILE_JSON_DESC"), ".json",
             "{\n}\n", FileKind.TEXT);
-        _templates ~= new ProjectTemplate("Vibe-D Diet Template file"d, "Empty Vibe-D Diet Template."d, ".dt",
+        _templates ~= new ProjectTemplate(trText("NEW_FILE_DIET"), trText("NEW_FILE_DIET_DESC"), ".dt",
             q{
                 doctype html
                     html

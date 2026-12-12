@@ -53,12 +53,13 @@ class SearchLogWidget : LogWidget {
             buf.length = txt.length;
             
         //Highlights the filename
-        if(txt.startsWith("Matches in ")) {
+        dstring prefix = matchesInPrefix();
+        if (prefix.length && txt.startsWith(prefix)) {
             CustomCharProps[] colors = buf[0..txt.length];
             uint cl = defColor;
             flags = 0;
             for (int i = 0; i < txt.length; i++) {
-                if(i == 11) {
+                if (i == prefix.length) {
                     cl = _filenameColor;
                     flags = TextFlag.Underline;
                 }
@@ -156,6 +157,14 @@ struct SearchMatchList {
 
 /// Search In Files panel: a tab of the log panel. Not a TabWidget: it removed the tab parts, and since dlangui 0.13
 /// TabWidget.addChild() added the panel's children through the destroyed tab control (#549, buggins/dlangui#1016)
+/// the start of a result line naming a file, before the file name: "Matches in " in English (#684)
+private dstring matchesInPrefix() {
+    return UIString.fromId("SEARCH_MATCHES_IN"c).value ~ " ";
+}
+
+/// the items of the search scope combo box, in their order
+private enum SearchScope { file, project, dependencies, everywhere }
+
 class SearchWidget : VerticalLayout {
     HorizontalLayout _layout;
     EditLine _findText;
@@ -201,7 +210,7 @@ class SearchWidget : VerticalLayout {
         layoutHeight(FILL_PARENT);
 
         _layout = new HorizontalLayout();
-        _layout.addChild(new TextWidget("FindLabel", "Find: "d));
+        _layout.addChild(new TextWidget("FindLabel", UIString.fromId("SEARCH_FIND_LABEL"c).value ~ " "));
         _layout.layoutWidth = FILL_PARENT;
 
         _findText = new EditLine();
@@ -221,7 +230,11 @@ class SearchWidget : VerticalLayout {
         
         _layout.addChild(new HSpacer);
 
-        _searchScope = new ComboBox("searchScope", ["File"d, "Project"d, "Dependencies"d, "Everywhere"d]);
+        // by index (SearchScope), the labels are translated (#684)
+        _searchScope = new ComboBox("searchScope", [StringListValue("file", "SEARCH_SCOPE_FILE"),
+                StringListValue("project", "SEARCH_SCOPE_PROJECT"),
+                StringListValue("dependencies", "SEARCH_SCOPE_DEPENDENCIES"),
+                StringListValue("everywhere", "SEARCH_SCOPE_EVERYWHERE")]);
         _searchScope.selectedItemIndex = 0;
         _layout.addChild(_searchScope);
 
@@ -294,8 +307,8 @@ class SearchWidget : VerticalLayout {
         
         import std.parallelism; //for taskpool.
         
-        switch (_searchScope.text) {
-            case "File":
+        switch (cast(SearchScope)_searchScope.selectedItemIndex) {
+            case SearchScope.file:
                 if (_frame.currentEditor) {
                     SearchMatchList match = findMatches(_frame.currentEditor.filename, source, searchFlags,
                             _frame.currentEditor.content.lines);
@@ -303,7 +316,7 @@ class SearchWidget : VerticalLayout {
                         _matchedList ~= match;
                 }
                 break;
-            case "Project":
+            case SearchScope.project:
                foreach(Project project; _frame._wsPanel.workspace.projects) {
                     if(!project.isDependency) {
                         version (PARALLEL_SEARCH)
@@ -313,7 +326,7 @@ class SearchWidget : VerticalLayout {
                     }
                }
                break;
-            case "Dependencies":
+            case SearchScope.dependencies:
                foreach(Project project; _frame._wsPanel.workspace.projects) {
                     if(project.isDependency) {
                         version (PARALLEL_SEARCH)
@@ -323,7 +336,7 @@ class SearchWidget : VerticalLayout {
                     }
                }
                break;
-            case "Everywhere":
+            case SearchScope.everywhere:
                foreach(Project project; _frame._wsPanel.workspace.projects) {
                    version (PARALLEL_SEARCH)
                        taskPool.put(task(&searchInProject, project.items, source, searchFlags));
@@ -343,7 +356,7 @@ class SearchWidget : VerticalLayout {
         if(_resultLogMatchIndex < _matchedList.length) {
             for(; _resultLogMatchIndex < _matchedList.length; _resultLogMatchIndex++) {
                 SearchMatchList matchList = _matchedList[_resultLogMatchIndex];
-                _resultLog.appendText("Matches in "d ~ to!dstring(matchList.filename) ~ '\n');
+                _resultLog.appendText(matchesInPrefix() ~ to!dstring(matchList.filename) ~ '\n');
                 foreach(SearchMatch match; matchList.matches) {
                     // line and column 1-based, as in the status bar, and a space before the text (#611)
                     _resultLog.appendText(" --> ["d ~ to!dstring(match.line+1) ~ ":"d ~ to!dstring(match.col+1) ~ "] " ~ match.lineContent ~"\n"d);
@@ -354,8 +367,8 @@ class SearchWidget : VerticalLayout {
     }
 
     void checkSearchMode() {
-        if (!_frame.currentEditor && _searchScope.selectedItemIndex == 0)
-            _searchScope.selectedItemIndex = 1;
+        if (!_frame.currentEditor && _searchScope.selectedItemIndex == SearchScope.file)
+            _searchScope.selectedItemIndex = SearchScope.project;
     }
 
     uint makeSearchFlags() {
