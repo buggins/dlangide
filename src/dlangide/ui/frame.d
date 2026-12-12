@@ -1072,6 +1072,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             case IDEActions.DebugStepInto:
             case IDEActions.DebugStepOver:
             case IDEActions.DebugStepOut:
+            case IDEActions.DebugStepIntoInstruction:
+            case IDEActions.DebugStepOverInstruction:
             case IDEActions.DebugRestart:
                 if (_debugHandler)
                     return _debugHandler.handleActionStateRequest(a);
@@ -1311,6 +1313,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 case IDEActions.DebugStepInto:
                 case IDEActions.DebugStepOver:
                 case IDEActions.DebugStepOut:
+                case IDEActions.DebugStepIntoInstruction:
+                case IDEActions.DebugStepOverInstruction:
                 case IDEActions.DebugRestart:
                     if (_debugHandler)
                         return _debugHandler.handleAction(a);
@@ -2636,6 +2640,8 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem) {
         ACTION_DEBUG_STEP_INTO,
         ACTION_DEBUG_STEP_OVER,
         ACTION_DEBUG_STEP_OUT,
+        ACTION_DEBUG_STEP_INTO_INSTRUCTION,
+        ACTION_DEBUG_STEP_OVER_INSTRUCTION,
         ACTION_DEBUG_TOGGLE_BREAKPOINT, ACTION_DEBUG_ENABLE_BREAKPOINT, ACTION_DEBUG_DISABLE_BREAKPOINT,
         ACTION_DEBUG_ADD_WATCH
         );

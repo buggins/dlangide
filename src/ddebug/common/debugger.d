@@ -296,6 +296,10 @@ interface Debugger : ProgramExecution {
     void execStepIn(ulong threadId);
     /// step out
     void execStepOut(ulong threadId);
+    /// step one machine instruction, into calls (#652)
+    void execStepInstruction(ulong threadId);
+    /// step one machine instruction, over calls (#652)
+    void execNextInstruction(ulong threadId);
     /// restart
     void execRestart();
 
@@ -522,6 +526,14 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     /// step out
     void execStepOut(ulong threadId) {
         _debugger.postRequest(delegate() { _debugger.execStepOut(threadId); });
+    }
+    /// step one machine instruction, into calls (#652)
+    void execStepInstruction(ulong threadId) {
+        _debugger.postRequest(delegate() { _debugger.execStepInstruction(threadId); });
+    }
+    /// step one machine instruction, over calls (#652)
+    void execNextInstruction(ulong threadId) {
+        _debugger.postRequest(delegate() { _debugger.execNextInstruction(threadId); });
     }
     /// restart
     void execRestart() {
