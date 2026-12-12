@@ -15,7 +15,7 @@ class StackPanel : DockWindow, OnItemSelectedHandler, CellActivatedHandler {
 
     this(string id) {
         super(id);
-        _caption.text = "Stack"d;
+        _caption.text = UIString.fromId("PANEL_STACK"c);
     }
 
     override protected Widget createBodyWidget() {
@@ -35,8 +35,8 @@ class StackPanel : DockWindow, OnItemSelectedHandler, CellActivatedHandler {
         _grid.showRowHeaders = false;
         _grid.layoutHeight = FILL_PARENT;
         _grid.layoutWidth = FILL_PARENT;
-        _grid.setColTitle(0, UIString.fromRaw("Function"d));
-        _grid.setColTitle(1, UIString.fromRaw("Address"d));
+        _grid.setColTitle(0, UIString.fromId("STACK_COL_FUNCTION"c));
+        _grid.setColTitle(1, UIString.fromId("STACK_COL_ADDRESS"c));
         _grid.layoutWidth = FILL_PARENT;
         _grid.layoutHeight = FILL_PARENT;
         root.addChild(_comboBox);
@@ -92,7 +92,7 @@ class StackPanel : DockWindow, OnItemSelectedHandler, CellActivatedHandler {
                 selectFrameRow(_grid, _currentFrame); // the frame shown (#673)
             } else {
                 _grid.resize(2, 1);
-                _grid.setCellText(0, 0, UIString.fromRaw("No info"d));
+                _grid.setCellText(0, 0, UIString.fromId("STACK_NO_INFO"c));
                 _grid.setCellText(1, 0, UIString.fromRaw(""d));
             }
         } else {

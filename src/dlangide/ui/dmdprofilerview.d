@@ -52,7 +52,7 @@ class DMDProfilerView : WidgetGroupDefaultDrawing {
         _frame = frame;
         _data = data;
         layoutWidth(FILL_PARENT).layoutHeight(FILL_PARENT);
-        _fullFunctionList = new TraceFunctionList("FULL_FUNCTION_LIST", "All functions"d, _data.nodesByTotalTime, _data.ticks_per_second); // new TextWidget(null, "DMD profiler view"d);
+        _fullFunctionList = new TraceFunctionList("FULL_FUNCTION_LIST", UIString.fromId("PROFILER_ALL_FUNCTIONS"c).value, _data.nodesByTotalTime, _data.ticks_per_second); // new TextWidget(null, "DMD profiler view"d);
         // the list shows shortened names: the full name of the selected function goes to the status line (#462)
         _fullFunctionList._grid.cellSelected = delegate(GridWidgetBase source, int col, int row) {
             if (row >= 0 && row < _data.nodesByTotalTime.length)
@@ -89,8 +89,8 @@ class TraceFuncionGrid : StringGridWidgetBase {
         fullColumnOnLeft(false);
         fullRowOnTop(false);
         resize(4, cast(int)list.length);
-        setColTitle(0, UIString.fromRaw("Function name"));
-        setColTitle(1, UIString.fromRaw("Called"));
+        setColTitle(0, UIString.fromId("PROFILER_COL_FUNCTION"c));
+        setColTitle(1, UIString.fromId("PROFILER_COL_CALLED"c));
         // timer frequency unknown (0): durations are shown in ticks instead of microseconds
         setColTitle(2, UIString.fromRaw(ticks_per_second ? "F us" : "F ticks"));
         setColTitle(3, UIString.fromRaw(ticks_per_second ? "F+D us" : "F+D ticks"));

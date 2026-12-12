@@ -367,7 +367,7 @@ class OutputPanel : DockWindow {
         _logWidget.styleId = "EDIT_BOX_NO_FRAME";
 
         //_tabs.tabHost.styleId = STYLE_DOCK_WINDOW_BODY;
-        _tabs.addTab(_logWidget, "Compiler Log"d, null, false);
+        _tabs.addTab(_logWidget, UIString.fromId("OUTPUT_TAB_COMPILER_LOG"c), null, false);
         _tabs.selectTab("logwidget");
 
         static if (ENABLE_INTERNAL_TERMINAL) {
@@ -376,7 +376,7 @@ class OutputPanel : DockWindow {
             // mago-mi runs the debugged program in the terminal only if it and its agent support pseudo consoles: shown
             // when mago-mi opens the terminal's pipes (#508)
             _terminalWidget.onDebuggerConsoleOpened = delegate() { activateTerminalTab(true); };
-            _tabs.addTab(_terminalWidget, "Output"d);
+            _tabs.addTab(_terminalWidget, UIString.fromId("OUTPUT_TAB_OUTPUT"c));
         }
         static if (ENABLE_INTERNAL_TERMINAL_TEST) {
             _terminalWidget.write("Hello\nSecond line\nTest\n"d);

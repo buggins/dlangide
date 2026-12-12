@@ -1504,7 +1504,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     SearchWidget searchPanel = null;
                     if(searchPanelIndex == -1) {
                         searchPanel = new SearchWidget("search", this);
-                        _logPanel.getTabs.addTab( searchPanel, "Search"d, null, true);
+                        _logPanel.getTabs.addTab(searchPanel, UIString.fromId("OUTPUT_TAB_SEARCH"c), null, true);
                     }
                     else {
                         searchPanel = cast(SearchWidget) _logPanel.getTabs.tabBody(searchPanelIndex);

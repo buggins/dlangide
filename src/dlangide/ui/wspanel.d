@@ -57,7 +57,7 @@ class WorkspacePanel : DockWindow {
         super(id);
         workspace = null;
         //layoutWidth = 200;
-        _caption.text = "Workspace Explorer"d;
+        _caption.text = UIString.fromId("PANEL_WORKSPACE_EXPLORER"c);
         // "Link with Editor" toggle left of the Close button, as in Eclipse
         _linkWithEditorButton = new ImageCheckButton("LINK_WITH_EDITOR", "link-with-editor");
         _linkWithEditorButton.tooltipText = "HINT_LINK_WITH_EDITOR";
@@ -716,7 +716,7 @@ class WorkspacePanel : DockWindow {
             }
             _tree.items.setDefaultItem(defaultItem);
         } else {
-            _tree.items.newChild("none", "No workspace"d, "project-development");
+            _tree.items.newChild("none", UIString.fromId("WORKSPACE_NONE"c).value, "project-development");
         }
         _tree.expandedChange.connect(&onTreeExpandedStateChange);
         _tree.selectionChange.connect(&onTreeItemSelected);

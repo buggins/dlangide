@@ -2,6 +2,7 @@ module dlangide.ui.newproject;
 
 import dlangui.core.types;
 import dlangui.core.i18n;
+import dlangide.ui.messages : trText;
 import dlangui.platforms.common.platform;
 import dlangui.dialogs.dialog;
 import dlangui.dialogs.filedlg;
@@ -392,14 +393,14 @@ class NewProjectDlg : Dialog {
     }
 
     void initTemplates() {
-        _templates ~= new ProjectTemplate("Hello world app"d, "Hello world application."d, "app.d",
+        _templates ~= new ProjectTemplate(trText("NEW_PROJECT_HELLO"), trText("NEW_PROJECT_HELLO_DESC"), "app.d",
                     SOURCE_CODE_HELLOWORLD, false);
-        _templates ~= new ProjectTemplate("DlangUI: hello world app"d, "Hello world application\nbased on DlangUI library"d, "app.d",
+        _templates ~= new ProjectTemplate(trText("NEW_PROJECT_DLANGUI"), trText("NEW_PROJECT_DLANGUI_DESC"), "app.d",
                     SOURCE_CODE_DLANGUI_HELLOWORLD, false, DUB_JSON_DLANGUI_HELLOWORLD);
-        _templates ~= new ProjectTemplate("vibe.d: Hello world app"d, "Hello world application\nbased on vibe.d framework"d, "app.d",
+        _templates ~= new ProjectTemplate(trText("NEW_PROJECT_VIBED"), trText("NEW_PROJECT_VIBED_DESC"), "app.d",
                     SOURCE_CODE_VIBED_HELLOWORLD, false, DUB_JSON_VIBED_HELLOWORLD);
-        _templates ~= new ProjectTemplate("Empty app project"d, "Empty application project.\nNo source files."d, null, null, false);
-        _templates ~= new ProjectTemplate("Empty library project"d, "Empty library project.\nNo Source files."d, null, null, true);
+        _templates ~= new ProjectTemplate(trText("NEW_PROJECT_EMPTY_APP"), trText("NEW_PROJECT_EMPTY_APP_DESC"), null, null, false);
+        _templates ~= new ProjectTemplate(trText("NEW_PROJECT_EMPTY_LIB"), trText("NEW_PROJECT_EMPTY_LIB_DESC"), null, null, true);
     }
 }
 
