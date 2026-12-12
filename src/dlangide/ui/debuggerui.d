@@ -242,8 +242,12 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     }
 
     private Breakpoint[] _breakpoints;
+    /// the breakpoints to set in the debugger: those whose file is known, not those of projects that are no longer
+    /// in the workspace (#706)
     void onBreakpointListUpdated(Breakpoint[] breakpoints) {
-        _breakpoints = breakpoints;
+        import std.algorithm : filter;
+        import std.array : array;
+        _breakpoints = breakpoints.filter!(bp => bp.fullFilePath.length > 0).array;
         if (_state == DebuggingState.running || _state == DebuggingState.paused) {
             _debugger.setBreakpoints(_breakpoints);
         }

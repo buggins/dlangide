@@ -1762,11 +1762,15 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     // save and close
                     import std.file : remove;
                     closeTab(srcfile.filename);
+                    bool removed;
                     try {
                         remove(srcfile.filename);
+                        removed = true;
                     } catch (Exception e) {
                         Log.e("Cannot remove file");
                     }
+                    if (removed)
+                        dropFileMarks(srcfile.filename, srcfile);
                     project.refresh();
                     updateTreeGraph();
                 }
@@ -1774,6 +1778,16 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 return true;
             });
 
+    }
+
+    /// the breakpoints and bookmarks of a deleted file go with it (#706); after its editor was closed, which can put
+    /// back marks deleted with their lines (#708)
+    protected void dropFileMarks(string filename, ProjectSourceFile file) {
+        currentWorkspace.setFileBreakpoints(filename, file, null);
+        currentWorkspace.setFileBookmarks(filename, file, null);
+        if (_debugHandler)
+            _debugHandler.onBreakpointListUpdated(currentWorkspace.getBreakpoints());
+        updateBreakpointsPanel();
     }
 
     private void addFile(Object obj) {
