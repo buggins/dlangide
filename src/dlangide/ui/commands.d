@@ -327,6 +327,21 @@ bool updateShortcutSettings(Setting settings, const(Action)[] actions) {
 
 // saved shortcuts brought up to date (#731): an old default dropped, user values kept, new actions added
 unittest {
+    // whether `s` holds the shortcuts of `a` as saved: one as a string, several as an array (on macOS each Ctrl one
+    // has a Cmd one too)
+    bool savedAs(Setting s, const Action a) {
+        const(Accelerator)[] keys = a.accelerators;
+        if (!s)
+            return false;
+        if (keys.length == 1)
+            return !s.isArray && s.str == keys[0].toString;
+        if (!s.isArray || s.length != keys.length)
+            return false;
+        foreach (i, k; keys)
+            if (s[cast(int)i].str != k.toString)
+                return false;
+        return true;
+    }
     auto settings = new Setting();
     settings["IDEActions.DebugRestart"] = "F5";         // the old default
     settings["IDEActions.DebugStepOver"] = "Ctrl+F10";  // changed by the user
@@ -339,13 +354,10 @@ unittest {
     assert(settings["IDEActions.DebugStart"].str == "Ctrl+Shift+F5");
     assert(settings["IDEActions.DebugContinue"] && settings["IDEActions.DebugContinue"].str == "F5"); // added
     assert(settings["IDEActions.DebugRunToCursor"] is null);      // no shortcut
-    // several shortcuts (on macOS also a Cmd one for each Ctrl one)
+    // several shortcuts
     Setting goTo = settings["IDEActions.GoToDefinition"];
-    const(Accelerator)[] goToKeys = ACTION_GO_TO_DEFINITION.accelerators;
-    assert(goToKeys.length >= 2 && goTo && goTo.isArray && goTo.length == goToKeys.length);
-    foreach (i, k; goToKeys)
-        assert(goTo[cast(int)i].str == k.toString);
-    assert(goTo[cast(int)goToKeys.length - 1].str == "F12");
+    assert(ACTION_GO_TO_DEFINITION.accelerators.length >= 2 && savedAs(goTo, ACTION_GO_TO_DEFINITION));
+    assert(goTo[goTo.length - 1].str == "F12");
     assert(!updateShortcutSettings(settings, actions));           // up to date now
 
     // Restart with a shortcut the user chose stays
@@ -364,7 +376,8 @@ unittest {
     old["IDEActions.GetCompletionSuggestions"] = "Ctrl+Shift+G";
     assert(updateShortcutSettings(old, []) && old["IDEActions.GetCompletionSuggestions"] is null);
     updateShortcutSettings(old, [ACTION_DEBUG_START]);
-    assert(old["IDEActions.DebugStart"] && old["IDEActions.DebugStart"].str == "Ctrl+Shift+F5");
+    assert(savedAs(old["IDEActions.DebugStart"], ACTION_DEBUG_START));
+    assert(!savedAs(old["IDEActions.DebugStart"], ACTION_DEBUG_CONTINUE));
     // only an action added: changed too (saved)
     auto added = new Setting();
     added["IDEActions.DebugStart"] = "Ctrl+Shift+F5";
