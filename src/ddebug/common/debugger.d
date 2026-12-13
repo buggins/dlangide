@@ -79,6 +79,21 @@ struct BreakpointState {
     string message;
 }
 
+/// a line of a disassembly (#652): an instruction, or the source line (`isSource`) of the instructions after it
+struct DisassemblyLine {
+    bool isSource;
+    /// the instruction's address
+    ulong address;
+    /// the function of the instruction, demangled; its offset in it, -1 if unknown
+    string func;
+    int offset = -1;
+    /// the instruction, as the debugger shows it
+    string instruction;
+    /// the source line: the full path of its file (may be empty), its number (from 1)
+    string file;
+    int line;
+}
+
 class DebugFrame : LocationBase {
     ulong address;
     string func;
@@ -320,6 +335,9 @@ interface Debugger : ProgramExecution {
     /// reads the full values of variables (`DebugVariable.id`, `valueIncomplete`) of the variables of `generation`
     /// (#641); answered with `DebuggerCallback.onVariableValues()`, not if the variables were replaced meanwhile
     void requestVariableValues(ulong threadId, int frame, ulong generation, string[] ids);
+    /// disassembles the function at `address`, or the code after it (#652); answered with
+    /// `DebuggerCallback.onDisassembly()`
+    void requestDisassembly(ulong address);
 }
 
 interface DebuggerCallback : ProgramExecutionStatusListener {
@@ -353,6 +371,9 @@ interface DebuggerCallback : ProgramExecutionStatusListener {
     void onVariableValues(ulong generation, string[] ids, string[] values);
     /// the states of all breakpoints of the session (#78), after each change: inserted, hit, condition set
     void onBreakpointStates(BreakpointState[] states);
+    /// the disassembly requested for `address` with `Debugger.requestDisassembly()` (#652), in address order with
+    /// the source lines; empty and the debugger's error if it can't disassemble
+    void onDisassembly(ulong address, DisassemblyLine[] lines, string error);
 }
 
 /// the `DebugVariable.id` of a watch expression's value (#650): not a D identifier, so it can't be the id of a local
@@ -477,6 +498,10 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     void onVariableValues(ulong generation, string[] ids, string[] values) {
         _callbackDelegate( delegate() { _callback.onVariableValues(generation, ids, values); } );
     }
+    /// a disassembly (#652)
+    void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {
+        _callbackDelegate( delegate() { _callback.onDisassembly(address, lines, error); } );
+    }
 
     void onResponse(ResponseCode code, string msg) {
         _callbackDelegate( delegate() { _callback.onResponse(code, msg); } );
@@ -560,6 +585,10 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     void requestVariableValues(ulong threadId, int frame, ulong generation, string[] ids) {
         string[] copy = ids.dup;
         _debugger.postRequest(delegate() { _debugger.requestVariableValues(threadId, frame, generation, copy); });
+    }
+    /// disassembles the function at `address` (#652)
+    void requestDisassembly(ulong address) {
+        _debugger.postRequest(delegate() { _debugger.requestDisassembly(address); });
     }
 
     /// update list of breakpoints
