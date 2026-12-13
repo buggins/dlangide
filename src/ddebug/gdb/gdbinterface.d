@@ -474,17 +474,20 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         }
     }
 
-    /// deletes Run to cursor's breakpoint, if there is one
+    /// deletes Run to cursor's breakpoint, if there is one; on mago-mi it is disabled instead (#732): mago-mi crashes
+    /// at the next continue after a breakpoint inserted while paused is deleted at its own stop (rainers/mago#48).
+    /// It stays, disabled, until the session ends
     private void removeRunToBreakpoint() {
         if (_runToNumber.length)
-            submitRequest(("-break-delete " ~ _runToNumber).dup);
+            submitRequest(((isMagoDebugger ? "-break-disable " : "-break-delete ") ~ _runToNumber).dup);
         _runToNumber = null;
         _runToContinued = false;
     }
 
     /// at a stop after Run to cursor's continue (#727): its breakpoint is deleted, whether the stop is its hit or
     /// not (another breakpoint, a signal), so it doesn't fire later. GDB and lldb-mi delete it at its hit
-    /// (`disp="del"`), mago-mi reports `disp="del"` but keeps it. Returns whether the stop is its hit
+    /// (`disp="del"`), mago-mi reports `disp="del"` but keeps it (disabled then, #732). Returns whether the stop is
+    /// its hit
     private bool endRunToLine(string reason, MIValue params) {
         if (!_runToNumber.length || !_runToContinued)
             return false;
@@ -2604,11 +2607,17 @@ unittest {
     gdb.handleExecAsyncMessage(0, `stopped,reason="exited-normally"`);
     assert(commands(gdb).length == 2 && !gdb._runToNumber.length);
 
-    // mago-mi keeps it after its hit: deleted by the IDE; armed without a reply to the continue
+    // mago-mi keeps it after its hit: disabled by the IDE, not deleted (deleting it there crashes mago-mi at the
+    // next continue, #732); armed without a reply to the continue
     auto magoRecorder = new Recorder;
     auto mago = newInterface(magoRecorder, true);
     runTo(mago);
     mago.handleExecAsyncMessage(0, `stopped,reason="breakpoint-hit",disp="del",bkptno="5",` ~ frame ~ `,thread-id="1"`);
     assert(magoRecorder.reasons == [StateChangeReason.breakpointHit] && magoRecorder.bps == [null]);
-    assert(commands(mago)[$ - 1] == "-break-delete 5" && !mago._runToNumber.length);
+    assert(commands(mago)[$ - 1] == "-break-disable 5" && !mago._runToNumber.length);
+    // a stop elsewhere: disabled too
+    mago._requests.cancelPendingRequests();
+    runTo(mago);
+    mago.handleExecAsyncMessage(0, `stopped,reason="signal-received",signal-name="EXCEPTION",` ~ frame ~ `,thread-id="1"`);
+    assert(commands(mago) == ["-break-insert -t /src/source/app.d:12", "-exec-continue", "-break-disable 5"]);
 }
