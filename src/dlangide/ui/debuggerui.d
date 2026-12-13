@@ -161,6 +161,12 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         }
     }
 
+    /// registers (#735)
+    void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {
+        if (_watchPanel && !_finished)
+            _watchPanel.onRegisters(token, registers, hasOthers, error);
+    }
+
     /// the values of the watch expressions (#650)
     void onWatchValues(ulong generation, DebugVariable[] values) {
         if (_watchPanel && !_finished)
@@ -484,6 +490,10 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
                 string expression) {
             if (!_finished && _state == DebuggingState.paused)
                 _debugger.assignVariable(threadId, frame, generation, id, expression);
+        };
+        _watchPanel.registersRequested = delegate(ulong threadId, int frame, ulong token, bool all) {
+            if (!_finished && _state == DebuggingState.paused)
+                _debugger.requestRegisters(threadId, frame, token, all);
         };
         _watchPanel.paused = _state == DebuggingState.paused;
         _watchPanel.watchExpressions = _watchExpressions;
