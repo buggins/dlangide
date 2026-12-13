@@ -2,6 +2,7 @@ module dlangide.ui.commands;
 
 public import dlangui.core.events;
 import dlangui.widgets.editors;
+import dlangui.core.settings : Setting;
 
 enum IDEActions : int {
     //ProjectOpen = 1010000,
@@ -273,3 +274,113 @@ const Action[] STD_IDE_ACTIONS = [
     ACTION_GO_TO_NEXT_POSITION,
     ACTION_FIND_TEXT,
 ];
+
+/// a default shortcut that was changed (#731): `shortcuts.json` saved with it still has it
+private struct RetiredShortcut {
+    string action; /// action name, e.g. "IDEActions.DebugRestart"
+    string value;  /// the old default, as saved
+}
+
+/// shortcuts whose default changed: a saved value equal to the old default is taken for the default of that time,
+/// not for the user's choice, and is dropped, so the current default applies (#731)
+private immutable RetiredShortcut[] RETIRED_SHORTCUTS = [
+    RetiredShortcut("IDEActions.DebugRestart", "F5"), // F5 continues since #728; Restart has no shortcut
+    RetiredShortcut("IDEActions.DebugStart", "F5"), // until 2015: Ctrl+Shift+F5 since
+    RetiredShortcut("IDEActions.GetCompletionSuggestions", "Shift+G"), // until 2015: typing G opened completion
+    RetiredShortcut("IDEActions.GetCompletionSuggestions", "Ctrl+Shift+G"), // Ctrl+Space added later
+    RetiredShortcut("IDEActions.GoToDefinition", "Ctrl+G"), // F12 added later
+];
+
+/**
+    Brings the saved shortcuts (`shortcuts.json`, written once with the defaults of that time) up to date (#731):
+    drops values that are the old default of an action whose default changed (`RETIRED_SHORTCUTS`), and adds the
+    `actions` with shortcuts that the file doesn't list yet (added later), with their defaults, so that the file
+    lists them. Values the user changed stay. Call it before the shortcuts are applied: an action's default comes
+    from `Action.accelerators`, which returns an applied override instead. Returns whether `settings` changed.
+ */
+bool updateShortcutSettings(Setting settings, const(Action)[] actions) {
+    bool changed;
+    foreach (r; RETIRED_SHORTCUTS) {
+        Setting s = settings[r.action];
+        if (s && !s.isArray && s.str == r.value) {
+            settings.remove(r.action);
+            changed = true;
+        }
+    }
+    foreach (a; actions) {
+        string name = actionIdToName(a.id);
+        const(Accelerator)[] acc = a.accelerators;
+        if (!name || !acc.length || settings[name])
+            continue;
+        if (acc.length == 1) {
+            settings[name] = acc[0].toString;
+        } else {
+            string[] values;
+            foreach (accel; acc)
+                values ~= accel.toString;
+            settings[name] = values;
+        }
+        changed = true;
+    }
+    return changed;
+}
+
+// saved shortcuts brought up to date (#731): an old default dropped, user values kept, new actions added
+unittest {
+    // whether `s` holds the shortcuts of `a` as saved: one as a string, several as an array (on macOS each Ctrl one
+    // has a Cmd one too)
+    bool savedAs(Setting s, const Action a) {
+        const(Accelerator)[] keys = a.accelerators;
+        if (!s)
+            return false;
+        if (keys.length == 1)
+            return !s.isArray && s.str == keys[0].toString;
+        if (!s.isArray || s.length != keys.length)
+            return false;
+        foreach (i, k; keys)
+            if (s[cast(int)i].str != k.toString)
+                return false;
+        return true;
+    }
+    auto settings = new Setting();
+    settings["IDEActions.DebugRestart"] = "F5";         // the old default
+    settings["IDEActions.DebugStepOver"] = "Ctrl+F10";  // changed by the user
+    settings["IDEActions.DebugStart"] = "Ctrl+Shift+F5";
+    const(Action)[] actions = [ACTION_DEBUG_START, ACTION_DEBUG_CONTINUE, ACTION_DEBUG_RESTART,
+        ACTION_DEBUG_STEP_OVER, ACTION_DEBUG_RUN_TO_CURSOR, ACTION_GO_TO_DEFINITION];
+    assert(updateShortcutSettings(settings, actions));
+    assert(settings["IDEActions.DebugRestart"] is null);
+    assert(settings["IDEActions.DebugStepOver"] && settings["IDEActions.DebugStepOver"].str == "Ctrl+F10");
+    assert(settings["IDEActions.DebugStart"].str == "Ctrl+Shift+F5");
+    assert(settings["IDEActions.DebugContinue"] && settings["IDEActions.DebugContinue"].str == "F5"); // added
+    assert(settings["IDEActions.DebugRunToCursor"] is null);      // no shortcut
+    // several shortcuts
+    Setting goTo = settings["IDEActions.GoToDefinition"];
+    assert(ACTION_GO_TO_DEFINITION.accelerators.length >= 2 && savedAs(goTo, ACTION_GO_TO_DEFINITION));
+    assert(goTo[goTo.length - 1].str == "F12");
+    assert(!updateShortcutSettings(settings, actions));           // up to date now
+
+    // Restart with a shortcut the user chose stays
+    auto chosen = new Setting();
+    chosen["IDEActions.DebugRestart"] = "Shift+F5";
+    updateShortcutSettings(chosen, [ACTION_DEBUG_RESTART]);
+    assert(chosen["IDEActions.DebugRestart"] && chosen["IDEActions.DebugRestart"].str == "Shift+F5");
+    // the other old defaults: dropped (the defaults apply, then added as the current ones)
+    auto old = new Setting();
+    old["IDEActions.DebugStart"] = "F5";
+    old["IDEActions.GetCompletionSuggestions"] = "Shift+G";
+    old["IDEActions.GoToDefinition"] = "Ctrl+G";
+    assert(updateShortcutSettings(old, []));
+    assert(old["IDEActions.DebugStart"] is null && old["IDEActions.GetCompletionSuggestions"] is null
+        && old["IDEActions.GoToDefinition"] is null);
+    old["IDEActions.GetCompletionSuggestions"] = "Ctrl+Shift+G";
+    assert(updateShortcutSettings(old, []) && old["IDEActions.GetCompletionSuggestions"] is null);
+    updateShortcutSettings(old, [ACTION_DEBUG_START]);
+    assert(savedAs(old["IDEActions.DebugStart"], ACTION_DEBUG_START));
+    assert(!savedAs(old["IDEActions.DebugStart"], ACTION_DEBUG_CONTINUE));
+    // only an action added: changed too (saved)
+    auto added = new Setting();
+    added["IDEActions.DebugStart"] = "Ctrl+Shift+F5";
+    assert(updateShortcutSettings(added, [ACTION_DEBUG_START, ACTION_DEBUG_CONTINUE]));
+    assert(added["IDEActions.DebugContinue"].str == "F5");
+}
