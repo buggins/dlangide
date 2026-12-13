@@ -869,6 +869,8 @@ private uint decodeHexDigit(T)(T ch) {
     return uint.max;
 }
 
+/// decimal or 0x hex number; `defValue` for anything else, such as lldb-mi's `line="-1"` for frames without line
+/// information (#722)
 private ulong decodeNumber(string s, ulong defValue) {
     if (s.empty)
         return defValue;
@@ -883,6 +885,21 @@ private ulong decodeNumber(string s, ulong defValue) {
         }
         return res;
     } else {
+        foreach (ch; s)
+            if (ch < '0' || ch > '9')
+                return defValue;
+        if (s.length > 19) // more digits may not fit a ulong
+            return defValue;
         return to!ulong(s);
     }
+}
+
+// lldb-mi reports frames without line information with line="-1" (#722); GDB leaves the field out
+unittest {
+    auto v = parseMI(`frame={level="8",addr="0x00005555555683c5",func="_start",args=[],file="??",fullname="??",`
+        ~ `line="-1"}`);
+    DebugFrame f = parseFrame(v["frame"]);
+    assert(f.line == 0 && f.level == 8 && f.address == 0x00005555555683c5);
+    assert(decodeNumber("42", 7) == 42 && decodeNumber("0x1F", 7) == 31 && decodeNumber("-1", 7) == 7);
+    assert(decodeNumber("1x", 7) == 7 && decodeNumber("99999999999999999999", 7) == 7);
 }
