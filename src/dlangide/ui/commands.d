@@ -47,6 +47,7 @@ enum IDEActions : int {
     DebugStepInto,
     DebugStepOver,
     DebugStepOut,
+    DebugRunToCursor,
     DebugStepIntoInstruction,
     DebugStepOverInstruction,
     DebugShowDisassembly,
@@ -163,6 +164,9 @@ const Action ACTION_DEBUG_RESTART = new Action(IDEActions.DebugRestart, "MENU_DE
 const Action ACTION_DEBUG_STEP_INTO = (new Action(IDEActions.DebugStepInto, "MENU_DEBUG_STEP_INTO"c, "debug-step-into"c, KeyCode.F11, 0)).disableByDefault();
 const Action ACTION_DEBUG_STEP_OVER = (new Action(IDEActions.DebugStepOver, "MENU_DEBUG_STEP_OVER"c, "debug-step-over"c, KeyCode.F10, 0)).disableByDefault();
 const Action ACTION_DEBUG_STEP_OUT = (new Action(IDEActions.DebugStepOut, "MENU_DEBUG_STEP_OUT"c, "debug-step-out"c, KeyCode.F11, KeyFlag.Shift)).disableByDefault();
+/// continue to the caret's line, or the line where the editor's context menu was opened (#727); no shortcut:
+/// Visual Studio's Ctrl+F10 is a KDE shortcut
+const Action ACTION_DEBUG_RUN_TO_CURSOR = (new Action(IDEActions.DebugRunToCursor, "MENU_DEBUG_RUN_TO_CURSOR"c, null)).disableByDefault();
 /// one machine instruction, into or over calls (#652); Ctrl+Shift: Ctrl+F10 is a KDE shortcut, Shift+F10 opens
 /// context menus
 const Action ACTION_DEBUG_STEP_INTO_INSTRUCTION = (new Action(IDEActions.DebugStepIntoInstruction, "MENU_DEBUG_STEP_INTO_INSTRUCTION"c, null, KeyCode.F11, KeyFlag.Control | KeyFlag.Shift)).disableByDefault();
@@ -255,6 +259,7 @@ const Action[] STD_IDE_ACTIONS = [
     ACTION_DEBUG_STEP_INTO,
     ACTION_DEBUG_STEP_OVER,
     ACTION_DEBUG_STEP_OUT,
+    ACTION_DEBUG_RUN_TO_CURSOR,
     ACTION_DEBUG_STEP_INTO_INSTRUCTION,
     ACTION_DEBUG_STEP_OVER_INSTRUCTION,
     ACTION_DEBUG_SHOW_DISASSEMBLY,

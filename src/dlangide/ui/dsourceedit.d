@@ -265,7 +265,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         res.add(ACTION_EDIT_COPY, ACTION_EDIT_PASTE, ACTION_EDIT_CUT, ACTION_EDIT_UNDO,
                 ACTION_EDIT_REDO, ACTION_EDIT_INDENT, ACTION_EDIT_UNINDENT, ACTION_EDIT_TOGGLE_LINE_COMMENT,
                 ACTION_GET_COMPLETIONS, ACTION_GO_TO_DEFINITION, ACTION_DEBUG_TOGGLE_BREAKPOINT,
-                ACTION_DEBUG_ADD_WATCH);
+                ACTION_DEBUG_RUN_TO_CURSOR, ACTION_DEBUG_ADD_WATCH);
         return res;
     }
 
@@ -670,6 +670,13 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             a.stringParam = watchExpressionAt(_popupTextPos);
             if (!a.stringParam.length)
                 return true;
+            return dispatchAction(a);
+        }
+        if (action.id == IDEActions.DebugRunToCursor) {
+            // the line where the menu was opened, not the caret's (#727); the frame runs it
+            Action a = action.clone();
+            a.longParam = _popupTextPos.line;
+            a.objectParam = this;
             return dispatchAction(a);
         }
         return super.onMenuItemAction(action);

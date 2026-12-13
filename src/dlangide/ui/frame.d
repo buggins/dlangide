@@ -775,6 +775,16 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         return cast(DSourceEdit)_tabs.selectedTabBody();
     }
 
+    /// the editor and line (0-based) of Run to cursor (#727): the editor's context menu passes both (the line where
+    /// it was opened), the Debug menu means the caret's line in the current editor; null if it isn't a D source file
+    private DSourceEdit runToCursorTarget(const Action a, out int line) {
+        DSourceEdit editor = a.objectParam ? cast(DSourceEdit)a.objectParam : currentEditor;
+        if (!editor || !editor.isDSourceFile || !editor.filename.length)
+            return null;
+        line = a.longParam >= 0 ? cast(int)a.longParam : editor.caretPos.line;
+        return editor;
+    }
+
     /// close tab w/o confirmation
     void closeTab(string tabId) {
         // changes not saved are discarded: breakpoints and bookmarks go back to their lines in the file (#708)
@@ -1189,6 +1199,14 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 else
                     a.state = ACTION_STATE_DISABLE;
                 return true;
+            case IDEActions.DebugRunToCursor: {
+                // while paused, with a D source file to run to (#727)
+                int line;
+                if (_debugHandler && runToCursorTarget(a, line))
+                    return _debugHandler.handleActionStateRequest(a);
+                a.state = ACTION_STATE_DISABLE;
+                return true;
+            }
             case IDEActions.DebugRestart:
                 // not while a build runs (#728): the new session would be skipped, as Start debugging is disabled
                 if (_debugHandler && !_currentBackgroundOperation)
@@ -1437,6 +1455,13 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 case IDEActions.DebugRestart:
                     restartDebugging();
                     return true;
+                case IDEActions.DebugRunToCursor: {
+                    int line;
+                    if (_debugHandler)
+                        if (DSourceEdit editor = runToCursorTarget(a, line))
+                            _debugHandler.runToLine(editor.filename, line + 1);
+                    return true;
+                }
                 case IDEActions.DebugContinue:
                     if (_debugHandler)
                         return _debugHandler.handleAction(a);
@@ -2761,6 +2786,7 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem) {
         ACTION_DEBUG_STEP_INTO,
         ACTION_DEBUG_STEP_OVER,
         ACTION_DEBUG_STEP_OUT,
+        ACTION_DEBUG_RUN_TO_CURSOR,
         ACTION_DEBUG_STEP_INTO_INSTRUCTION,
         ACTION_DEBUG_STEP_OVER_INSTRUCTION,
         ACTION_DEBUG_SHOW_DISASSEMBLY,

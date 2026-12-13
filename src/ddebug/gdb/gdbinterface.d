@@ -408,6 +408,96 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
     void execNextInstruction(ulong threadId) {
         submitRequest("-exec-next-instruction".appendThreadParam(threadId));
     }
+
+    /// Run to cursor's temporary breakpoint (#727): its number once inserted, until the first stop after its
+    /// continue; not one of `_breakpoints` (no Breakpoints panel entry, no hit counts)
+    private string _runToNumber;
+    /// its continue was sent: the next stop ends the run. Set when sent, not at the reply: upstream mago-mi doesn't
+    /// answer `-exec-continue`
+    private bool _runToContinued;
+
+    /// continues to `file`:`line` (1-based) (#727): a temporary breakpoint (`-break-insert -t`), then
+    /// `-exec-continue`, queued together, so that no other command comes between them (requests are sent one at a
+    /// time, the insert's result comes before its prompt). The continue is skipped if the debugger refuses the
+    /// breakpoint (its message goes to `DebuggerCallback.onDebuggerMessage()`), the insert while another Run to
+    /// cursor hasn't stopped yet
+    void execRunToLine(string file, int line) {
+        auto insert = new RunToBreakpointRequest(file, line);
+        submitRequest(insert);
+        submitRequest(new RunToContinueRequest(insert));
+    }
+
+    private class RunToBreakpointRequest : GDBRequest {
+        string number; // from the result
+        this(string file, int line) {
+            command = "-break-insert -t " ~ quotePathIfNeeded(file) ~ ":" ~ to!string(line);
+        }
+        override bool beforeSend() {
+            // triggered twice before the program ran (the action stays enabled until *running)
+            return !_runToNumber.length;
+        }
+        override void onResult() {
+            MIValue bkpt = params ? params["bkpt"] : null;
+            number = bkpt ? bkpt.getString("number") : null;
+            if (!number.length) {
+                Log.w("Run to cursor: no breakpoint number in the -break-insert result");
+                return;
+            }
+            _runToNumber = number;
+            _runToContinued = false;
+        }
+        override void onError() {
+            string msg = params ? params.getString("msg") : null;
+            Log.d("Run to cursor: breakpoint refused: ", msg);
+            if (msg.length)
+                _callback.onDebuggerMessage(msg);
+        }
+    }
+
+    private class RunToContinueRequest : GDBRequest {
+        private RunToBreakpointRequest _insert;
+        this(RunToBreakpointRequest insert) {
+            command = "-exec-continue";
+            _insert = insert;
+        }
+        override bool beforeSend() {
+            // only after its own breakpoint was inserted
+            if (!_insert.number.length || _runToNumber != _insert.number)
+                return false;
+            _runToContinued = true;
+            return true;
+        }
+        override void onError() {
+            // not continued (e.g. the program ended meanwhile)
+            if (_runToNumber == _insert.number)
+                removeRunToBreakpoint();
+        }
+    }
+
+    /// deletes Run to cursor's breakpoint, if there is one
+    private void removeRunToBreakpoint() {
+        if (_runToNumber.length)
+            submitRequest(("-break-delete " ~ _runToNumber).dup);
+        _runToNumber = null;
+        _runToContinued = false;
+    }
+
+    /// at a stop after Run to cursor's continue (#727): its breakpoint is deleted, whether the stop is its hit or
+    /// not (another breakpoint, a signal), so it doesn't fire later. GDB and lldb-mi delete it at its hit
+    /// (`disp="del"`), mago-mi reports `disp="del"` but keeps it. Returns whether the stop is its hit
+    private bool endRunToLine(string reason, MIValue params) {
+        if (!_runToNumber.length || !_runToContinued)
+            return false;
+        bool hit = reason.equal("breakpoint-hit") && params.getString("bkptno") == _runToNumber;
+        if ((hit && !isMagoDebugger) || reason.startsWith("exited")) {
+            _runToNumber = null; // deleted by the debugger, or the program has ended
+            _runToContinued = false;
+        } else {
+            removeRunToBreakpoint();
+        }
+        return hit;
+    }
+
     private GDBBreakpoint[] _breakpoints;
     private static class GDBBreakpoint {
         Breakpoint bp;
@@ -693,7 +783,11 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             DebugFrame location = parseFrame(params["frame"]);
             _stoppedThreadId = params.getUlong("thread-id", 0);
             Breakpoint bp = null;
-            if (reason.equal("end-stepping-range") || reason.equal("function-finished")) {
+            if (endRunToLine(reason, params)) {
+                // Run to cursor's breakpoint (#727): no breakpoint of the IDE
+                updateState();
+                _callback.onDebugState(DebuggingState.paused, StateChangeReason.breakpointHit, location, bp);
+            } else if (reason.equal("end-stepping-range") || reason.equal("function-finished")) {
                 // function-finished: the stop after Step out (-exec-finish, #725)
                 updateState();
                 _callback.onDebugState(DebuggingState.paused, StateChangeReason.endSteppingRange, location, bp);
@@ -1713,6 +1807,11 @@ class GDBRequest {
         command = cmdtext;
     }
 
+    /// called when the request's turn has come, just before it is sent; false skips it (no result comes) (#727)
+    bool beforeSend() {
+        return true;
+    }
+
     /// called if resultClass is done
     void onResult() {
     }
@@ -1749,10 +1848,16 @@ struct GDBRequestList {
         _target = target;
     }
 
-    private void executeRequest(GDBRequest request) {
+    /// sends the request; false if it was skipped (`GDBRequest.beforeSend`) or not sent (the debugger is gone)
+    private bool executeRequest(GDBRequest request) {
+        if (!request.beforeSend()) {
+            Log.v("request skipped: ", request.command);
+            return false;
+        }
         request.id = _target.sendCommand(request.command, request.id);
         if (request.id)
             _activeRequests[request.id] = request;
+        return request.id != 0;
     }
 
     int submit(GDBRequest request, bool forceNoWaitDebuggerReady = false) {
@@ -1763,7 +1868,8 @@ struct GDBRequestList {
         if (_ready || _synchronousMode || forceNoWaitDebuggerReady) {
             if (!forceNoWaitDebuggerReady)
                 _ready = _synchronousMode;
-            executeRequest(request);
+            if (!executeRequest(request) && !forceNoWaitDebuggerReady)
+                _ready = true; // no prompt comes for it
         } else
             _pendingRequests ~= request;
         return request.id;
@@ -1772,17 +1878,16 @@ struct GDBRequestList {
     // (gdb) prompt received
     void targetIsReady() {
         _ready = true;
-        if (_pendingRequests.length) {
-            // execute next pending request
+        // execute the next pending request; one skipped or not sent gets no prompt: then the one after it (#727)
+        while (_ready && _pendingRequests.length) {
             GDBRequest next = _pendingRequests[0];
             for (uint i = 0; i + 1 < _pendingRequests.length; i++)
                 _pendingRequests[i] = _pendingRequests[i + 1];
             _pendingRequests[$ - 1] = null;
             _pendingRequests.length = _pendingRequests.length - 1;
             _ready = _synchronousMode; // the next request waits for this one's prompt (#637)
-            executeRequest(next);
-            if (!next.id)
-                _ready = true; // not sent (the debugger is gone): no prompt comes for it
+            if (!executeRequest(next))
+                _ready = true;
         }
     }
 
@@ -1846,6 +1951,22 @@ unittest {
     assert(target.sent == ["a", "b", "c", "d", "e"]);
     list.submit(new GDBRequest("f"), true); // an interrupt is not queued
     assert(target.sent[$ - 1] == "f");
+
+    // a request that skips itself when its turn comes (#727): no prompt comes for it, the next one is sent
+    static class Skipped : GDBRequest {
+        this(string cmd) { super(cmd); }
+        override bool beforeSend() { return false; }
+    }
+    list.targetIsReady(); // the prompt after "e"
+    list.submit(new Skipped("g")); // ready: skipped at once, still ready
+    list.submit(new GDBRequest("h"));
+    assert(target.sent[$ - 1] == "h");
+    list.submit(new Skipped("i"));
+    list.submit(new Skipped("j"));
+    list.submit(new GDBRequest("k"));
+    assert(target.sent[$ - 1] == "h");
+    list.targetIsReady(); // the prompt after "h": "i" and "j" skipped
+    assert(target.sent[$ - 1] == "k" && target.sent.length == 8);
 }
 
 /// ` --thread T --frame F` for commands about a frame's variables (#637)
@@ -2354,4 +2475,140 @@ unittest {
     exited.setDebuggerCallback(exitedRecorder);
     exited.handleExecAsyncMessage(0, `stopped,reason="exited",exit-code="03"`);
     assert(exitedRecorder.states == [DebuggingState.stopped] && exited._exitReported);
+}
+
+// Run to cursor (#727): a temporary breakpoint and a continue queued together; the continue only after the insert
+// succeeded, the breakpoint deleted at the first stop after the continue was sent: by GDB at its hit, by the IDE
+// otherwise (and on mago-mi, which keeps it)
+unittest {
+    static class Recorder : DebuggerCallback {
+        StateChangeReason[] reasons;
+        DebugFrame[] locations;
+        Breakpoint[] bps;
+        string[] messages;
+        void onProgramExecutionStatus(ProgramExecution process, ExecutionStatus status, int exitCode) {}
+        void onDebuggerMessage(string msg) { messages ~= msg; }
+        void onProgramLoaded(bool successful, bool debugInfoLoaded) {}
+        void onDebugState(DebuggingState state, StateChangeReason reason, DebugFrame location, Breakpoint bp) {
+            reasons ~= reason;
+            locations ~= location;
+            bps ~= bp;
+        }
+        void onResponse(ResponseCode code, string msg) {}
+        void onDebugContextInfo(DebugThreadList info, ulong threadId, int frame) {}
+        void onVariableChildren(ulong generation, string id, DebugVariable[] children) {}
+        void onVariableInfo(ulong generation, DebugVariable[] variables) {}
+        void onWatchValues(ulong generation, DebugVariable[] values) {}
+        void onVariableValues(ulong generation, string[] ids, string[] values) {}
+        void onVariableAssigned(ulong generation, string id, bool success, string message) {}
+        void onBreakpointStates(BreakpointState[] states) {}
+        void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
+    }
+    enum frame = `frame={addr="0x00005555555686f0",func="D main",args=[],file="source/app.d",`
+        ~ `fullname="/src/source/app.d",line="12",arch="i386:x86-64"}`;
+    GDBInterface newInterface(Recorder recorder, bool mago = false) {
+        auto gdb = new GDBInterface();
+        gdb.setDebuggerCallback(recorder);
+        if (mago)
+            gdb.setDebuggerExecutable(`C:\mago\mago-mi.exe`);
+        return gdb;
+    }
+    string[] commands(GDBInterface gdb) {
+        string[] res;
+        foreach (r; gdb._requests._pendingRequests)
+            if (r.command != "-thread-info") // updateState() at each stop
+                res ~= r.command;
+        return res;
+    }
+    GDBRequest pending(GDBInterface gdb, size_t fromEnd) {
+        return gdb._requests._pendingRequests[$ - 1 - fromEnd];
+    }
+    void inserted(GDBRequest insert, string number) {
+        insert.params = parseMI(`bkpt={number="` ~ number ~ `",type="breakpoint",disp="del",enabled="y",addr="0x1"}`);
+        insert.onResult();
+    }
+    // as the request list sends them: the insert (number 5), its result, then the continue
+    void runTo(GDBInterface gdb) {
+        gdb.execRunToLine("/src/source/app.d", 12);
+        GDBRequest insert = pending(gdb, 1), cont = pending(gdb, 0);
+        assert(insert.beforeSend());
+        inserted(insert, "5");
+        assert(cont.beforeSend());
+    }
+
+    // both queued at once
+    auto recorder = new Recorder;
+    auto gdb = newInterface(recorder);
+    gdb.execRunToLine("/src/source/app.d", 12);
+    assert(commands(gdb) == ["-break-insert -t /src/source/app.d:12", "-exec-continue"]);
+    gdb.execRunToLine("/src/my source/app.d", 3);
+    assert(commands(gdb)[2] == `-break-insert -t "/src/my source/app.d":3`);
+    gdb._requests.cancelPendingRequests();
+
+    // the hit: GDB has deleted the breakpoint; a pause without a breakpoint of the IDE, at the frame's line
+    runTo(gdb);
+    gdb.handleExecAsyncMessage(0, `stopped,reason="breakpoint-hit",disp="del",bkptno="5",` ~ frame ~ `,thread-id="1"`);
+    assert(recorder.reasons == [StateChangeReason.breakpointHit] && recorder.bps == [null]);
+    assert(recorder.locations[0] && recorder.locations[0].line == 12);
+    assert(commands(gdb).length == 2 && !gdb._runToNumber.length);
+
+    // stopped elsewhere first: deleted then, not again at a later stop
+    runTo(gdb);
+    gdb.handleExecAsyncMessage(0, `stopped,reason="signal-received",signal-name="SIGSEGV",` ~ frame ~ `,thread-id="1"`);
+    assert(recorder.reasons[$ - 1] == StateChangeReason.exception);
+    assert(commands(gdb)[$ - 1] == "-break-delete 5");
+    size_t n = commands(gdb).length;
+    gdb.handleExecAsyncMessage(0, `stopped,reason="end-stepping-range",` ~ frame ~ `,thread-id="1"`);
+    assert(commands(gdb).length == n && recorder.reasons[$ - 1] == StateChangeReason.endSteppingRange);
+
+    // triggered twice before the program ran: the second insert and its continue are skipped
+    gdb._requests.cancelPendingRequests();
+    gdb.execRunToLine("/src/source/app.d", 12);
+    gdb.execRunToLine("/src/source/app.d", 13);
+    GDBRequest insert1 = pending(gdb, 3), cont1 = pending(gdb, 2), insert2 = pending(gdb, 1), cont2 = pending(gdb, 0);
+    assert(insert1.beforeSend());
+    inserted(insert1, "6");
+    assert(cont1.beforeSend() && !insert2.beforeSend() && !cont2.beforeSend());
+    gdb.handleExecAsyncMessage(0, `stopped,reason="breakpoint-hit",disp="del",bkptno="6",` ~ frame ~ `,thread-id="1"`);
+    assert(recorder.bps[$ - 1] is null && !gdb._runToNumber.length);
+
+    // a stop before its continue was sent keeps it
+    gdb._requests.cancelPendingRequests();
+    gdb.execRunToLine("/src/source/app.d", 12);
+    GDBRequest insert = pending(gdb, 1), cont = pending(gdb, 0);
+    assert(insert.beforeSend());
+    inserted(insert, "7");
+    gdb.handleExecAsyncMessage(0, `stopped,reason="end-stepping-range",` ~ frame ~ `,thread-id="1"`);
+    assert(commands(gdb) == ["-break-insert -t /src/source/app.d:12", "-exec-continue"]);
+    assert(gdb._runToNumber == "7");
+    // its continue refused: deleted
+    assert(cont.beforeSend());
+    cont.params = parseMI(`msg="The program is not being run."`);
+    cont.onError();
+    assert(commands(gdb)[$ - 1] == "-break-delete 7" && !gdb._runToNumber.length);
+
+    // refused: no continue, the debugger's message
+    gdb._requests.cancelPendingRequests();
+    gdb.execRunToLine("/src/source/app.d", 999);
+    insert = pending(gdb, 1);
+    cont = pending(gdb, 0);
+    assert(insert.beforeSend());
+    insert.params = parseMI(`msg="No line 999 in file \"/src/source/app.d\"."`);
+    insert.onError();
+    assert(!cont.beforeSend() && !gdb._runToContinued);
+    assert(recorder.messages == [`No line 999 in file "/src/source/app.d".`]);
+
+    // the program ends: nothing to delete
+    gdb._requests.cancelPendingRequests();
+    runTo(gdb);
+    gdb.handleExecAsyncMessage(0, `stopped,reason="exited-normally"`);
+    assert(commands(gdb).length == 2 && !gdb._runToNumber.length);
+
+    // mago-mi keeps it after its hit: deleted by the IDE; armed without a reply to the continue
+    auto magoRecorder = new Recorder;
+    auto mago = newInterface(magoRecorder, true);
+    runTo(mago);
+    mago.handleExecAsyncMessage(0, `stopped,reason="breakpoint-hit",disp="del",bkptno="5",` ~ frame ~ `,thread-id="1"`);
+    assert(magoRecorder.reasons == [StateChangeReason.breakpointHit] && magoRecorder.bps == [null]);
+    assert(commands(mago)[$ - 1] == "-break-delete 5" && !mago._runToNumber.length);
 }
