@@ -272,6 +272,14 @@ It runs in the internal terminal on posix, or in an external terminal (`terminal
 - `gdb/gdbinterface.d`: `GDBInterface : ConsoleDebuggerInterface`. Drives `gdb --interpreter=mi` (works with any MI-compatible
   debugger: gdb, lldb-mi, mago-mi). The executable comes from `IDESettings.debuggerExecutable`: `gdb` by default, `mago-mi` on Windows.
 - `gdb/gdbmiparser.d`: GDB/MI output parser (`MIValue` tree).
+- lldb-mi ([lldb-tools/lldb-mi](https://github.com/lldb-tools/lldb-mi); the MI debugger for macOS, not packaged by Ubuntu: build it against the distribution's LLDB) is recognized by its executable name (`DebuggerBase.isLldbDebugger`: the name contains `lldb-mi`). Differences from GDB that the code handles:
+  - It is started with `--interpreter=mi2` as one argument: with a separate `mi2`, lldb-mi loads `mi2` as the program (#722).
+  - Frames without line information have `line="-1"` (#722).
+  - A crash stops with `reason="exception-received"` and no frame (#725).
+  - `-data-disassemble` has no `-a`: the code reads from the address with `-s`/`-e`. Its mode 4 has no source lines; mode 1 sends one group per instruction (#652).
+  - `-data-list-register-values` reads the selected thread's selected frame and ignores `--thread`/`--frame`: `-thread-select` and `-stack-select-frame` go first (#735). `--skip-unavailable` is ignored too: registers a caller's frame can't recover come as `value="??"`.
+  - D values are shown as lldb sees them (`{length = 5, ptr = ...}` for strings): lldb has no D formatters.
+- Running lldb-mi on Ubuntu (LLDB 18): unset `DEBUGINFOD_URLS` (lldb hangs at `run` while it is set) and set `LLDB_DEBUGSERVER_PATH=/usr/lib/llvm-18/bin/lldb-server`. A wrapper script as the debugger executable can do both; keep `lldb-mi` in its name, so it is recognized.
 - The frame always creates a `GDBInterface` (in `frame.d`). There is no Windows-native debugger. Old `USE_WIN_DEBUG` code is commented out.
 
 ### D language tooling (`src/dlangide/tools/`)
