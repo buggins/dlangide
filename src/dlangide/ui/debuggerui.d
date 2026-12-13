@@ -11,6 +11,7 @@ import dlangide.ui.frame;
 import dlangide.ui.messages;
 import dlangide.ui.commands;
 import dlangide.ui.dsourceedit;
+import dlangide.ui.disassemblyview;
 import dlangide.ui.stackpanel;
 import dlangide.ui.watchpanel;
 import ddebug.common.execution;
@@ -32,6 +33,13 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     private int _currentFrame;
     /// the watch expressions (#650)
     private string[] _watchExpressions;
+    /// an instruction step was requested: its stop shows the Disassembly tab (#652)
+    private bool _instructionStep;
+    /// the address of a disassembly requested and not answered yet, 0 if none (#652)
+    private ulong _disassemblyRequested;
+    /// the Disassembly tab is in front only because the last location had no source: the next location with source
+    /// brings its source file to the front (#652)
+    private bool _disassemblyAuto;
 
     this(IDEFrame ide, Debugger debugger) {
         _ide = ide;
@@ -57,6 +65,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             return;
         _finished = true;
         updateLocation(null);
+        if (_ide)
+            _ide.closeDisassembly(); // its addresses are the session's (#652)
         if (_ide)
             _ide.setBreakpointStates(null); // hit counts are the session's (#78)
         switchToDevelopPerspective();
@@ -100,6 +110,55 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     void onVariableInfo(ulong generation, DebugVariable[] variables) {
         if (_watchPanel && !_finished)
             _watchPanel.onVariableInfo(generation, variables);
+    }
+
+    /**
+        A disassembly (#652): shown with the current location's instruction highlighted, also when the location
+        changed while it was read (a later stop in the same function). An error is shown only for the current
+        location: an error for an older one doesn't replace what is shown. The current location is requested if it
+        isn't shown.
+    */
+    void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {
+        if (_disassemblyRequested == address)
+            _disassemblyRequested = 0;
+        if (_finished)
+            return;
+        DisassemblyView view = _ide.disassemblyView;
+        if (!view)
+            return;
+        bool current = !_location || _location.address == address;
+        if (error is null)
+            view.setDisassembly(lines);
+        else if (current)
+            view.setMessage(UIString.fromId("MSG_DISASSEMBLY_NOT_AVAILABLE"c).value ~ ": "d ~ toUTF32(error));
+        if (!current)
+            updateDisassembly(_location, false);
+    }
+
+    /// true if F10/F11 step by instruction: the Disassembly tab is in front and shows instructions (#652)
+    private @property bool instructionStepping() {
+        DisassemblyView view = _ide.disassemblyView;
+        return view && _ide.disassemblyActive && view.hasDisassembly;
+    }
+
+    /**
+        Updates the Disassembly tab (#652) for a location: only its highlight if the location's instruction is
+        shown, else the location's function is requested. `show` opens and selects the tab; without it, a tab
+        that isn't open stays closed.
+    */
+    private void updateDisassembly(DebugFrame location, bool show) {
+        DisassemblyView view = _ide.disassemblyView;
+        if (!view && !show)
+            return;
+        if (show)
+            view = _ide.showDisassembly(true);
+        if (!location || !location.address)
+            return;
+        view.currentAddress = location.address;
+        if (!view.contains(location.address) && _disassemblyRequested != location.address) {
+            _disassemblyRequested = location.address;
+            _debugger.requestDisassembly(location.address);
+        }
     }
 
     /// the values of the watch expressions (#650)
@@ -184,19 +243,30 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         _debugger.execStart();
     }
 
-    void updateLocation(DebugFrame location) {
+    /**
+        Shows a location: the execution line in its source file, and in the Disassembly tab (#652). The Disassembly
+        tab opens where the source file isn't found, or with `showDisassembly` (after an instruction step); it stays
+        selected when it is (the source file is opened or updated behind it), unless it was selected only because
+        the source of an earlier location wasn't found.
+    */
+    void updateLocation(DebugFrame location, bool showDisassembly = false) {
         _location = location;
         ProjectSourceFile sourceFile = location ? currentWorkspace.findSourceFile(location.projectFilePath, location.fullFilePath) : null;
+        bool disassemblyWasActive = _ide.disassemblyActive;
+        if (!disassemblyWasActive || showDisassembly)
+            _disassemblyAuto = false; // another tab was selected, or an instruction step keeps the tab in front
+        bool activateSource = !showDisassembly && (!disassemblyWasActive || _disassemblyAuto);
+        bool sourceShown;
         if (location) {
             if (sourceFile) {
-                _ide.openSourceFile(sourceFile.filename, sourceFile, true);
+                sourceShown = _ide.openSourceFile(sourceFile.filename, sourceFile, activateSource);
             } else {
-	        import std.file;
-		if (exists(location.fullFilePath)) {
-	             _ide.openSourceFile(location.fullFilePath, null, true);
-		} else {
-		     Log.d("can not update location sourcefile does not exists:" ~ location.fullFilePath);
-		}
+                import std.file : exists;
+                if (location.fullFilePath.length && exists(location.fullFilePath)) {
+                    sourceShown = _ide.openSourceFile(location.fullFilePath, null, activateSource);
+                } else {
+                    Log.d("can not update location sourcefile does not exists:" ~ location.fullFilePath);
+                }
             }
         }
         DSourceEdit[] editors = _ide.allOpenedEditors;
@@ -205,6 +275,13 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
                 ed.executionLine = location.line - 1;
             else
                 ed.executionLine = -1;
+        }
+        if (location) {
+            if (sourceShown && activateSource)
+                _disassemblyAuto = false;
+            else if (!sourceShown && !showDisassembly && !disassemblyWasActive)
+                _disassemblyAuto = true;
+            updateDisassembly(location, showDisassembly || !sourceShown);
         }
     }
 
@@ -231,7 +308,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             _currentFrame = 0; // a new stop shows its top frame: a watch added before its context comes (#673)
             if (_watchPanel)
                 _watchPanel.newStop(); // before the variables of this stop arrive
-            updateLocation(location);
+            updateLocation(location, _instructionStep);
+            _instructionStep = false;
             //_ide.logPanel.logLine("Program is paused.");
             if (reason == StateChangeReason.exception)
                 _ide.statusLine.setStatusText(trMsg("MSG_STATUS_SIGNAL"));
@@ -257,6 +335,24 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         _debugger.run();
     }
 
+    /// one instruction, into or over calls; the stop shows the Disassembly tab (#652)
+    private void stepInstruction(bool into) {
+        _instructionStep = true;
+        if (into)
+            _debugger.execStepInstruction(currentThreadId);
+        else
+            _debugger.execNextInstruction(currentThreadId);
+    }
+
+    /// one source line, into or over calls; a failed instruction step before it doesn't open the tab (#652)
+    private void stepLine(bool into) {
+        _instructionStep = false;
+        if (into)
+            _debugger.execStepIn(currentThreadId);
+        else
+            _debugger.execStepOver(currentThreadId);
+    }
+
     @property ulong currentThreadId() {
         if (_currentThreadId)
             return _currentThreadId;
@@ -273,6 +369,7 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             case IDEActions.DebugContinue:
                 if (_state == DebuggingState.paused) {
                     _currentThreadId = 0;
+                    _instructionStep = false; // a failed instruction step doesn't open the tab at the next stop
                     _debugger.execContinue();
                 }
                 return true;
@@ -285,35 +382,49 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             case IDEActions.DebugStepInto:
                 if (_state == DebuggingState.paused) {
                     Log.d("DebugStepInto threadId=", currentThreadId);
-                    _debugger.execStepIn(currentThreadId);
+                    if (instructionStepping) // by instruction while the Disassembly tab is in front (#652)
+                        stepInstruction(true);
+                    else
+                        stepLine(true);
                 }
                 return true;
             case IDEActions.DebugStepOver:
                 if (_state == DebuggingState.paused) {
                     Log.d("DebugStepOver threadId=", currentThreadId);
-                    _debugger.execStepOver(currentThreadId);
+                    if (instructionStepping)
+                        stepInstruction(false);
+                    else
+                        stepLine(false);
+                }
+                return true;
+            case IDEActions.DebugShowDisassembly:
+                if (_state == DebuggingState.paused) {
+                    _disassemblyAuto = false; // selected by the user: stays in front
+                    updateDisassembly(_location, true);
                 }
                 return true;
             case IDEActions.DebugStepOut:
                 if (_state == DebuggingState.paused) {
                     Log.d("DebugStepOut threadId=", currentThreadId);
+                    _instructionStep = false;
                     _debugger.execStepOut(currentThreadId);
                 }
                 return true;
             case IDEActions.DebugStepIntoInstruction:
                 if (_state == DebuggingState.paused) {
                     Log.d("DebugStepIntoInstruction threadId=", currentThreadId);
-                    _debugger.execStepInstruction(currentThreadId);
+                    stepInstruction(true);
                 }
                 return true;
             case IDEActions.DebugStepOverInstruction:
                 if (_state == DebuggingState.paused) {
                     Log.d("DebugStepOverInstruction threadId=", currentThreadId);
-                    _debugger.execNextInstruction(currentThreadId);
+                    stepInstruction(false);
                 }
                 return true;
             case IDEActions.DebugRestart:
                 _currentThreadId = 0;
+                _instructionStep = false;
                 if (_watchPanel)
                     _watchPanel.resetStops(); // the values of the old run aren't compared with the new one
                 _debugger.execRestart();
@@ -339,6 +450,7 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             case IDEActions.DebugStepOut:
             case IDEActions.DebugStepIntoInstruction:
             case IDEActions.DebugStepOverInstruction:
+            case IDEActions.DebugShowDisassembly:
                 if (_state == DebuggingState.paused)
                     a.state = ACTION_STATE_ENABLED;
                 else

@@ -18,6 +18,7 @@ import dlangui.core.stdaction;
 import dlangui.core.files;
 
 import dlangide.ui.commands;
+import dlangide.ui.disassemblyview;
 import dlangide.ui.breakpointspanel;
 import dlangide.ui.wspanel;
 import dlangide.ui.outputpanel;
@@ -527,7 +528,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         int index = _tabs.tabIndex(filename);
         if (index >= 0) {
             // file is already opened in tab
-            _tabs.selectTab(index, true);
+            if (activate)
+                _tabs.selectTab(index, true);
         } else {
             // open new file
             DSourceEdit editor = new DSourceEdit(filename);
@@ -555,7 +557,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     editor.showMessage("library-read-only", UIString.fromId("MSG_LIBRARY_FILE_READ_ONLY"c).value);
                 }
                 showInvalidCharsMessage(editor);
-                _tabs.selectTab(index, true);
+                if (activate)
+                    _tabs.selectTab(index, true);
                 if( filename.endsWith(".d") || filename.endsWith(".di") )
                     editor.editorTool = new DEditorTool(this);
                 else
@@ -626,6 +629,32 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     void hideHomeScreen() {
         _tabs.removeTab(HOME_SCREEN_ID);
+    }
+
+    static immutable DISASSEMBLY_ID = "DISASSEMBLY";
+    /// the Disassembly tab (#652), null if it isn't open
+    @property DisassemblyView disassemblyView() {
+        return cast(DisassemblyView)_tabs.tabBody(DISASSEMBLY_ID);
+    }
+    /// opens the Disassembly tab if it isn't open; selects it if `activate`
+    DisassemblyView showDisassembly(bool activate) {
+        DisassemblyView view = disassemblyView;
+        if (!view) {
+            view = new DisassemblyView(DISASSEMBLY_ID);
+            view.applySettings(settings);
+            _tabs.addTab(view, UIString.fromId("TAB_DISASSEMBLY"c), null, true);
+        }
+        if (activate)
+            _tabs.selectTab(DISASSEMBLY_ID, true);
+        return view;
+    }
+    /// true if the Disassembly tab is the selected tab
+    @property bool disassemblyActive() {
+        return _tabs.selectedTabId == DISASSEMBLY_ID;
+    }
+    void closeDisassembly() {
+        if (_tabs.tabIndex(DISASSEMBLY_ID) >= 0)
+            closeTab(DISASSEMBLY_ID);
     }
 
     /// uiState key: the Workspace Explorer follows the active editor (#341)
@@ -1074,6 +1103,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             case IDEActions.DebugStepOut:
             case IDEActions.DebugStepIntoInstruction:
             case IDEActions.DebugStepOverInstruction:
+            case IDEActions.DebugShowDisassembly:
             case IDEActions.DebugRestart:
                 if (_debugHandler)
                     return _debugHandler.handleActionStateRequest(a);
@@ -1315,6 +1345,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 case IDEActions.DebugStepOut:
                 case IDEActions.DebugStepIntoInstruction:
                 case IDEActions.DebugStepOverInstruction:
+                case IDEActions.DebugShowDisassembly:
                 case IDEActions.DebugRestart:
                     if (_debugHandler)
                         return _debugHandler.handleAction(a);
@@ -1962,6 +1993,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             DSourceEdit ed = cast(DSourceEdit)_tabs.tabBody(i);
             if (ed) {
                 applySettings(ed, settings);
+            } else if (auto view = cast(DisassemblyView)_tabs.tabBody(i)) {
+                view.applySettings(settings);
             }
         }
         FontManager.fontGamma = settings.fontGamma;
@@ -2642,6 +2675,7 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem) {
         ACTION_DEBUG_STEP_OUT,
         ACTION_DEBUG_STEP_INTO_INSTRUCTION,
         ACTION_DEBUG_STEP_OVER_INSTRUCTION,
+        ACTION_DEBUG_SHOW_DISASSEMBLY,
         ACTION_DEBUG_TOGGLE_BREAKPOINT, ACTION_DEBUG_ENABLE_BREAKPOINT, ACTION_DEBUG_DISABLE_BREAKPOINT,
         ACTION_DEBUG_ADD_WATCH
         );

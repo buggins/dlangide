@@ -1315,6 +1315,69 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         override void onOtherResult() { onError(); }
     }
 
+    /// bytes disassembled after an address when the function can't be disassembled as a whole (#652)
+    enum DISASSEMBLY_BYTES_AFTER = 0x200;
+    /// the largest offset in a function taken to find its start (#652)
+    enum DISASSEMBLY_MAX_OFFSET = 0x10000;
+
+    /**
+        `-data-disassemble` (#652): the whole function at the address, in address order with its source lines (`-a`,
+        mode 4). Where that fails (lldb-mi has no `-a`; GDB in code without a symbol, or before 7.11 without mode
+        4) the code after the address (`-s`/`-e`, mode 1: lldb-mi's mode 4 has no source lines), then the same from
+        the function's start if the first instruction tells its offset in the function.
+    */
+    void requestDisassembly(ulong address) {
+        submitRequest(new DisassembleRequest(address, DisassembleRequest.Step.wholeFunction, 0, null));
+    }
+
+    class DisassembleRequest : GDBRequest {
+        enum Step { wholeFunction, after, fromStart }
+        private ulong _address;
+        private Step _step;
+        /// the code after the address, sent if disassembling from the function's start fails
+        private DisassemblyLine[] _after;
+        this(ulong address, Step step, ulong start, DisassemblyLine[] after) {
+            import std.format : format;
+            _address = address;
+            _step = step;
+            _after = after;
+            if (step == Step.wholeFunction)
+                command = format("-data-disassemble -a 0x%x -- 4", address);
+            else
+                command = format("-data-disassemble -s 0x%x -e 0x%x -- 1", start, address + DISASSEMBLY_BYTES_AFTER);
+        }
+        override void onResult() {
+            DisassemblyLine[] lines = parseDisassembly(params ? params["asm_insns"] : null);
+            if (_step == Step.after) {
+                foreach (ref l; lines) {
+                    if (l.isSource)
+                        continue;
+                    // the first instruction: at the address, unless the debugger moved the start
+                    if (l.address == _address && l.offset > 0 && l.offset <= DISASSEMBLY_MAX_OFFSET
+                            && l.offset <= _address) {
+                        submitRequest(new DisassembleRequest(_address, Step.fromStart, _address - l.offset, lines));
+                        return;
+                    }
+                    break;
+                }
+            }
+            _callback.onDisassembly(_address, lines, null);
+        }
+        override void onError() {
+            if (_step == Step.wholeFunction) {
+                submitRequest(new DisassembleRequest(_address, Step.after, _address, null));
+                return;
+            }
+            if (_step == Step.fromStart) {
+                _callback.onDisassembly(_address, _after, null);
+                return;
+            }
+            string msg = params ? params.getString("msg") : null;
+            _callback.onDisassembly(_address, null, msg.length ? msg : "-data-disassemble failed");
+        }
+        override void onOtherResult() { onError(); }
+    }
+
     /// reads the full values of variables with `-data-evaluate-expression`, one after another (the GDB requests of
     /// the next stop don't wait for the values of this one), then sends them (#641)
     void requestVariableValues(ulong threadId, int frame, ulong generation, string[] ids) {
@@ -1893,6 +1956,74 @@ string appendThreadParam(string src, ulong threadId) {
     return src ~= " --thread " ~ to!string(threadId);
 }
 
+// disassembly (#652): the whole function (GDB), else the code after the address (lldb-mi, code without a symbol),
+// then from the function's start when the first instruction's offset is known; the error of the last step if
+// nothing can be disassembled (mago-mi)
+unittest {
+    static class Recorder : DebuggerCallback {
+        string[] results;
+        void onProgramExecutionStatus(ProgramExecution process, ExecutionStatus status, int exitCode) {}
+        void onDebuggerMessage(string msg) {}
+        void onProgramLoaded(bool successful, bool debugInfoLoaded) {}
+        void onDebugState(DebuggingState state, StateChangeReason reason, DebugFrame location, Breakpoint bp) {}
+        void onResponse(ResponseCode code, string msg) {}
+        void onDebugContextInfo(DebugThreadList info, ulong threadId, int frame) {}
+        void onVariableChildren(ulong generation, string id, DebugVariable[] children) {}
+        void onVariableInfo(ulong generation, DebugVariable[] variables) {}
+        void onWatchValues(ulong generation, DebugVariable[] values) {}
+        void onVariableValues(ulong generation, string[] ids, string[] values) {}
+        void onVariableAssigned(ulong generation, string id, bool success, string message) {}
+        void onBreakpointStates(BreakpointState[] states) {}
+        void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {
+            import std.format : format;
+            string s = format("%x", address);
+            foreach (l; lines)
+                s ~= l.isSource ? format(" L%d", l.line) : format(" %x", l.address);
+            results ~= s ~ (error is null ? "" : " error " ~ error);
+        }
+    }
+    auto gdb = new GDBInterface();
+    auto recorder = new Recorder;
+    gdb.setDebuggerCallback(recorder);
+    GDBRequest pending(size_t i) { return gdb._requests._pendingRequests[i]; }
+
+    // GDB: the function
+    gdb.requestDisassembly(0x1008);
+    assert(pending(0).command == "-data-disassemble -a 0x1008 -- 4");
+    pending(0).params = parseMI(`asm_insns=[src_and_asm_line={line="3",fullname="/a.d",line_asm_insn=[`
+        ~ `{address="0x1000",offset="0",inst="push"},{address="0x1008",offset="8",inst="nop"}]}]`);
+    pending(0).onResult();
+    assert(recorder.results == ["1008 L3 1000 1008"]);
+
+    // lldb-mi: no -a; the code after the address, then from the function's start
+    recorder.results = null;
+    gdb.requestDisassembly(0x1008);
+    pending(1).params = parseMI(`msg="Mandatory args not found: s, e"`);
+    pending(1).onError();
+    assert(pending(2).command == "-data-disassemble -s 0x1008 -e 0x1208 -- 1");
+    pending(2).params = parseMI(`asm_insns=[src_and_asm_line={line="3",fullname="/a.d",line_asm_insn=[`
+        ~ `{address="0x1008",offset="8",inst="nop"}]}]`);
+    pending(2).onResult();
+    assert(recorder.results.length == 0 && pending(3).command == "-data-disassemble -s 0x1000 -e 0x1208 -- 1");
+    pending(3).onError(); // the start can't be disassembled: the code after the address
+    assert(recorder.results == ["1008 L3 1008"]);
+
+    // code without a symbol: no offset, no third step; nothing at all: the error
+    recorder.results = null;
+    gdb.requestDisassembly(0x2000);
+    pending(4).onError();
+    pending(5).params = parseMI(`asm_insns=[{address="0x2000",inst="ret"}]`);
+    pending(5).onResult();
+    assert(recorder.results == ["2000 2000"] && gdb._requests._pendingRequests.length == 6);
+    recorder.results = null;
+    gdb.requestDisassembly(0x2000);
+    pending(6).params = parseMI(`msg="Undefined MI command: data-disassemble"`);
+    pending(6).onError();
+    pending(7).params = parseMI(`msg="Undefined MI command: data-disassemble"`);
+    pending(7).onError();
+    assert(recorder.results == ["2000 error Undefined MI command: data-disassemble"]);
+}
+
 // stepping by instruction (#652): the MI commands, for the thread when one is given
 unittest {
     auto gdb = new GDBInterface();
@@ -1921,6 +2052,7 @@ unittest {
         void onWatchValues(ulong generation, DebugVariable[] values) {}
         void onVariableValues(ulong generation, string[] ids, string[] values) {}
         void onBreakpointStates(BreakpointState[] states) {}
+        void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
         void onVariableAssigned(ulong generation, string id, bool success, string message) {
             results ~= to!string(generation) ~ " " ~ id ~ " " ~ to!string(success) ~ " " ~ (message is null ? "null" : message);
         }
@@ -1962,6 +2094,7 @@ unittest {
         void onWatchValues(ulong generation, DebugVariable[] values) {}
         void onVariableAssigned(ulong generation, string id, bool success, string message) {}
         void onBreakpointStates(BreakpointState[] states) {}
+        void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
         void onVariableValues(ulong generation, string[] ids, string[] values) {
             valueReplies++;
             valueIds = ids;
@@ -2051,6 +2184,7 @@ unittest {
         void onVariableValues(ulong generation, string[] ids, string[] values) {}
         void onVariableAssigned(ulong generation, string id, bool success, string message) {}
         void onBreakpointStates(BreakpointState[] states) { this.states = states; reports++; }
+        void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
     }
     Breakpoint bp(int line, string condition = null, bool enabled = true) {
         auto b = new Breakpoint();
