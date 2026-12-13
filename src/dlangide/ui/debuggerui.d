@@ -422,13 +422,6 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
                     stepInstruction(false);
                 }
                 return true;
-            case IDEActions.DebugRestart:
-                _currentThreadId = 0;
-                _instructionStep = false;
-                if (_watchPanel)
-                    _watchPanel.resetStops(); // the values of the old run aren't compared with the new one
-                _debugger.execRestart();
-                return true;
             default:
                 return false;
         }
@@ -456,7 +449,7 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
                 else
                     a.state = ACTION_STATE_DISABLE;
                 return true;
-            case IDEActions.DebugRestart:
+            case IDEActions.DebugRestart: // a new session, started by the IDE frame (#728)
                 a.state = ACTION_STATE_ENABLED;
                 return true;
             default:

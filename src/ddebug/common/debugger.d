@@ -315,8 +315,6 @@ interface Debugger : ProgramExecution {
     void execStepInstruction(ulong threadId);
     /// step one machine instruction, over calls (#652)
     void execNextInstruction(ulong threadId);
-    /// restart
-    void execRestart();
 
     /// update list of breakpoints
     void setBreakpoints(Breakpoint[] bp);
@@ -559,10 +557,6 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     /// step one machine instruction, over calls (#652)
     void execNextInstruction(ulong threadId) {
         _debugger.postRequest(delegate() { _debugger.execNextInstruction(threadId); });
-    }
-    /// restart
-    void execRestart() {
-        _debugger.postRequest(delegate() { _debugger.execRestart(); });
     }
     /// request stack trace and local vars for thread and frame
     void requestDebugContextInfo(ulong threadId, int frame) {

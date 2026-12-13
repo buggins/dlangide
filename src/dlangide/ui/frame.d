@@ -135,6 +135,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /// stop current program execution
     void stopExecution() {
+        cancelRestart(); // another program starts, or the window closes (#728)
         if (_execution) {
             _logPanel.logLine(trMsg("MSG_STOPPING_PROGRAM"));
             Log.d("Stopping execution");
@@ -263,9 +264,87 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         if (current)
             showExecutionEnded(status);
         requestActionsUpdate(); // Stop disabled, Run and Debug enabled again (#647)
+        if (_restartAfter && process is _restartAfter) {
+            // Restart (#728): the stopped session has ended
+            _restartAfter = null;
+            _restartWaits = 0;
+            if (tryStartRestart())
+                _restartTimer = setTimer(RESTART_WAIT_INTERVAL);
+        }
+    }
+
+    /**
+        Restart (#728): starts the new session for the project to restart once the stopped program no longer holds
+        its executable (on Windows the OS ends it after its debugger, asynchronously), or after `RESTART_MAX_WAITS`
+        checks: the build reports the executable in use then. Dropped if another program or a build started
+        meanwhile, or the project is no longer in the workspace. Returns true to check again.
+    */
+    private bool tryStartRestart() {
+        import std.file : exists, isFile;
+        Project project = _restartProject;
+        if (!project)
+            return false;
+        project = currentWorkspace ? currentWorkspace.findProjectInWorkspace(project) : null;
+        if (!project || isExecutionActive || _currentBackgroundOperation) {
+            Log.d("Restart skipped: another program or a build started, or the workspace changed");
+            _restartProject = null;
+            return false;
+        }
+        string exe = project.executableFileName;
+        if (exe.length && exe.exists && exe.isFile && !canWrite(exe) && _restartWaits++ < RESTART_MAX_WAITS)
+            return true;
+        _restartProject = null;
+        buildAndDebugProject(project);
+        return false;
+    }
+
+    override bool onTimer(ulong timerId) {
+        if (timerId == _restartTimer) {
+            if (tryStartRestart())
+                return true;
+            _restartTimer = 0;
+            return false;
+        }
+        return super.onTimer(timerId);
+    }
+
+    /// drops a pending restart (#728): another program started, the workspace changed, the window closes
+    private void cancelRestart() {
+        _restartAfter = null;
+        _restartProject = null;
+        if (_restartTimer) {
+            cancelTimer(_restartTimer);
+            _restartTimer = 0;
+        }
     }
 
     DebuggerUIHandler _debugHandler;
+    /// the project of the current debug session (#728)
+    private Project _debugProject;
+    /// Restart (#728): the stopped session whose end starts the new one, null if none; the project to debug again
+    private ProgramExecution _restartAfter;
+    private Project _restartProject;
+    /// Restart (#728): the timer of the checks for the executable, 0 if none; the checks done
+    private ulong _restartTimer;
+    private int _restartWaits;
+    enum RESTART_WAIT_INTERVAL = 100;
+    enum RESTART_MAX_WAITS = 30;
+
+    /**
+        Debug > Restart (#728): stops the debug session and starts a new one as Debug > Start debugging does
+        (build, then debug the same project) once the stopped one has ended and its program no longer holds the
+        executable, which the build would refuse to overwrite on Windows (`tryStartRestart()`).
+    */
+    void restartDebugging() {
+        if (!_debugHandler || !_execution)
+            return;
+        ProgramExecution stopped = _execution;
+        Project project = _debugProject;
+        stopExecution();
+        _restartAfter = stopped;
+        _restartProject = project;
+    }
+
     protected void debugProject(Project project) {
         import std.file;
         stopExecution();
@@ -289,6 +368,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         debuggerProxy.setDebuggerExecutable(debuggerExecutable);
         setExecutableParameters(debuggerProxy, project, executableFileName);
         _execution = debuggerProxy;
+        _debugProject = project;
         _debugHandler = new DebuggerUIHandler(this, debuggerProxy);
         _debugHandler.onBreakpointListUpdated(currentWorkspace.getBreakpoints());
         _debugHandler.setWatchExpressions(currentWorkspace.watchExpressions);
@@ -1104,11 +1184,16 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             case IDEActions.DebugStepIntoInstruction:
             case IDEActions.DebugStepOverInstruction:
             case IDEActions.DebugShowDisassembly:
-            case IDEActions.DebugRestart:
                 if (_debugHandler)
                     return _debugHandler.handleActionStateRequest(a);
                 else
                     a.state = ACTION_STATE_DISABLE;
+                return true;
+            case IDEActions.DebugRestart:
+                // not while a build runs (#728): the new session would be skipped, as Start debugging is disabled
+                if (_debugHandler && !_currentBackgroundOperation)
+                    return _debugHandler.handleActionStateRequest(a);
+                a.state = ACTION_STATE_DISABLE;
                 return true;
             case IDEActions.DebugAddWatch:
                 // the editor's expression at the caret (#650)
@@ -1346,9 +1431,11 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 case IDEActions.DebugStepIntoInstruction:
                 case IDEActions.DebugStepOverInstruction:
                 case IDEActions.DebugShowDisassembly:
-                case IDEActions.DebugRestart:
                     if (_debugHandler)
                         return _debugHandler.handleAction(a);
+                    return true;
+                case IDEActions.DebugRestart:
+                    restartDebugging();
                     return true;
                 case IDEActions.DebugContinue:
                     if (_debugHandler)
@@ -2316,6 +2403,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         // saved again: closing the editors put back the breakpoints and bookmarks of discarded changes (#708)
         if (old && old !is ws)
             old.save();
+        cancelRestart(); // its project is the old workspace's (#728)
         currentWorkspace = ws;
         _wsPanel.workspace = ws;
         updateBreakpointsPanel();
