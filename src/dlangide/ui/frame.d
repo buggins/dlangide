@@ -1060,13 +1060,19 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /// override it
     override protected void updateShortcuts() {
+        const(Action)[] actions;
+        actions ~= STD_IDE_ACTIONS;
+        actions ~= STD_EDITOR_ACTIONS;
+        // the file is written once: old defaults dropped, later actions added before it is applied (#731)
+        bool updated = shortcutSettings.loaded && updateShortcutSettings(shortcutSettings.setting, actions);
         if (applyShortcutsSettings()) {
             Log.d("Shortcut actions loaded");
+            if (updated) {
+                Log.i("Shortcut settings updated: old defaults dropped, new actions added");
+                shortcutSettings.save();
+            }
         } else {
             Log.d("Saving default shortcuts");
-            const(Action)[] actions;
-            actions ~= STD_IDE_ACTIONS;
-            actions ~= STD_EDITOR_ACTIONS;
             saveShortcutsSettings(actions);
         }
     }
