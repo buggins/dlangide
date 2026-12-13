@@ -1476,6 +1476,104 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         override void onOtherResult() { onError(); }
     }
 
+    /// the register names by number, read once (#735); empty for numbers without a register
+    private string[] _registerNames;
+    /// `generalRegisters(_registerNames)`
+    private bool[] _generalRegisters;
+    /// the debugger has no register commands (mago-mi): its error, sent for each request without asking again
+    private string _registersError;
+
+    /**
+        Reads the registers of a frame (#735) with `-data-list-register-values` (GDB and lldb-mi) in hex: the general
+        ones by number, or all of them. The names are read first, once (`-data-list-register-names`); if the debugger
+        doesn't know that command, each request gets its error at once. lldb-mi reads the selected frame and ignores
+        `--thread`/`--frame`: the thread and frame are selected first.
+    */
+    void requestRegisters(ulong threadId, int frame, ulong token, bool all) {
+        if (_registersError !is null)
+            _callback.onRegisters(token, null, false, _registersError);
+        else if (!_registerNames.length)
+            submitRequest(new RegisterNamesRequest(threadId, frame, token, all));
+        else
+            submitRegisterValues(threadId, frame, token, all);
+    }
+
+    private void submitRegisterValues(ulong threadId, int frame, ulong token, bool all) {
+        if (isLldbDebugger) {
+            // each on its own (not chained): the values are answered also if a selection fails
+            submitRequest(new GDBRequest("-thread-select " ~ to!string(threadId)));
+            submitRequest(new GDBRequest("-stack-select-frame " ~ to!string(frame)));
+        }
+        submitRequest(new RegisterValuesRequest(threadId, frame, token, all));
+    }
+
+    /// true if the target has registers that aren't general
+    private bool hasOtherRegisters() {
+        foreach (i, n; _registerNames)
+            if (n.length && !_generalRegisters[i])
+                return true;
+        return false;
+    }
+
+    class RegisterNamesRequest : GDBRequest {
+        private ulong _threadId, _token;
+        private int _frame;
+        private bool _all;
+        this(ulong threadId, int frame, ulong token, bool all) {
+            _threadId = threadId;
+            _frame = frame;
+            _token = token;
+            _all = all;
+            command = "-data-list-register-names";
+        }
+        override void onResult() {
+            string[] names = parseRegisterNames(params ? params["register-names"] : null);
+            bool any;
+            foreach (n; names)
+                any = any || n.length;
+            if (!any) {
+                _registersError = "-data-list-register-names: no registers";
+                _callback.onRegisters(_token, null, false, _registersError);
+                return;
+            }
+            _registerNames = names;
+            _generalRegisters = generalRegisters(names);
+            submitRegisterValues(_threadId, _frame, _token, _all);
+        }
+        override void onError() {
+            string msg = params ? params.getString("msg") : null;
+            if (!msg.length)
+                msg = "-data-list-register-names failed";
+            // GDB and mago-mi: code="undefined-command"; another error may not come again: asked again next time
+            if (params && params.getString("code") == "undefined-command")
+                _registersError = msg;
+            _callback.onRegisters(_token, null, false, msg);
+        }
+        override void onOtherResult() { onError(); }
+    }
+
+    class RegisterValuesRequest : GDBRequest {
+        private ulong _token;
+        this(ulong threadId, int frame, ulong token, bool all) {
+            import std.conv : to;
+            _token = token;
+            command = "-data-list-register-values" ~ threadFrameParams(threadId, frame) ~ " --skip-unavailable x";
+            if (!all)
+                foreach (i, general; _generalRegisters)
+                    if (general)
+                        command ~= " " ~ to!string(i);
+        }
+        override void onResult() {
+            _callback.onRegisters(_token, parseRegisterValues(params ? params["register-values"] : null,
+                _registerNames, _generalRegisters), hasOtherRegisters(), null);
+        }
+        override void onError() {
+            string msg = params ? params.getString("msg") : null;
+            _callback.onRegisters(_token, null, hasOtherRegisters(), msg.length ? msg : "-data-list-register-values failed");
+        }
+        override void onOtherResult() { onError(); }
+    }
+
     /// reads the full values of variables with `-data-evaluate-expression`, one after another (the GDB requests of
     /// the next stop don't wait for the values of this one), then sends them (#641)
     void requestVariableValues(ulong threadId, int frame, ulong generation, string[] ids) {
@@ -2081,6 +2179,112 @@ string appendThreadParam(string src, ulong threadId) {
     return src ~= " --thread " ~ to!string(threadId);
 }
 
+// registers (#735): the names once, then the general registers by number, or all; a debugger without the register
+// commands (mago-mi): its error, at once for later requests
+unittest {
+    static class Recorder : DebuggerCallback {
+        string[] results;
+        void onProgramExecutionStatus(ProgramExecution process, ExecutionStatus status, int exitCode) {}
+        void onDebuggerMessage(string msg) {}
+        void onProgramLoaded(bool successful, bool debugInfoLoaded) {}
+        void onDebugState(DebuggingState state, StateChangeReason reason, DebugFrame location, Breakpoint bp) {}
+        void onResponse(ResponseCode code, string msg) {}
+        void onDebugContextInfo(DebugThreadList info, ulong threadId, int frame) {}
+        void onVariableChildren(ulong generation, string id, DebugVariable[] children) {}
+        void onVariableInfo(ulong generation, DebugVariable[] variables) {}
+        void onWatchValues(ulong generation, DebugVariable[] values) {}
+        void onVariableValues(ulong generation, string[] ids, string[] values) {}
+        void onVariableAssigned(ulong generation, string id, bool success, string message) {}
+        void onBreakpointStates(BreakpointState[] states) {}
+        void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
+        void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {
+            import std.format : format;
+            string s = format("%d", token);
+            foreach (r; registers)
+                s ~= format(" %d:%s=%s%s", r.number, r.name, r.value, r.general ? "" : "*");
+            results ~= s ~ (hasOthers ? " others" : "") ~ (error is null ? "" : " error " ~ error);
+        }
+    }
+    auto gdb = new GDBInterface();
+    auto recorder = new Recorder;
+    gdb.setDebuggerCallback(recorder);
+    GDBRequest pending(size_t i) { return gdb._requests._pendingRequests[i]; }
+
+    // the first request reads the names, then the general registers (GDB, x86-64: as GDB 15 lists them)
+    gdb.requestRegisters(1, 0, 7, false);
+    assert(pending(0).command == "-data-list-register-names");
+    pending(0).params = parseMI(`register-names=["rax","rbx","rip","eflags","st0","xmm0","","eax"]`);
+    pending(0).onResult();
+    assert(recorder.results.length == 0
+        && pending(1).command == "-data-list-register-values --thread 1 --frame 0 --skip-unavailable x 0 1 2 3");
+    pending(1).params = parseMI(`register-values=[{number="0",value="0x1"},{number="1",value="0x7ff0"},`
+        ~ `{number="2",value="0x5555555688e8"},{number="3",value="0x202"}]`);
+    pending(1).onResult();
+    assert(recorder.results == ["7 0:rax=0x1 1:rbx=0x7ff0 2:rip=0x5555555688e8 3:eflags=0x202 others"]);
+
+    // all of them, in another frame; a number without a name is left out
+    recorder.results = null;
+    gdb.requestRegisters(2, 1, 8, true);
+    assert(pending(2).command == "-data-list-register-values --thread 2 --frame 1 --skip-unavailable x");
+    pending(2).params = parseMI(`register-values=[{number="0",value="0x2"},{number="5",value="{v4_float = {0x0, 0x0}}"},`
+        ~ `{number="6",value="0x0"},{number="7",value="0x2"}]`);
+    pending(2).onResult();
+    assert(recorder.results == ["8 0:rax=0x2 5:xmm0={v4_float = {0x0, 0x0}}* 7:eax=0x2* others"]);
+
+    // a failed read: the error, the names stay
+    recorder.results = null;
+    gdb.requestRegisters(1, 9, 9, false);
+    pending(3).params = parseMI(`msg="No frame at level 9."`);
+    pending(3).onError();
+    assert(recorder.results == ["9 others error No frame at level 9."]);
+    gdb.requestRegisters(1, 0, 10, false);
+    assert(pending(4).command == "-data-list-register-values --thread 1 --frame 0 --skip-unavailable x 0 1 2 3");
+
+    // a names request that fails otherwise: asked again
+    auto other = new GDBInterface();
+    other.setDebuggerCallback(recorder);
+    recorder.results = null;
+    other.requestRegisters(1, 0, 1, false);
+    other._requests._pendingRequests[0].params = parseMI(`msg="Thread 1 is running"`);
+    other._requests._pendingRequests[0].onError();
+    other.requestRegisters(1, 0, 2, false);
+    assert(recorder.results == ["1 error Thread 1 is running"]
+        && other._requests._pendingRequests[1].command == "-data-list-register-names");
+
+    // lldb-mi reads the selected frame: the thread and frame are selected first
+    auto lldb = new GDBInterface();
+    lldb.setDebuggerCallback(recorder);
+    lldb.setDebuggerExecutable("/usr/bin/lldb-mi");
+    lldb.requestRegisters(2, 1, 1, true);
+    lldb._requests._pendingRequests[0].params = parseMI(`register-names=["rax","rflags","xmm0"]`);
+    lldb._requests._pendingRequests[0].onResult();
+    string[] lldbCommands;
+    foreach (r; lldb._requests._pendingRequests[1 .. $])
+        lldbCommands ~= r.command;
+    assert(lldbCommands == ["-thread-select 2", "-stack-select-frame 1",
+        "-data-list-register-values --thread 2 --frame 1 --skip-unavailable x"]);
+
+    // mago-mi: no register commands (it echoes the command line, with the token); asked once
+    auto mago = new GDBInterface();
+    mago.setDebuggerCallback(recorder);
+    recorder.results = null;
+    mago.requestRegisters(1, 0, 1, false);
+    mago._requests._pendingRequests[0].params = parseMI(`msg="Undefined MI command: 29-data-list-register-names",code="undefined-command"`);
+    mago._requests._pendingRequests[0].onError();
+    mago.requestRegisters(1, 0, 2, true);
+    assert(recorder.results == ["1 error Undefined MI command: 29-data-list-register-names",
+        "2 error Undefined MI command: 29-data-list-register-names"]);
+    assert(mago._requests._pendingRequests.length == 1);
+    // no names at all: the same
+    auto none = new GDBInterface();
+    none.setDebuggerCallback(recorder);
+    recorder.results = null;
+    none.requestRegisters(1, 0, 3, false);
+    none._requests._pendingRequests[0].params = parseMI(`register-names=[]`);
+    none._requests._pendingRequests[0].onResult();
+    assert(recorder.results == ["3 error -data-list-register-names: no registers"]);
+}
+
 // disassembly (#652): the whole function (GDB), else the code after the address (lldb-mi, code without a symbol),
 // then from the function's start when the first instruction's offset is known; the error of the last step if
 // nothing can be disassembled (mago-mi)
@@ -2106,6 +2310,7 @@ unittest {
                 s ~= l.isSource ? format(" L%d", l.line) : format(" %x", l.address);
             results ~= s ~ (error is null ? "" : " error " ~ error);
         }
+        void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
     }
     auto gdb = new GDBInterface();
     auto recorder = new Recorder;
@@ -2178,6 +2383,7 @@ unittest {
         void onVariableValues(ulong generation, string[] ids, string[] values) {}
         void onBreakpointStates(BreakpointState[] states) {}
         void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
+        void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onVariableAssigned(ulong generation, string id, bool success, string message) {
             results ~= to!string(generation) ~ " " ~ id ~ " " ~ to!string(success) ~ " " ~ (message is null ? "null" : message);
         }
@@ -2220,6 +2426,7 @@ unittest {
         void onVariableAssigned(ulong generation, string id, bool success, string message) {}
         void onBreakpointStates(BreakpointState[] states) {}
         void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
+        void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onVariableValues(ulong generation, string[] ids, string[] values) {
             valueReplies++;
             valueIds = ids;
@@ -2310,6 +2517,7 @@ unittest {
         void onVariableAssigned(ulong generation, string id, bool success, string message) {}
         void onBreakpointStates(BreakpointState[] states) { this.states = states; reports++; }
         void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
+        void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
     }
     Breakpoint bp(int line, string condition = null, bool enabled = true) {
         auto b = new Breakpoint();
@@ -2442,6 +2650,7 @@ unittest {
         void onVariableAssigned(ulong generation, string id, bool success, string message) {}
         void onBreakpointStates(BreakpointState[] states) {}
         void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
+        void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
     }
     auto gdb = new GDBInterface();
     auto recorder = new Recorder;
@@ -2506,6 +2715,7 @@ unittest {
         void onVariableAssigned(ulong generation, string id, bool success, string message) {}
         void onBreakpointStates(BreakpointState[] states) {}
         void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
+        void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
     }
     enum frame = `frame={addr="0x00005555555686f0",func="D main",args=[],file="source/app.d",`
         ~ `fullname="/src/source/app.d",line="12",arch="i386:x86-64"}`;

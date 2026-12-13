@@ -818,6 +818,187 @@ unittest {
     assert(r.start(2, "q") && r.start(2, "p")); // a new generation: the old ones won't be answered
 }
 
+/// the id of the row of the registers that aren't general (#735): not a register name
+enum OTHER_REGISTERS_ID = "\nother";
+/// the id of the row with the error when the registers can't be read
+enum REGISTERS_ERROR_ID = "\nerror";
+
+/**
+    Updates the children of `parent` to `registers` in place (#735), followed by `last` if not null: items are kept
+    by register name (their selection stays), added, removed (destroyed) or reordered as needed. Values that differ
+    from `previousValues` (by name) are marked with `GridCellFlag.Changed`.
+*/
+void updateRegisterItems(TreeItem parent, const DebugRegister[] registers, const dstring[string] previousValues,
+        TreeItem last = null) {
+    TreeItem[string] existing;
+    for (int i = 0; i < parent.childCount; i++)
+        existing[parent.child(i).id] = parent.child(i);
+    TreeItem[] items;
+    bool sameOrder = parent.childCount >= registers.length;
+    foreach (i, r; registers) {
+        TreeItem* p = r.name in existing;
+        TreeGridItem item = p ? cast(TreeGridItem)*p : null;
+        if (item)
+            existing.remove(r.name);
+        else
+            item = new TreeGridItem(r.name, toUTF32(r.name));
+        dstring value = toUTF32(r.value);
+        item.cells = [TreeGridCell(""d), TreeGridCell(value, isChangedValue(previousValues, r.name, value)
+            ? GridCellFlag.Changed : 0)];
+        if (sameOrder && parent.child(cast(int)i) !is item)
+            sameOrder = false;
+        items ~= item;
+    }
+    if (last) {
+        existing.remove(last.id);
+        if (sameOrder && (parent.childCount != registers.length + 1 || parent.child(cast(int)registers.length) !is last))
+            sameOrder = false;
+        items ~= last;
+    } else if (sameOrder && parent.childCount != registers.length) {
+        sameOrder = false;
+    }
+    if (!sameOrder) {
+        if (TreeItems root = parent.root)
+            if (root.selectedItem && root.selectedItem !is parent && parent.isAncestorOf(root.selectedItem))
+                root.selectItem(null);
+        while (parent.childCount)
+            parent.removeChild(0);
+        foreach (item; items)
+            parent.addChild(item);
+    }
+    foreach (id, item; existing)
+        destroy(item);
+}
+
+/**
+    The registers of the frame shown (#735): Register (the tree), Value. The general registers are listed first;
+    the others are the children of the last row, read only while it is expanded (a target has hundreds of them,
+    vector registers with long values).
+*/
+class RegistersWindow : TreeGridWidget {
+    /// called to read the registers of the frame shown: the general ones, or all of them with `all`; false if they
+    /// can't be read now (the program runs)
+    bool delegate(bool all) registersRequested;
+    /// the other registers' row is expanded (by the user): all registers are read
+    protected bool _othersExpanded;
+    protected bool _updating;
+    /// where the registers shown are from (thread, function, stack depth), as for variables (#638)
+    protected string _place;
+    /// the values received at the current stop, by place and name
+    protected dstring[string][string] _stopValues;
+    /// the values received at the previous stop, by place and name: the values that differ are marked
+    protected dstring[string][string] _previousValues;
+
+    this(string ID = null) {
+        super(ID);
+        cols = 2;
+        treeColumn = 0;
+        layoutHeight = FILL_PARENT;
+        layoutWidth = FILL_PARENT;
+        setColTitle(0, UIString.fromId("WATCH_COL_REGISTER"c));
+        setColTitle(1, UIString.fromId("WATCH_COL_VALUE"c));
+        childrenNeeded = delegate(TreeItems source, TreeItem item) {
+            // a placeholder until they are received; none if nothing was requested (read at the next stop)
+            if (registersRequested && registersRequested(true))
+                item.addChild(new TreeGridItem(item.id ~ LOADING_ITEM_ID_SUFFIX, "..."d));
+        };
+        expandedChange = delegate(TreeItems source, TreeItem item) {
+            if (!_updating && item.id == OTHER_REGISTERS_ID)
+                _othersExpanded = item.expanded;
+        };
+    }
+
+    /// all registers are needed: the other registers' row is expanded
+    @property bool wantsAll() { return _othersExpanded; }
+
+    /// the program stopped again: the values received since the previous stop are the ones the values of this stop
+    /// are compared with (#638)
+    void newStop() {
+        _previousValues = _stopValues;
+        _stopValues = null;
+        clearChangedMarks(items);
+    }
+
+    /// the program is started again: nothing to compare its first stop with
+    void resetStops() {
+        newStop();
+        _previousValues = null;
+    }
+
+    /**
+        Shows the registers read at `place` (null if not known), or the error if they couldn't be read. The other
+        registers' row is shown if `hasOthers`; it gets its children if `registers` has them (all were read), else
+        it is collapsed and lazy.
+    */
+    void setRegisters(const DebugRegister[] registers, bool hasOthers, string error, string place) {
+        _updating = true;
+        scope(exit) _updating = false;
+        _place = place;
+        if (error !is null && !registers.length) {
+            items.clear();
+            auto item = new TreeGridItem(REGISTERS_ERROR_ID,
+                UIString.fromId("WATCH_REGISTERS_NOT_AVAILABLE"c).value ~ ": "d ~ toUTF32(error));
+            item.cells = [TreeGridCell(""d), TreeGridCell(""d)];
+            items.addChild(item);
+            requestLayout();
+            return;
+        }
+        const(dstring[string])* previousPtr = place !is null ? place in _previousValues : null;
+        const(dstring[string]) previous = previousPtr ? *previousPtr : null;
+        if (place !is null) {
+            dstring[string] values;
+            foreach (r; registers)
+                values[r.name] = toUTF32(r.value);
+            _stopValues[place] = values;
+        }
+        const(DebugRegister)[] general, others;
+        foreach (ref r; registers)
+            if (r.general)
+                general ~= r;
+            else
+                others ~= r;
+        auto otherItem = cast(TreeGridItem)findChild(OTHER_REGISTERS_ID);
+        if (hasOthers && !otherItem) {
+            otherItem = new TreeGridItem(OTHER_REGISTERS_ID, UIString.fromId("WATCH_REGISTERS_OTHER"c).value);
+            otherItem.cells = [TreeGridCell(""d), TreeGridCell(""d)];
+        }
+        // the general registers, then the other registers' row (removed and destroyed without others), no error row
+        updateRegisterItems(items, general, previous, hasOthers ? otherItem : null);
+        if (hasOthers) {
+            if (others.length) {
+                otherItem.lazyChildren = false;
+                updateRegisterItems(otherItem, others, previous);
+                // a new row starts expanded: collapsed if the user collapsed it meanwhile (expanded, it was expanded
+                // when all registers were requested)
+                if (!_othersExpanded)
+                    otherItem.collapse();
+            } else {
+                otherItem.lazyChildren = true; // drops the values of an older stop; read again when expanded
+                _othersExpanded = false; // collapsed: as shown (all were read, but none was available)
+            }
+        }
+        requestLayout();
+    }
+
+    override void layout(Rect rc) {
+        if (visibility == Visibility.Gone)
+            return;
+        super.layout(rc);
+        // the tree column is as wide as its rows; Value takes the rest (vector registers' values are long)
+        int rest = clientRect.width - colWidth(0);
+        int minWidth = scaledPixels(100);
+        setColWidth(1, rest < minWidth ? minWidth : rest);
+        super.layout(_pos);
+    }
+
+    private TreeItem findChild(string id) {
+        for (int i = 0; i < items.childCount; i++)
+            if (items.child(i).id == id)
+                return items.child(i);
+        return null;
+    }
+}
+
 class WatchPanel : DockWindow {
 
     this(string id) {
@@ -830,6 +1011,20 @@ class WatchPanel : DockWindow {
     protected VariablesWindow _locals;
     protected VariablesWindow _autos;
     protected WatchExpressionsWindow _watches;
+    protected RegistersWindow _registers;
+
+    /// called to read the registers of a frame (#735); answered with `onRegisters()` with the same token
+    void delegate(ulong threadId, int frame, ulong token, bool all) registersRequested;
+    /// the program is paused: registers can be read
+    protected bool _paused;
+    /// counts the contexts shown (stops, frames selected): the registers shown are from `_registersContext`
+    protected ulong _context;
+    /// the context of the registers requested last, or shown; 0: none
+    protected ulong _registersContext;
+    /// the token of the register request whose reply is shown; older replies are ignored
+    protected ulong _registersToken;
+    /// where the frame shown is from (as for variables, #638)
+    protected string _place;
 
     /// called after the user changed the watch expressions, with the new list (#650)
     void delegate(string[] expressions) watchExpressionsChanged;
@@ -873,7 +1068,15 @@ class WatchPanel : DockWindow {
         _tabs.addTab(_locals, UIString.fromId("WATCH_TAB_LOCALS"c));
         _tabs.addTab(_autos, UIString.fromId("WATCH_TAB_AUTOS"c));
         _tabs.addTab(_watches, UIString.fromId("WATCH_TAB_WATCH"c));
+        _registers = new RegistersWindow("watchRegisters");
+        _registers.registersRequested = delegate(bool all) { return requestRegisters(all); };
+        _tabs.addTab(_registers, UIString.fromId("WATCH_TAB_REGISTERS"c));
         _tabs.selectTab("watchAutos");
+        // read when the tab is shown (#735): not at each stop while another tab is in front
+        _tabs.tabChanged = delegate(string newActiveTabId, string previousTabId) {
+            if (newActiveTabId == _registers.id && _registersContext != _context)
+                requestRegisters(_registers.wantsAll);
+        };
 
         return _tabs;
     }
@@ -931,6 +1134,33 @@ class WatchPanel : DockWindow {
         _locals.setFrame(_frame, place);
         _autos.setFrame(_frame, place);
         _watches.setFrame(_frame, place);
+        _place = place;
+        _context++;
+        if (registersShown)
+            requestRegisters(_registers.wantsAll);
+    }
+
+    /// the Registers tab is in front (#735)
+    @property bool registersShown() {
+        return _tabs && _registers && _tabs.selectedTabId == _registers.id;
+    }
+
+    /// reads the registers of the frame shown (#735), while paused; false if not requested
+    protected bool requestRegisters(bool all) {
+        if (!_paused || !_frame || !registersRequested)
+            return false;
+        _registersContext = _context;
+        registersRequested(_currentThreadId, _currentFrame, ++_registersToken, all);
+        return true;
+    }
+
+    /// the registers requested last (#735)
+    void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {
+        // an older request's (another frame, or only the general registers), or for a frame no longer shown (selected
+        // while another tab was in front: read again when the tab is shown)
+        if (token != _registersToken || _registersContext != _context)
+            return;
+        _registers.setRegisters(registers, hasOthers, error, _place);
     }
 
     /// a variable of Locals or Autos to watch (#650)
@@ -957,6 +1187,7 @@ class WatchPanel : DockWindow {
         _locals.newStop();
         _autos.newStop();
         _watches.newStop();
+        _registers.newStop();
     }
 
     /// the program is started again: its first stop has nothing to compare with (#638)
@@ -964,6 +1195,7 @@ class WatchPanel : DockWindow {
         _locals.resetStops();
         _autos.resetStops();
         _watches.resetStops();
+        _registers.resetStops();
     }
 
     /// called to assign an expression to a variable of the current frame (#651)
@@ -998,6 +1230,7 @@ class WatchPanel : DockWindow {
 
     /// values can be edited and read while the program is paused (#651, #641)
     @property void paused(bool flag) {
+        _paused = flag;
         _locals.paused = flag;
         _autos.paused = flag;
         _watches.paused = flag;
@@ -1708,4 +1941,167 @@ unittest {
     requests = null;
     draw();
     assert(requests.length == 0);
+}
+
+// the Registers tab (#735): the general registers, then the other registers' row, filled while it is expanded;
+// values changed since the previous stop at the same place marked; the error when they can't be read
+unittest {
+    import dlangui.widgets.styles : currentTheme, createDefaultTheme;
+    bool themeCreated = currentTheme is null;
+    if (themeCreated)
+        currentTheme = createDefaultTheme();
+    scope(exit)
+        if (themeCreated)
+            currentTheme = null;
+    DebugRegister r(int number, string name, string value, bool general = true) {
+        return DebugRegister(number, name, value, general);
+    }
+    auto w = new RegistersWindow();
+    scope(exit) destroy(w);
+    bool[] requests;
+    bool paused = true;
+    w.registersRequested = delegate(bool all) { requests ~= all; return paused; };
+    string[] rows(TreeItem parent) {
+        string[] res;
+        for (int i = 0; i < parent.childCount; i++) {
+            auto item = cast(TreeGridItem)parent.child(i);
+            res ~= toUTF8(item.text) ~ "=" ~ toUTF8(item.cell(1).text.value)
+                ~ (item.cell(1).flags & GridCellFlag.Changed ? "*" : "");
+        }
+        return res;
+    }
+
+    // the labels as the window takes them (no translations in unittests)
+    string otherLabel = toUTF8(UIString.fromId("WATCH_REGISTERS_OTHER"c).value);
+    string errorLabel = toUTF8(UIString.fromId("WATCH_REGISTERS_NOT_AVAILABLE"c).value);
+    // the general registers and a lazy row for the others
+    w.setRegisters([r(0, "rax", "0x1"), r(16, "rip", "0x10")], true, null, "a");
+    assert(rows(w.items) == ["rax=0x1", "rip=0x10", otherLabel ~ "="]);
+    TreeItem rax = w.items.child(0), other = w.items.child(2);
+    assert(other.id == OTHER_REGISTERS_ID && other.lazyChildren && !w.wantsAll && !requests.length);
+    // a toggle by the user (a click on the expander): expanded, then the tree's listener
+    void toggle(TreeItem item) {
+        if (item.expanded)
+            item.collapse();
+        else
+            item.expand();
+        w.onTreeExpandedStateChange(w.items, item);
+    }
+    // expanded: all registers are read
+    toggle(other);
+    assert(requests == [true] && w.wantsAll);
+    w.setRegisters([r(0, "rax", "0x1"), r(16, "rip", "0x10"), r(40, "xmm0", "{v2_int64 = {0x0, 0x0}}", false)], true, null, "a");
+    assert(w.items.child(2) is other && other.expanded && !other.lazyChildren
+        && rows(other) == ["xmm0={v2_int64 = {0x0, 0x0}}"]);
+
+    // the next stop at the same place: changed values marked, the same items
+    w.newStop();
+    w.setRegisters([r(0, "rax", "0x2"), r(16, "rip", "0x10"), r(40, "xmm0", "{v2_int64 = {0x1, 0x0}}", false)], true, null, "a");
+    assert(rows(w.items)[0 .. 2] == ["rax=0x2*", "rip=0x10"] && rows(other) == ["xmm0={v2_int64 = {0x1, 0x0}}*"]);
+    assert(w.items.child(0) is rax && w.items.child(2) is other && other.expanded);
+    // another place (another frame): nothing marked
+    w.setRegisters([r(0, "rax", "0x3"), r(16, "rip", "0x20"), r(40, "xmm0", "{v2_int64 = {0x5, 0x0}}", false)],
+        true, null, "b");
+    assert(rows(w.items)[0 .. 2] == ["rax=0x3", "rip=0x20"] && rows(other) == ["xmm0={v2_int64 = {0x5, 0x0}}"]);
+    // collapsed by the user: the general registers only; the row drops the others' values
+    toggle(other);
+    assert(!w.wantsAll);
+    // ... and back: compared with the previous stop at that place
+    w.setRegisters([r(0, "rax", "0x2"), r(16, "rip", "0x11")], true, null, "a");
+    assert(rows(w.items)[0 .. 2] == ["rax=0x2*", "rip=0x11*"]);
+    assert(w.items.child(2) is other && other.lazyChildren && !other.expanded && other.childCount == 0);
+    // after a restart nothing is compared
+    w.resetStops();
+    w.setRegisters([r(0, "rax", "0x5"), r(16, "rip", "0x11")], true, null, "a");
+    assert(rows(w.items)[0 .. 2] == ["rax=0x5", "rip=0x11"]);
+
+    // the debugger can't read them: one row with its error; then registers again
+    w.setRegisters(null, false, "Unknown command", "a");
+    assert(rows(w.items) == [errorLabel ~ ": Unknown command="]);
+    w.setRegisters([r(0, "rax", "0x5")], false, null, "a");
+    assert(rows(w.items) == ["rax=0x5"]);
+    // the others' row expanded, an error (the row is gone), then all registers: the new row is expanded again
+    w.setRegisters([r(0, "rax", "0x5")], true, null, "a");
+    toggle(w.items.child(1));
+    assert(w.wantsAll);
+    w.setRegisters(null, false, "Cannot access memory", "a");
+    w.setRegisters([r(0, "rax", "0x5"), r(40, "xmm0", "{v2_int64 = {0x0, 0x0}}", false)], true, null, "a");
+    other = w.items.child(1);
+    assert(other.id == OTHER_REGISTERS_ID && other.expanded && rows(other) == ["xmm0={v2_int64 = {0x0, 0x0}}"]);
+    // all were read, but no other register was available: the row is collapsed and lazy, as asked for
+    w.setRegisters([r(0, "rax", "0x5")], true, null, "a");
+    assert(other.lazyChildren && !other.expanded && !w.wantsAll);
+    // expanded while the program runs: nothing read, no placeholder; read at the next stop
+    paused = false;
+    toggle(other);
+    assert(requests[$ - 1] && w.wantsAll && other.childCount == 0);
+    paused = true;
+    w.setRegisters([r(0, "rax", "0x5"), r(40, "xmm0", "{v2_int64 = {0x0, 0x0}}", false)], true, null, "a");
+    assert(other.expanded && rows(other) == ["xmm0={v2_int64 = {0x0, 0x0}}"]);
+    // ... collapsed by the user before the reply: the new row is collapsed
+    toggle(other);
+    assert(!w.wantsAll);
+    w.setRegisters(null, false, "Cannot access memory", "a");
+    w.setRegisters([r(0, "rax", "0x5"), r(40, "xmm0", "{v2_int64 = {0x0, 0x0}}", false)], true, null, "a");
+    other = w.items.child(1);
+    assert(other.id == OTHER_REGISTERS_ID && !other.expanded && other.childCount == 1);
+}
+
+// the Watch panel reads the registers only while the Registers tab is shown and the program is paused, again for
+// each frame shown, and shows only the reply to its last request (#735)
+unittest {
+    import dlangui.widgets.styles : currentTheme, createDefaultTheme;
+    bool themeCreated = currentTheme is null;
+    if (themeCreated)
+        currentTheme = createDefaultTheme();
+    scope(exit)
+        if (themeCreated)
+            currentTheme = null;
+    auto panel = new WatchPanel("watch");
+    scope(exit) destroy(panel);
+    string[] requests;
+    panel.registersRequested = delegate(ulong threadId, int frame, ulong token, bool all) {
+        requests ~= format("%d/%d #%d%s", threadId, frame, token, all ? " all" : "");
+    };
+    auto info = new DebugThreadList();
+    auto thread = new DebugThread();
+    thread.id = 1;
+    thread.stack = new DebugStack();
+    foreach (i; 0 .. 2) {
+        auto f = new DebugFrame();
+        f.func = i ? "main" : "foo";
+        thread.stack.frames ~= f;
+    }
+    info.threads ~= thread;
+    info.currentThreadId = 1;
+    panel.paused = true;
+    panel.newStop();
+    panel.updateDebugInfo(info, 1, 0);
+    assert(!requests.length); // Autos in front
+    panel._tabs.selectTab("watchRegisters");
+    assert(requests == ["1/0 #1"]);
+    panel._tabs.selectTab("watchAutos");
+    panel._tabs.selectTab("watchRegisters");
+    assert(requests.length == 1); // read for this frame already
+    panel.updateDebugInfo(info, 1, 1); // another frame selected
+    assert(requests == ["1/0 #1", "1/1 #2"]);
+    // the reply to the older request is ignored
+    panel.onRegisters(1, [DebugRegister(0, "rax", "0x1", true)], false, null);
+    assert(panel._registers.items.childCount == 0);
+    panel.onRegisters(2, [DebugRegister(0, "rax", "0x2", true)], false, null);
+    assert(panel._registers.items.childCount == 1);
+    // a reply for a frame no longer shown (another frame selected with Autos in front): ignored, read again when
+    // the tab is shown
+    panel.updateDebugInfo(info, 1, 0);
+    assert(requests.length == 3);
+    panel._tabs.selectTab("watchAutos");
+    panel.updateDebugInfo(info, 1, 1);
+    panel.onRegisters(3, [DebugRegister(0, "rax", "0x3", true)], false, null);
+    assert((cast(TreeGridItem)panel._registers.items.child(0)).cell(1).text == "0x2"d);
+    panel._tabs.selectTab("watchRegisters");
+    assert(requests[$ - 1] == "1/1 #4");
+    // running: nothing read
+    panel.paused = false;
+    panel.updateDebugInfo(info, 1, 0);
+    assert(requests.length == 4);
 }

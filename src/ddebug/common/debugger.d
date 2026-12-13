@@ -94,6 +94,82 @@ struct DisassemblyLine {
     int line;
 }
 
+/// a CPU register and its value in a frame (#735)
+struct DebugRegister {
+    /// the debugger's number of the register
+    int number;
+    string name;
+    /// as the debugger prints it in hex; a vector register's lists its views (`{v4_float = {...}, ...}`)
+    string value;
+    /// one of the general registers of the architecture (`generalRegisters()`): shown first
+    bool general;
+}
+
+private struct GeneralRegisterSet {
+    /// a register only this architecture has
+    string marker;
+    string[] names;
+}
+
+// CTFE: prefix ~ first .. prefix ~ last
+private string[] numberedNames(string prefix, int first, int last) {
+    import std.conv : to;
+    string[] res;
+    foreach (i; first .. last + 1)
+        res ~= prefix ~ to!string(i);
+    return res;
+}
+
+/// the general registers of the architectures, as GDB and LLDB name them (#735); the first set whose marker the
+/// target has applies (AArch64 before 32-bit ARM: both have cpsr)
+private immutable GeneralRegisterSet[] GENERAL_REGISTER_SETS = [
+    GeneralRegisterSet("rip", ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp"] ~ numberedNames("r", 8, 15)
+        ~ ["rip", "eflags", "rflags", "cs", "ss", "ds", "es", "fs", "gs", "fs_base", "gs_base"]),
+    GeneralRegisterSet("eip", ["eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "eip", "eflags",
+        "cs", "ss", "ds", "es", "fs", "gs"]),
+    GeneralRegisterSet("x28", numberedNames("x", 0, 30) ~ ["fp", "lr", "sp", "pc", "cpsr"]),
+    GeneralRegisterSet("cpsr", numberedNames("r", 0, 12) ~ ["sp", "lr", "pc", "cpsr"]),
+];
+
+/**
+    Which registers of `names` (the debugger's names by register number; empty for numbers without a register)
+    are general registers (#735): the integer, pointer, flags and segment registers, without the parts of them
+    (`eax` of `rax`), the floating point and the vector registers. An architecture not listed: all registers.
+*/
+bool[] generalRegisters(const string[] names) {
+    import std.algorithm : canFind;
+    bool[] res = new bool[names.length];
+    foreach (set; GENERAL_REGISTER_SETS) {
+        if (!names.canFind(set.marker))
+            continue;
+        foreach (i, n; names)
+            res[i] = n.length && set.names.canFind(n);
+        return res;
+    }
+    foreach (i, n; names)
+        res[i] = n.length > 0;
+    return res;
+}
+
+// general registers by architecture (#735)
+unittest {
+    // GDB, x86-64: the sub-registers (eax), x87, vector and mask registers are others
+    assert(generalRegisters(["rax", "rip", "eflags", "st0", "xmm0", "", "ymm0h", "k0", "fs_base", "eax", "al", "r15"])
+        == [true, true, true, false, false, false, false, false, true, false, false, true]);
+    // LLDB, x86-64: rflags
+    assert(generalRegisters(["rax", "rflags", "rip", "eax"]) == [true, true, true, false]);
+    // x86
+    assert(generalRegisters(["eax", "esp", "eip", "eflags", "st0", "xmm0", "ax"])
+        == [true, true, true, true, false, false, false]);
+    // AArch64 (not as ARM, which has cpsr too), ARM
+    assert(generalRegisters(["x0", "x28", "x30", "sp", "pc", "cpsr", "v0", "d0", "w0"])
+        == [true, true, true, true, true, true, false, false, false]);
+    assert(generalRegisters(["r0", "r12", "sp", "lr", "pc", "cpsr", "d0", "s0"])
+        == [true, true, true, true, true, true, false, false]);
+    // not known: all, without the numbers that have no register
+    assert(generalRegisters(["a", "", "b"]) == [true, false, true]);
+}
+
 class DebugFrame : LocationBase {
     ulong address;
     string func;
@@ -338,6 +414,9 @@ interface Debugger : ProgramExecution {
     /// disassembles the function at `address`, or the code after it (#652); answered with
     /// `DebuggerCallback.onDisassembly()`
     void requestDisassembly(ulong address);
+    /// reads the registers of a frame (#735): the general ones (`DebugRegister.general`), or all of them with `all`;
+    /// answered with `DebuggerCallback.onRegisters()` with the same `token`
+    void requestRegisters(ulong threadId, int frame, ulong token, bool all);
 }
 
 interface DebuggerCallback : ProgramExecutionStatusListener {
@@ -374,6 +453,9 @@ interface DebuggerCallback : ProgramExecutionStatusListener {
     /// the disassembly requested for `address` with `Debugger.requestDisassembly()` (#652), in address order with
     /// the source lines; empty and the debugger's error if it can't disassemble
     void onDisassembly(ulong address, DisassemblyLine[] lines, string error);
+    /// the registers requested with `Debugger.requestRegisters()` (#735), in the debugger's order; `hasOthers`: the
+    /// target has registers that aren't general; empty and the debugger's error if they can't be read
+    void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error);
 }
 
 /// the `DebugVariable.id` of a watch expression's value (#650): not a D identifier, so it can't be the id of a local
@@ -502,6 +584,10 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {
         _callbackDelegate( delegate() { _callback.onDisassembly(address, lines, error); } );
     }
+    /// registers (#735)
+    void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {
+        _callbackDelegate( delegate() { _callback.onRegisters(token, registers, hasOthers, error); } );
+    }
 
     void onResponse(ResponseCode code, string msg) {
         _callbackDelegate( delegate() { _callback.onResponse(code, msg); } );
@@ -590,6 +676,10 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     void requestDisassembly(ulong address) {
         _debugger.postRequest(delegate() { _debugger.requestDisassembly(address); });
     }
+    /// reads the registers of a frame (#735)
+    void requestRegisters(ulong threadId, int frame, ulong token, bool all) {
+        _debugger.postRequest(delegate() { _debugger.requestRegisters(threadId, frame, token, all); });
+    }
 
     /// update list of breakpoints
     void setBreakpoints(Breakpoint[] breakpoints) {
@@ -628,6 +718,12 @@ abstract class DebuggerBase : Thread, Debugger {
     @property bool isMagoDebugger() {
         import std.string;
         return _debuggerExecutable.indexOf("mago-mi") >= 0;
+    }
+
+    /// true if the debugger is lldb-mi (#735)
+    @property bool isLldbDebugger() {
+        import std.string;
+        return _debuggerExecutable.indexOf("lldb-mi") >= 0;
     }
 
 

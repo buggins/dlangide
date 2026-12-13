@@ -242,6 +242,35 @@ bool isAssignableVarObj(string type, int numChild) {
     groups of a source line and its instructions (modes 1, 4 and 5), in the debugger's order. A group of the same
     line as the group before it (lldb-mi's mode 1 sends one group per instruction) doesn't repeat the source line.
 */
+/// the names of `-data-list-register-names` (`register-names`), by register number; empty for numbers without a
+/// register (#735)
+string[] parseRegisterNames(MIValue list) {
+    string[] res;
+    if (!list)
+        return res;
+    for (int i = 0; i < list.length; i++)
+        res ~= list[i] ? list[i].str : null;
+    return res;
+}
+
+/// the values of `-data-list-register-values` (`register-values`) with the names by number (#735); numbers without
+/// a name are left out
+DebugRegister[] parseRegisterValues(MIValue list, const string[] names, const bool[] general) {
+    DebugRegister[] res;
+    if (!list)
+        return res;
+    for (int i = 0; i < list.length; i++) {
+        MIValue v = list[i];
+        if (!v)
+            continue;
+        int n = v.getInt("number", -1);
+        if (n < 0 || n >= names.length || !names[n].length)
+            continue;
+        res ~= DebugRegister(n, names[n], v.getString("value"), n < general.length && general[n]);
+    }
+    return res;
+}
+
 DisassemblyLine[] parseDisassembly(MIValue insns) {
     DisassemblyLine[] res;
     if (!insns)
