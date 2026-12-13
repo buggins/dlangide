@@ -421,6 +421,14 @@ class ExternalProcess {
         return _state;
     }
 
+    /// true if the process isn't running (any more), e.g. after `kill()`: doesn't wait for it, nor for the output
+    /// readers (#728)
+    bool hasExited() {
+        if (_state == ExternalProcessState.Running || _state == ExternalProcessState.Stopping)
+            return exitedNoWait();
+        return true;
+    }
+
     /// true if the process has exited: sets the state and the result. Unlike `poll()`, doesn't wait for the output
     /// readers, which a child process still holding the pipes (a compiler started by dub) can keep running.
     private bool exitedNoWait() {
@@ -469,4 +477,28 @@ unittest {
     assert(process.state == ExternalProcessState.Running);
     assert(process.kill() == ExternalProcessState.Stopped);
     assert(process.result == 3);
+}
+
+// hasExited() after kill() (#728): true once the killed process is gone, without waiting for the output readers;
+// the debugger's end is reported only then
+unittest {
+    import core.time : msecs;
+    static class NullWriter : TextWriter {
+        override void writeText(dstring text) {}
+    }
+    version (Windows)
+        string[] cmd = ["ping", "-n", "30", "127.0.0.1"];
+    else
+        string[] cmd = ["sleep", "30"];
+    auto process = new ExternalProcess();
+    assert(process.run(cmd[0], cmd[1 .. $], ".", new NullWriter()) == ExternalProcessState.Running);
+    assert(!process.hasExited());
+    assert(process.kill() == ExternalProcessState.Stopping);
+    bool exited;
+    for (int i = 0; i < 40 && !exited; i++) {
+        exited = process.hasExited();
+        if (!exited)
+            Thread.sleep(50.msecs);
+    }
+    assert(exited && process.state == ExternalProcessState.Stopped);
 }

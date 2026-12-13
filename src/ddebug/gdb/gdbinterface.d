@@ -278,7 +278,14 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             Log.d("Killing debugger process");
             _debuggerProcess.kill();
             Log.d("Waiting for debugger process finishing");
-            //_debuggerProcess.wait();
+            // the end is reported once the debugger has exited (#728): Restart builds the program again at once,
+            // and on Windows a program still running holds its executable; this also reaps the process. Up to 1 s:
+            // wait() could block on the output readers, and a debugger may ignore the signal
+            import core.time : msecs;
+            for (int i = 0; i < 20 && !_debuggerProcess.hasExited(); i++)
+                Thread.sleep(50.msecs);
+            if (!_debuggerProcess.hasExited())
+                Log.w("Debugger process is still running after it was killed");
         }
         killTerminal();
         Log.d("Sending execution status");
@@ -401,12 +408,6 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
     void execNextInstruction(ulong threadId) {
         submitRequest("-exec-next-instruction".appendThreadParam(threadId));
     }
-    /// restart
-    int _restartRequestId;
-    void execRestart() {
-        //_restartRequestId = sendCommand("-exec-restart");
-    }
-
     private GDBBreakpoint[] _breakpoints;
     private static class GDBBreakpoint {
         Breakpoint bp;
