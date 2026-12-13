@@ -237,6 +237,89 @@ bool isAssignableVarObj(string type, int numChild) {
     return numChild == 0 || withoutSpaces(type).endsWith("*");
 }
 
+/**
+    The `asm_insns` of a `-data-disassemble` answer (#652): instructions (modes 0 and 2), or `src_and_asm_line`
+    groups of a source line and its instructions (modes 1, 4 and 5), in the debugger's order. A group of the same
+    line as the group before it (lldb-mi's mode 1 sends one group per instruction) doesn't repeat the source line.
+*/
+DisassemblyLine[] parseDisassembly(MIValue insns) {
+    DisassemblyLine[] res;
+    if (!insns)
+        return res;
+    string lastFile;
+    int lastLine;
+    void addInstructions(MIValue list) {
+        if (!list)
+            return;
+        for (int i = 0; i < list.length; i++) {
+            MIValue v = list[i];
+            DisassemblyLine d;
+            d.address = v.getUlong("address");
+            d.func = demangleFunctionName(v.getString("func-name"));
+            d.offset = v.getInt("offset", -1);
+            d.instruction = v.getString("inst");
+            res ~= d;
+        }
+    }
+    for (int i = 0; i < insns.length; i++) {
+        MIValue item = insns[i];
+        if (item.isKeyValue && item.key == "src_and_asm_line") {
+            MIValue group = item.value;
+            string file = group.getString("fullname");
+            if (!file.length)
+                file = group.getString("file");
+            int line = group.getInt("line");
+            if (line != lastLine || file != lastFile) {
+                DisassemblyLine d;
+                d.isSource = true;
+                d.file = file;
+                d.line = line;
+                res ~= d;
+                lastFile = file;
+                lastLine = line;
+            }
+            addInstructions(group["line_asm_insn"]);
+        } else {
+            // an instruction between groups doesn't belong to the source line before it
+            lastFile = null;
+            lastLine = 0;
+            addInstructions(new MIList([item]));
+        }
+    }
+    return res;
+}
+
+// GDB's mode 4 and lldb-mi's mode 1 give the source line once; plain instructions (mode 0) have no source lines
+unittest {
+    auto gdb = parseMI(`asm_insns=[src_and_asm_line={line="7",file="source/app.d",fullname="/w/source/app.d",`
+        ~ `line_asm_insn=[{address="0x00005555555686a8",func-name="_Dmain",offset="130",inst="movl   $0x5,-0x60(%rbp)"}]},`
+        ~ `src_and_asm_line={line="8",file="source/app.d",fullname="/w/source/app.d",line_asm_insn=[`
+        ~ `{address="0x00005555555686af",func-name="_Dmain",offset="137",inst="mov    -0x38(%rbp),%rax"},`
+        ~ `{address="0x00005555555686b3",func-name="_Dmain",offset="141",inst="mov    -0x40(%rbp),%rdx"}]},`
+        ~ `src_and_asm_line={line="9",file="source/app.d",fullname="/w/source/app.d",line_asm_insn=[]}]`);
+    DisassemblyLine[] g = parseDisassembly(gdb["asm_insns"]);
+    assert(g.length == 6);
+    assert(g[0].isSource && g[0].file == "/w/source/app.d" && g[0].line == 7);
+    assert(!g[1].isSource && g[1].address == 0x00005555555686a8 && g[1].func == "_Dmain" && g[1].offset == 130
+        && g[1].instruction == "movl   $0x5,-0x60(%rbp)");
+    assert(g[2].isSource && g[2].line == 8 && g[3].offset == 137 && g[4].address == 0x00005555555686b3);
+    assert(g[5].isSource && g[5].line == 9); // a line without code
+
+    auto lldb = parseMI(`asm_insns=[src_and_asm_line={line="7",file="app.d",line_asm_insn=[{address="0x10",`
+        ~ `func-name="D main",offset="130",size="7",inst="movl $0x5, -0x60(%rbp)"}],fullname="/w/app.d"},`
+        ~ `src_and_asm_line={line="8",file="app.d",line_asm_insn=[{address="0x17",func-name="D main",offset="137",`
+        ~ `size="4",inst="a"}],fullname="/w/app.d"},src_and_asm_line={line="8",file="app.d",line_asm_insn=[`
+        ~ `{address="0x1b",func-name="D main",offset="141",size="4",inst="b"}],fullname="/w/app.d"}]`);
+    DisassemblyLine[] l = parseDisassembly(lldb["asm_insns"]);
+    assert(l.length == 5 && l[0].isSource && l[2].isSource && l[2].line == 8 && l[2].file == "/w/app.d");
+    assert(!l[3].isSource && !l[4].isSource && l[4].address == 0x1b && l[4].instruction == "b");
+
+    auto plain = parseMI(`asm_insns=[{address="0x7ffff7b59d53",inst="nop"},{address="0x7ffff7b59d54",inst="ret"}]`);
+    DisassemblyLine[] p = parseDisassembly(plain["asm_insns"]);
+    assert(p.length == 2 && !p[0].isSource && p[0].offset == -1 && p[0].func is null && p[1].instruction == "ret");
+    assert(parseDisassembly(null).length == 0);
+}
+
 unittest {
     assert(isAssignableVarObj("int", 0) && isAssignableVarObj("double", 0) && isAssignableVarObj("Foo *", 1));
     assert(isAssignableVarObj("char*", 1) && !isAssignableVarObj("Foo", 2) && !isAssignableVarObj("string", 2));
