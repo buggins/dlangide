@@ -315,6 +315,8 @@ interface Debugger : ProgramExecution {
     void execStepInstruction(ulong threadId);
     /// step one machine instruction, over calls (#652)
     void execNextInstruction(ulong threadId);
+    /// continue to `file`:`line` (1-based; Run to cursor, #727): a temporary breakpoint, deleted at the next stop
+    void execRunToLine(string file, int line);
 
     /// update list of breakpoints
     void setBreakpoints(Breakpoint[] bp);
@@ -557,6 +559,10 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     /// step one machine instruction, over calls (#652)
     void execNextInstruction(ulong threadId) {
         _debugger.postRequest(delegate() { _debugger.execNextInstruction(threadId); });
+    }
+    /// continue to `file`:`line` (Run to cursor, #727)
+    void execRunToLine(string file, int line) {
+        _debugger.postRequest(delegate() { _debugger.execRunToLine(file, line); });
     }
     /// request stack trace and local vars for thread and frame
     void requestDebugContextInfo(ulong threadId, int frame) {

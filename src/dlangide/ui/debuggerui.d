@@ -353,6 +353,15 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             _debugger.execStepOver(currentThreadId);
     }
 
+    /// Run to cursor (#727): continues to `line` (1-based) of `file`
+    void runToLine(string file, int line) {
+        if (_state != DebuggingState.paused)
+            return;
+        _currentThreadId = 0;
+        _instructionStep = false;
+        _debugger.execRunToLine(file, line);
+    }
+
     @property ulong currentThreadId() {
         if (_currentThreadId)
             return _currentThreadId;
@@ -444,6 +453,7 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             case IDEActions.DebugStepIntoInstruction:
             case IDEActions.DebugStepOverInstruction:
             case IDEActions.DebugShowDisassembly:
+            case IDEActions.DebugRunToCursor:
                 if (_state == DebuggingState.paused)
                     a.state = ACTION_STATE_ENABLED;
                 else
