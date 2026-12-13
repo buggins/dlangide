@@ -238,8 +238,8 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 debuggerArgs ~= externalTerminalTty;
             }
         }
-        debuggerArgs ~= "--interpreter";
-        debuggerArgs ~= "mi2";
+        // one argument: lldb-mi takes a separate "mi2" for the program to debug (#722); GDB and mago-mi accept both
+        debuggerArgs ~= "--interpreter=mi2";
         debuggerArgs ~= "--silent";
         if (!USE_INIT_SEQUENCE) {
             debuggerArgs ~= "--args";
