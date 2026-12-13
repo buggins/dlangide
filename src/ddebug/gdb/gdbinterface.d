@@ -692,7 +692,8 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             DebugFrame location = parseFrame(params["frame"]);
             _stoppedThreadId = params.getUlong("thread-id", 0);
             Breakpoint bp = null;
-            if (reason.equal("end-stepping-range")) {
+            if (reason.equal("end-stepping-range") || reason.equal("function-finished")) {
+                // function-finished: the stop after Step out (-exec-finish, #725)
                 updateState();
                 _callback.onDebugState(DebuggingState.paused, StateChangeReason.endSteppingRange, location, bp);
             } else if (reason.equal("breakpoint-hit")) {
@@ -711,7 +712,8 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 //_requests.targetIsReady();
                 updateState();
                 _callback.onDebugState(DebuggingState.paused, StateChangeReason.breakpointHit, location, bp);
-            } else if (reason.equal("signal-received")) {
+            } else if (reason.equal("signal-received") || reason.equal("exception-received")) {
+                // exception-received: lldb-mi's crash stop, without a frame (#725)
                 //_requests.targetIsReady();
                 updateState();
                 _callback.onDebugState(DebuggingState.paused, StateChangeReason.exception, location, bp);
@@ -729,6 +731,12 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 string signalMeaning = params.getString("signal-meaning");
                 Log.i("Program exited by signal. Signal code: ", signalName, " Signal meaning: ", signalMeaning);
                 reportProgramExited();
+            } else if (location) {
+                // other reasons with a frame pause the program too (#725): location-reached, watchpoint triggers,
+                // solib-event, fork, exec, syscalls, a stop without a reason
+                Log.d("GDB stop reason `", reason, "`: handled as a pause");
+                updateState();
+                _callback.onDebugState(DebuggingState.paused, StateChangeReason.unknown, location, bp);
             } else {
                 _exitCode = -1;
                 reportProgramExited();
@@ -2283,4 +2291,66 @@ unittest {
     assert(magoRecorder.states[0].hitCount == 2);
     mago.handleNotifyAsyncMessage(0, `breakpoint-modified,bkpt={number="1",addr="0x1234",func="D main",times="0"}`);
     assert(magoRecorder.states[0].hitCount == 2); // mago-mi's own count is always 0
+}
+
+// stop reasons (#725): Step out's function-finished, lldb-mi's exception-received and other reasons with a frame
+// pause the program; only the exit reasons, or a stop without a frame that isn't known, end it
+unittest {
+    static class Recorder : DebuggerCallback {
+        DebuggingState[] states;
+        StateChangeReason[] reasons;
+        DebugFrame[] locations;
+        void onProgramExecutionStatus(ProgramExecution process, ExecutionStatus status, int exitCode) {}
+        void onDebuggerMessage(string msg) {}
+        void onProgramLoaded(bool successful, bool debugInfoLoaded) {}
+        void onDebugState(DebuggingState state, StateChangeReason reason, DebugFrame location, Breakpoint bp) {
+            states ~= state;
+            reasons ~= reason;
+            locations ~= location;
+        }
+        void onResponse(ResponseCode code, string msg) {}
+        void onDebugContextInfo(DebugThreadList info, ulong threadId, int frame) {}
+        void onVariableChildren(ulong generation, string id, DebugVariable[] children) {}
+        void onVariableInfo(ulong generation, DebugVariable[] variables) {}
+        void onWatchValues(ulong generation, DebugVariable[] values) {}
+        void onVariableValues(ulong generation, string[] ids, string[] values) {}
+        void onVariableAssigned(ulong generation, string id, bool success, string message) {}
+        void onBreakpointStates(BreakpointState[] states) {}
+        void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
+    }
+    auto gdb = new GDBInterface();
+    auto recorder = new Recorder;
+    gdb.setDebuggerCallback(recorder);
+    enum frame = `frame={addr="0x00005555555686f0",func="D main",args=[],file="source/app.d",`
+        ~ `fullname="/src/source/app.d",line="8",arch="i386:x86-64"}`;
+
+    gdb.handleExecAsyncMessage(0, `stopped,reason="function-finished",` ~ frame
+        ~ `,gdb-result-var="$1",return-value="24",thread-id="1",stopped-threads="all",core="3"`);
+    assert(recorder.states == [DebuggingState.paused]);
+    assert(recorder.reasons == [StateChangeReason.endSteppingRange]);
+    assert(recorder.locations[0] && recorder.locations[0].line == 8 && gdb._stoppedThreadId == 1);
+    assert(!gdb._exitReported);
+
+    gdb.handleExecAsyncMessage(0, `stopped,reason="location-reached",` ~ frame ~ `,thread-id="1"`);
+    gdb.handleExecAsyncMessage(0, `stopped,` ~ frame ~ `,thread-id="1"`); // no reason
+    assert(recorder.states == [DebuggingState.paused, DebuggingState.paused, DebuggingState.paused]);
+    assert(recorder.reasons[1 .. $] == [StateChangeReason.unknown, StateChangeReason.unknown]);
+    assert(!gdb._exitReported);
+
+    // lldb-mi's crash stop has no frame: an exception stop all the same
+    gdb.handleExecAsyncMessage(0, `stopped,reason="exception-received",exception="EXC_BAD_ACCESS (code=1, `
+        ~ `address=0x0)",thread-id="1",stopped-threads="all"`);
+    assert(recorder.states.length == 4 && recorder.states[3] == DebuggingState.paused);
+    assert(recorder.reasons[3] == StateChangeReason.exception && recorder.locations[3] is null);
+    assert(!gdb._exitReported);
+
+    // unknown, without a frame: the end, as before
+    gdb.handleExecAsyncMessage(0, `stopped,reason="something-else"`);
+    assert(recorder.states[$ - 1] == DebuggingState.stopped && gdb._exitReported);
+
+    auto exited = new GDBInterface();
+    auto exitedRecorder = new Recorder;
+    exited.setDebuggerCallback(exitedRecorder);
+    exited.handleExecAsyncMessage(0, `stopped,reason="exited",exit-code="03"`);
+    assert(exitedRecorder.states == [DebuggingState.stopped] && exited._exitReported);
 }
