@@ -2316,6 +2316,7 @@ unittest {
         void onVariableValues(ulong generation, string[] ids, string[] values) {}
         void onVariableAssigned(ulong generation, string id, bool success, string message) {}
         void onBreakpointStates(BreakpointState[] states) {}
+        void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
     }
     auto gdb = new GDBInterface();
     auto recorder = new Recorder;
