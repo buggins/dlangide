@@ -52,6 +52,7 @@ enum IDEActions : int {
     DebugStepIntoInstruction,
     DebugStepOverInstruction,
     DebugShowDisassembly,
+    DebugShowMemory,
     DebugAddWatch,
     DebugAddVariableWatch,
     DebugNewWatch,
@@ -174,6 +175,8 @@ const Action ACTION_DEBUG_STEP_INTO_INSTRUCTION = (new Action(IDEActions.DebugSt
 const Action ACTION_DEBUG_STEP_OVER_INSTRUCTION = (new Action(IDEActions.DebugStepOverInstruction, "MENU_DEBUG_STEP_OVER_INSTRUCTION"c, null, KeyCode.F10, KeyFlag.Control | KeyFlag.Shift)).disableByDefault();
 /// the Disassembly tab of the current frame (#652)
 const Action ACTION_DEBUG_SHOW_DISASSEMBLY = (new Action(IDEActions.DebugShowDisassembly, "MENU_DEBUG_SHOW_DISASSEMBLY"c)).disableByDefault();
+/// the Memory tab (#653)
+const Action ACTION_DEBUG_SHOW_MEMORY = (new Action(IDEActions.DebugShowMemory, "MENU_DEBUG_SHOW_MEMORY"c)).disableByDefault();
 
 /// the editor's expression at the caret, the right click or the selection as a watch (#650)
 const Action ACTION_DEBUG_ADD_WATCH = (new Action(IDEActions.DebugAddWatch, "MENU_DEBUG_ADD_WATCH"c, null)).disableByDefault();
@@ -264,6 +267,7 @@ const Action[] STD_IDE_ACTIONS = [
     ACTION_DEBUG_STEP_INTO_INSTRUCTION,
     ACTION_DEBUG_STEP_OVER_INSTRUCTION,
     ACTION_DEBUG_SHOW_DISASSEMBLY,
+    ACTION_DEBUG_SHOW_MEMORY,
     ACTION_WINDOW_CLOSE_DOCUMENT, ACTION_WINDOW_CLOSE_ALL_DOCUMENTS, ACTION_HELP_ABOUT,
     ACTION_GET_DOC_COMMENTS,
     ACTION_GO_TO_DEFINITION,

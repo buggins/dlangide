@@ -12,6 +12,7 @@ import dlangide.ui.messages;
 import dlangide.ui.commands;
 import dlangide.ui.dsourceedit;
 import dlangide.ui.disassemblyview;
+import dlangide.ui.memoryview;
 import dlangide.ui.stackpanel;
 import dlangide.ui.watchpanel;
 import ddebug.common.execution;
@@ -67,6 +68,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         updateLocation(null);
         if (_ide)
             _ide.closeDisassembly(); // its addresses are the session's (#652)
+        if (_ide)
+            _ide.closeMemory(); // as the Memory tab's (#653)
         if (_ide)
             _ide.setBreakpointStates(null); // hit counts are the session's (#78)
         switchToDevelopPerspective();
@@ -167,6 +170,46 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             _watchPanel.onRegisters(token, registers, hasOthers, error);
     }
 
+    /// an expression's address for the Memory tab (#653)
+    void onAddress(ulong token, string expression, ulong address, string error) {
+        if (_finished)
+            return;
+        if (MemoryPanel view = _ide.memoryView)
+            view.onAddress(token, address, error);
+    }
+
+    /// memory for the Memory tab (#653)
+    void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {
+        if (_finished)
+            return;
+        if (MemoryPanel view = _ide.memoryView)
+            view.hexView.onMemory(token, address, length, blocks, error);
+    }
+
+    /**
+        Opens the Memory tab (#653) and connects it: memory is read and expressions are evaluated (in the frame shown)
+        only while the program is paused.
+    */
+    private void showMemory() {
+        MemoryPanel view = _ide.showMemory();
+        view.addressRequested = delegate(string expression, ulong token) {
+            if (_finished || _state != DebuggingState.paused)
+                return false;
+            _debugger.requestAddress(currentThreadId, _currentFrame, expression, token);
+            return true;
+        };
+        view.hexView.memoryRequested = delegate(ulong address, size_t length, ulong token) {
+            if (_finished || _state != DebuggingState.paused)
+                return false;
+            _debugger.requestMemory(address, length, token);
+            return true;
+        };
+        if (view.hexView.hasAddress)
+            view.hexView.setFocus();
+        else
+            view.focusAddress();
+    }
+
     /// the values of the watch expressions (#650)
     void onWatchValues(ulong generation, DebugVariable[] values) {
         if (_watchPanel && !_finished)
@@ -253,7 +296,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         Shows a location: the execution line in its source file, and in the Disassembly tab (#652). The Disassembly
         tab opens where the source file isn't found, or with `showDisassembly` (after an instruction step); it stays
         selected when it is (the source file is opened or updated behind it), unless it was selected only because
-        the source of an earlier location wasn't found.
+        the source of an earlier location wasn't found. The Memory tab (#653) stays selected too; only an instruction
+        step brings the Disassembly tab in front of it.
     */
     void updateLocation(DebugFrame location, bool showDisassembly = false) {
         _location = location;
@@ -261,7 +305,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         bool disassemblyWasActive = _ide.disassemblyActive;
         if (!disassemblyWasActive || showDisassembly)
             _disassemblyAuto = false; // another tab was selected, or an instruction step keeps the tab in front
-        bool activateSource = !showDisassembly && (!disassemblyWasActive || _disassemblyAuto);
+        bool memoryActive = _ide.memoryActive;
+        bool activateSource = !showDisassembly && !memoryActive && (!disassemblyWasActive || _disassemblyAuto);
         bool sourceShown;
         if (location) {
             if (sourceFile) {
@@ -285,9 +330,9 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         if (location) {
             if (sourceShown && activateSource)
                 _disassemblyAuto = false;
-            else if (!sourceShown && !showDisassembly && !disassemblyWasActive)
+            else if (!sourceShown && !showDisassembly && !disassemblyWasActive && !memoryActive)
                 _disassemblyAuto = true;
-            updateDisassembly(location, showDisassembly || !sourceShown);
+            updateDisassembly(location, showDisassembly || (!sourceShown && !memoryActive));
         }
     }
 
@@ -314,6 +359,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             _currentFrame = 0; // a new stop shows its top frame: a watch added before its context comes (#673)
             if (_watchPanel)
                 _watchPanel.newStop(); // before the variables of this stop arrive
+            if (MemoryPanel memory = _ide.memoryView)
+                memory.hexView.newStop(); // read again: bytes that changed are marked
             updateLocation(location, _instructionStep);
             _instructionStep = false;
             //_ide.logPanel.logLine("Program is paused.");
@@ -418,6 +465,10 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
                     updateDisassembly(_location, true);
                 }
                 return true;
+            case IDEActions.DebugShowMemory:
+                if (_state == DebuggingState.paused)
+                    showMemory();
+                return true;
             case IDEActions.DebugStepOut:
                 if (_state == DebuggingState.paused) {
                     Log.d("DebugStepOut threadId=", currentThreadId);
@@ -459,6 +510,7 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             case IDEActions.DebugStepIntoInstruction:
             case IDEActions.DebugStepOverInstruction:
             case IDEActions.DebugShowDisassembly:
+            case IDEActions.DebugShowMemory:
             case IDEActions.DebugRunToCursor:
                 if (_state == DebuggingState.paused)
                     a.state = ACTION_STATE_ENABLED;

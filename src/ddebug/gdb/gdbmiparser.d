@@ -237,11 +237,6 @@ bool isAssignableVarObj(string type, int numChild) {
     return numChild == 0 || withoutSpaces(type).endsWith("*");
 }
 
-/**
-    The `asm_insns` of a `-data-disassemble` answer (#652): instructions (modes 0 and 2), or `src_and_asm_line`
-    groups of a source line and its instructions (modes 1, 4 and 5), in the debugger's order. A group of the same
-    line as the group before it (lldb-mi's mode 1 sends one group per instruction) doesn't repeat the source line.
-*/
 /// the names of `-data-list-register-names` (`register-names`), by register number; empty for numbers without a
 /// register (#735)
 string[] parseRegisterNames(MIValue list) {
@@ -271,6 +266,11 @@ DebugRegister[] parseRegisterValues(MIValue list, const string[] names, const bo
     return res;
 }
 
+/**
+    The `asm_insns` of a `-data-disassemble` answer (#652): instructions (modes 0 and 2), or `src_and_asm_line`
+    groups of a source line and its instructions (modes 1, 4 and 5), in the debugger's order. A group of the same
+    line as the group before it (lldb-mi's mode 1 sends one group per instruction) doesn't repeat the source line.
+*/
 DisassemblyLine[] parseDisassembly(MIValue insns) {
     DisassemblyLine[] res;
     if (!insns)
@@ -316,6 +316,89 @@ DisassemblyLine[] parseDisassembly(MIValue insns) {
         }
     }
     return res;
+}
+
+/// the blocks of a `-data-read-memory-bytes` answer (`memory`), in address order (#653); a block whose contents
+/// aren't pairs of hex digits is left out
+MemoryBlock[] parseMemoryBlocks(MIValue list) {
+    import std.algorithm : sort;
+    MemoryBlock[] res;
+    if (!list)
+        return res;
+    for (int i = 0; i < list.length; i++) {
+        MIValue v = list[i];
+        if (!v)
+            continue;
+        string contents = v.getString("contents");
+        if (!contents.length || contents.length % 2)
+            continue;
+        auto bytes = new ubyte[contents.length / 2];
+        bool valid = true;
+        foreach (j, ref b; bytes) {
+            uint hi = decodeHexDigit(contents[2 * j]);
+            uint lo = decodeHexDigit(contents[2 * j + 1]);
+            if (hi > 15 || lo > 15) {
+                valid = false;
+                break;
+            }
+            b = cast(ubyte)(hi * 16 + lo);
+        }
+        if (valid) // `begin` is the block's address; `offset` is relative to the address asked for
+            res ~= MemoryBlock(v.getUlong("begin"), bytes);
+    }
+    res.sort!((a, b) => a.address < b.address);
+    return res;
+}
+
+/**
+    The address in a value of `-data-evaluate-expression` (#653): its first hex number (a pointer, with the string
+    or symbol GDB adds after it; the `ptr` of a D array), else the value if it is a decimal number. False if it has
+    neither (a struct, a string).
+*/
+bool parseAddressValue(string value, out ulong address) {
+    import std.ascii : isAlphaNum, isHexDigit, isDigit;
+    for (size_t i = 0; i + 2 < value.length; i++) {
+        if (value[i] != '0' || value[i + 1] != 'x' || !isHexDigit(value[i + 2]) || (i > 0 && (isAlphaNum(value[i - 1])
+                || value[i - 1] == '_')))
+            continue;
+        size_t end = i + 2;
+        while (end < value.length && isHexDigit(value[end]))
+            end++;
+        if (end - (i + 2) > 16 || (end < value.length && (isAlphaNum(value[end]) || value[end] == '_')))
+            continue;
+        address = decodeNumber(value[i .. end], 0);
+        return true;
+    }
+    if (!value.length || value.length > 19)
+        return false;
+    foreach (ch; value)
+        if (!isDigit(ch))
+            return false;
+    address = to!ulong(value);
+    return true;
+}
+
+// GDB and lldb-mi answer the same (#653); a block that isn't hex is dropped
+unittest {
+    auto v = parseMI(`memory=[{begin="0x00007fffffffdb30",offset="0x0000000000000000",end="0x00007fffffffdb34",`
+        ~ `contents="48656c6c"},{begin="0x0000000000001000",offset="0x0",end="0x1001",contents="0F"},`
+        ~ `{begin="0x2000",offset="0x0",end="0x2001",contents="zz"},{begin="0x3000",contents="abc"}]`);
+    MemoryBlock[] b = parseMemoryBlocks(v["memory"]);
+    assert(b.length == 2);
+    assert(b[0].address == 0x1000 && b[0].bytes == [0x0f]);
+    assert(b[1].address == 0x7fffffffdb30 && b[1].bytes == [0x48, 0x65, 0x6c, 0x6c]);
+    assert(parseMemoryBlocks(null).length == 0);
+
+    ulong a;
+    assert(parseAddressValue("0x7fffffffdb20", a) && a == 0x7fffffffdb20);
+    assert(parseAddressValue(`0x7fffffffdb08 "0\\333"`, a) && a == 0x7fffffffdb08); // GDB: char*
+    assert(parseAddressValue("(int *) 0x00007fffffffdb1c", a) && a == 0x7fffffffdb1c);
+    assert(parseAddressValue("{length = 3, ptr = 0x7ffff7a42000}", a) && a == 0x7ffff7a42000); // D array
+    assert(parseAddressValue("{void (void)} 0x555555556340 <main>", a) && a == 0x555555556340);
+    assert(parseAddressValue("287454020", a) && a == 287454020);
+    assert(!parseAddressValue(`"hello"`, a) && !parseAddressValue("{x = 1, y = 2}", a));
+    assert(!parseAddressValue("-5", a) && !parseAddressValue("", a) && !parseAddressValue("abc0x10", a));
+    assert(!parseAddressValue("0x12345678901234567", a)); // more than 64 bits
 }
 
 // GDB's mode 4 and lldb-mi's mode 1 give the source line once; plain instructions (mode 0) have no source lines

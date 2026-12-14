@@ -105,6 +105,12 @@ struct DebugRegister {
     bool general;
 }
 
+/// bytes read from the debugged program's memory (#653): `bytes.length` bytes from `address`
+struct MemoryBlock {
+    ulong address;
+    ubyte[] bytes;
+}
+
 private struct GeneralRegisterSet {
     /// a register only this architecture has
     string marker;
@@ -417,6 +423,12 @@ interface Debugger : ProgramExecution {
     /// reads the registers of a frame (#735): the general ones (`DebugRegister.general`), or all of them with `all`;
     /// answered with `DebuggerCallback.onRegisters()` with the same `token`
     void requestRegisters(ulong threadId, int frame, ulong token, bool all);
+    /// the address an expression gives in a frame (#653): of the memory it points to, as `-data-read-memory-bytes`
+    /// takes it, or its value as a number; answered with `DebuggerCallback.onAddress()` with the same `token`
+    void requestAddress(ulong threadId, int frame, string expression, ulong token);
+    /// reads `length` bytes of memory from `address` (#653); answered with `DebuggerCallback.onMemory()` with the
+    /// same `token`
+    void requestMemory(ulong address, size_t length, ulong token);
 }
 
 interface DebuggerCallback : ProgramExecutionStatusListener {
@@ -456,6 +468,11 @@ interface DebuggerCallback : ProgramExecutionStatusListener {
     /// the registers requested with `Debugger.requestRegisters()` (#735), in the debugger's order; `hasOthers`: the
     /// target has registers that aren't general; empty and the debugger's error if they can't be read
     void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error);
+    /// the address of an expression requested with `Debugger.requestAddress()` (#653), or the debugger's error
+    void onAddress(ulong token, string expression, ulong address, string error);
+    /// the memory requested with `Debugger.requestMemory()` (#653): the readable parts of the range, in address
+    /// order; bytes that aren't in a block can't be read. Empty and the debugger's error if none can be read
+    void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error);
 }
 
 /// the `DebugVariable.id` of a watch expression's value (#650): not a D identifier, so it can't be the id of a local
@@ -588,6 +605,14 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {
         _callbackDelegate( delegate() { _callback.onRegisters(token, registers, hasOthers, error); } );
     }
+    /// an expression's address (#653)
+    void onAddress(ulong token, string expression, ulong address, string error) {
+        _callbackDelegate( delegate() { _callback.onAddress(token, expression, address, error); } );
+    }
+    /// memory (#653)
+    void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {
+        _callbackDelegate( delegate() { _callback.onMemory(token, address, length, blocks, error); } );
+    }
 
     void onResponse(ResponseCode code, string msg) {
         _callbackDelegate( delegate() { _callback.onResponse(code, msg); } );
@@ -679,6 +704,14 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     /// reads the registers of a frame (#735)
     void requestRegisters(ulong threadId, int frame, ulong token, bool all) {
         _debugger.postRequest(delegate() { _debugger.requestRegisters(threadId, frame, token, all); });
+    }
+    /// an expression's address (#653)
+    void requestAddress(ulong threadId, int frame, string expression, ulong token) {
+        _debugger.postRequest(delegate() { _debugger.requestAddress(threadId, frame, expression, token); });
+    }
+    /// reads memory (#653)
+    void requestMemory(ulong address, size_t length, ulong token) {
+        _debugger.postRequest(delegate() { _debugger.requestMemory(address, length, token); });
     }
 
     /// update list of breakpoints
