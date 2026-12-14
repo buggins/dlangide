@@ -429,6 +429,9 @@ interface Debugger : ProgramExecution {
     /// reads `length` bytes of memory from `address` (#653); answered with `DebuggerCallback.onMemory()` with the
     /// same `token`
     void requestMemory(ulong address, size_t length, ulong token);
+    /// writes `bytes` to memory at `address` (#653); answered with `DebuggerCallback.onMemoryWritten()` with the
+    /// same `token`
+    void writeMemory(ulong address, const(ubyte)[] bytes, ulong token);
 }
 
 interface DebuggerCallback : ProgramExecutionStatusListener {
@@ -473,6 +476,8 @@ interface DebuggerCallback : ProgramExecutionStatusListener {
     /// the memory requested with `Debugger.requestMemory()` (#653): the readable parts of the range, in address
     /// order; bytes that aren't in a block can't be read. Empty and the debugger's error if none can be read
     void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error);
+    /// the result of `Debugger.writeMemory()` (#653): null, or the debugger's error
+    void onMemoryWritten(ulong token, ulong address, size_t length, string error);
 }
 
 /// the `DebugVariable.id` of a watch expression's value (#650): not a D identifier, so it can't be the id of a local
@@ -613,6 +618,10 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {
         _callbackDelegate( delegate() { _callback.onMemory(token, address, length, blocks, error); } );
     }
+    /// a memory write (#653)
+    void onMemoryWritten(ulong token, ulong address, size_t length, string error) {
+        _callbackDelegate( delegate() { _callback.onMemoryWritten(token, address, length, error); } );
+    }
 
     void onResponse(ResponseCode code, string msg) {
         _callbackDelegate( delegate() { _callback.onResponse(code, msg); } );
@@ -712,6 +721,11 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     /// reads memory (#653)
     void requestMemory(ulong address, size_t length, ulong token) {
         _debugger.postRequest(delegate() { _debugger.requestMemory(address, length, token); });
+    }
+    /// writes memory (#653)
+    void writeMemory(ulong address, const(ubyte)[] bytes, ulong token) {
+        immutable(ubyte)[] copy = bytes.idup; // the caller may change its array before the request runs
+        _debugger.postRequest(delegate() { _debugger.writeMemory(address, copy, token); });
     }
 
     /// update list of breakpoints

@@ -108,6 +108,7 @@ enum IDEActions : int {
     BreakpointsDisableAll,
     BreakpointsDeleteAll,
     BreakpointEditCondition,
+    DebugShowVariableInMemory,
 }
 
 __gshared static this() {
@@ -185,6 +186,9 @@ const Action ACTION_DEBUG_ADD_WATCH = (new Action(IDEActions.DebugAddWatch, "MEN
 const Action ACTION_DEBUG_ADD_VARIABLE_WATCH = new Action(IDEActions.DebugAddVariableWatch, "MENU_DEBUG_ADD_WATCH"c, null);
 /// a new value for a variable of the Variables or Watch panel (#651)
 const Action ACTION_DEBUG_SET_VARIABLE_VALUE = new Action(IDEActions.DebugSetVariableValue, "MENU_DEBUG_SET_VALUE"c, null);
+/// the memory of a variable of the Variables or Watch panel in the Memory tab (#653)
+const Action ACTION_DEBUG_SHOW_VARIABLE_IN_MEMORY = new Action(IDEActions.DebugShowVariableInMemory,
+    "MENU_DEBUG_SHOW_IN_MEMORY"c, null);
 /// a watch expression typed in (#650)
 const Action ACTION_DEBUG_NEW_WATCH = new Action(IDEActions.DebugNewWatch, "MENU_DEBUG_NEW_WATCH"c, null);
 const Action ACTION_DEBUG_EDIT_WATCH = new Action(IDEActions.DebugEditWatch, "MENU_DEBUG_EDIT_WATCH"c, null);

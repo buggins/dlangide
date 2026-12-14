@@ -1572,6 +1572,8 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
 
     /// the debugger has no memory commands (mago-mi): its error, sent for each memory request without asking again
     private string _memoryError;
+    /// the debugger has no write command: its error, sent for each write; reads are still sent
+    private string _memoryWriteError;
     /// the bytes of each read when a range can't be read as a whole (#653): lldb-mi reads a range only if all of it
     /// is readable, GDB only if its start is
     enum MEMORY_CHUNK_SIZE = 16;
@@ -1711,6 +1713,40 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             if (undefined)
                 _memoryError = msg;
             _done(null, msg, undefined);
+        }
+        override void onOtherResult() { onError(); }
+    }
+
+    /// writes memory (#653) with `-data-write-memory-bytes` (GDB and lldb-mi)
+    void writeMemory(ulong address, const(ubyte)[] bytes, ulong token) {
+        string cached = _memoryWriteError !is null ? _memoryWriteError : _memoryError;
+        if (cached !is null) {
+            _callback.onMemoryWritten(token, address, bytes.length, cached);
+            return;
+        }
+        submitRequest(new MemoryWriteRequest(address, bytes, token));
+    }
+
+    class MemoryWriteRequest : GDBRequest {
+        private ulong _address, _token;
+        private size_t _length;
+        this(ulong address, const(ubyte)[] bytes, ulong token) {
+            import std.format : format;
+            _address = address;
+            _length = bytes.length;
+            _token = token;
+            command = format("-data-write-memory-bytes 0x%x %(%02x%)", address, bytes);
+        }
+        override void onResult() {
+            _callback.onMemoryWritten(_token, _address, _length, null);
+        }
+        override void onError() {
+            string msg = params ? params.getString("msg") : null;
+            if (!msg.length)
+                msg = "-data-write-memory-bytes failed";
+            if (isUndefinedCommand(params))
+                _memoryWriteError = msg;
+            _callback.onMemoryWritten(_token, _address, _length, msg);
         }
         override void onOtherResult() { onError(); }
     }
@@ -2347,6 +2383,7 @@ unittest {
         }
         void onAddress(ulong token, string expression, ulong address, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
+        void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
     }
     auto gdb = new GDBInterface();
     auto recorder = new Recorder;
@@ -2429,7 +2466,8 @@ unittest {
 }
 
 // memory (#653): an expression's address from a one-byte read, else from its value; ranges that can't be read as
-// a whole are read again in chunks; a debugger without the commands (mago-mi): its error, at once for later requests
+// a whole are read again in chunks; writes; a debugger without the commands (mago-mi): its error, at once for later
+// requests
 unittest {
     static class Recorder : DebuggerCallback {
         string[] results;
@@ -2457,6 +2495,10 @@ unittest {
             foreach (b; blocks)
                 s ~= format(" 0x%x:%(%02x%)", b.address, b.bytes);
             results ~= s ~ (error is null ? "" : " error " ~ error);
+        }
+        void onMemoryWritten(ulong token, ulong address, size_t length, string error) {
+            import std.format : format;
+            results ~= format("%d written 0x%x %d", token, address, length) ~ (error is null ? "" : " error " ~ error);
         }
     }
     auto gdb = new GDBInterface();
@@ -2532,6 +2574,18 @@ unittest {
     assert(recorder.results == ["7 0x0 32 error Unable to read memory.", "8 0x0 16 error Unable to read memory."]);
     assert(gdb._requests._pendingRequests.length == 16);
 
+    // writes: the bytes in hex; the result or the error
+    recorder.results = null;
+    ubyte[] bytes = [0x0a, 0xff, 0x00];
+    gdb.writeMemory(0x7fffffffdb20, bytes, 9);
+    assert(pending(16).command == "-data-write-memory-bytes 0x7fffffffdb20 0aff00");
+    pending(16).params = parseMI(``);
+    pending(16).onResult();
+    gdb.writeMemory(0x401000, [0x90], 10);
+    pending(17).params = parseMI(`msg="Could not write memory to address 0x401000"`);
+    pending(17).onError();
+    assert(recorder.results == ["9 written 0x7fffffffdb20 3", "10 written 0x401000 1 error Could not write memory to address 0x401000"]);
+
     // lldb-mi evaluates in the selected frame: the thread and frame are selected first
     auto lldb = new GDBInterface();
     lldb.setDebuggerCallback(recorder);
@@ -2556,6 +2610,22 @@ unittest {
     assert(recorder.results == ["1 0x1000 64 error Undefined MI command: 12-data-read-memory-bytes 0x1000 64",
         "2 &x 0x0 error Undefined MI command: 12-data-read-memory-bytes 0x1000 64",
         "3 0x1000 16 error Undefined MI command: 12-data-read-memory-bytes 0x1000 64"]);
+    // a write: the same; a write first: later writes get its error, reads are still sent
+    recorder.results = null;
+    mago.writeMemory(0x1000, [1], 4);
+    auto mago3 = new GDBInterface();
+    mago3.setDebuggerCallback(recorder);
+    mago3.writeMemory(0x1000, [1], 1);
+    assert(mago3._requests._pendingRequests[0].command == "-data-write-memory-bytes 0x1000 01");
+    mago3._requests._pendingRequests[0].params = parseMI(`msg="Undefined MI command: 7-data-write-memory-bytes 0x1000 01",code="undefined-command"`);
+    mago3._requests._pendingRequests[0].onError();
+    mago3.requestMemory(0x1000, 16, 2);
+    mago3.writeMemory(0x1000, [2], 3);
+    assert(mago._requests._pendingRequests.length == 1 && mago3._requests._pendingRequests.length == 2);
+    assert(mago3._requests._pendingRequests[1].command == "-data-read-memory-bytes 0x1000 16");
+    assert(recorder.results == ["4 written 0x1000 1 error Undefined MI command: 12-data-read-memory-bytes 0x1000 64",
+        "1 written 0x1000 1 error Undefined MI command: 7-data-write-memory-bytes 0x1000 01",
+        "3 written 0x1000 1 error Undefined MI command: 7-data-write-memory-bytes 0x1000 01"]);
     // an expression first: the same
     auto mago2 = new GDBInterface();
     mago2.setDebuggerCallback(recorder);
@@ -2597,6 +2667,7 @@ unittest {
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
+        void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
     }
     auto gdb = new GDBInterface();
     auto recorder = new Recorder;
@@ -2672,6 +2743,7 @@ unittest {
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
+        void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
         void onVariableAssigned(ulong generation, string id, bool success, string message) {
             results ~= to!string(generation) ~ " " ~ id ~ " " ~ to!string(success) ~ " " ~ (message is null ? "null" : message);
         }
@@ -2717,6 +2789,7 @@ unittest {
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
+        void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
         void onVariableValues(ulong generation, string[] ids, string[] values) {
             valueReplies++;
             valueIds = ids;
@@ -2810,6 +2883,7 @@ unittest {
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
+        void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
     }
     Breakpoint bp(int line, string condition = null, bool enabled = true) {
         auto b = new Breakpoint();
@@ -2945,6 +3019,7 @@ unittest {
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
+        void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
     }
     auto gdb = new GDBInterface();
     auto recorder = new Recorder;
@@ -3012,6 +3087,7 @@ unittest {
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
+        void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
     }
     enum frame = `frame={addr="0x00005555555686f0",func="D main",args=[],file="source/app.d",`
         ~ `fullname="/src/source/app.d",line="12",arch="i386:x86-64"}`;
