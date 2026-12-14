@@ -37,14 +37,20 @@ struct MemoryRow {
     The hex rows of the Memory tab (#653): the address, 16 bytes in hex and as characters. Rows are read when they
     come into view (`memoryRequested`) and kept until the next stop (`newStop()`), whose rows mark the bytes that
     changed. Bytes that can't be read show as `??`. The cursor is a byte: arrow keys, Page Up/Down, Home/End; the
-    mouse wheel scrolls; any address can be scrolled to.
+    mouse wheel scrolls; any address can be scrolled to. Two hex digits typed on a byte write it
+    (`memoryWriteRequested`) and move the cursor to the next byte; the rows are read again when all writes are
+    answered.
 */
 class HexView : Widget {
     /// asks for `length` bytes from `address`, answered with `onMemory()` with the same `token`; false if they
     /// can't be read now (the program isn't paused)
     bool delegate(ulong address, size_t length, ulong token) memoryRequested;
-    /// the last error of a read, null after a read with readable bytes
+    /// the last error of a read, null after a read with readable bytes; the error of a failed write, kept until the
+    /// next write, address or stop
     void delegate(string error) memoryError;
+    /// asks to write `bytes` at `address`, answered with `onMemoryWritten()` with the same `token`; false if they
+    /// can't be written now
+    bool delegate(ulong address, const(ubyte)[] bytes, ulong token) memoryWriteRequested;
 
     private bool _hasAddress;
     /// the address of the first row shown, a multiple of MEMORY_ROW_BYTES
@@ -56,6 +62,16 @@ class HexView : Widget {
     private MemoryRow[ulong] _previous;
     /// rows requested and not answered
     private bool[ulong] _pending;
+    /// rows shown with the bytes read before a write: read again, shown until their new bytes arrive
+    private bool[ulong] _stale;
+    /// writes not answered, by token
+    private bool[ulong] _writes;
+    /// a write succeeded since the rows were last read again after writes
+    private bool _written;
+    /// the error of the last failed write, shown again after reads with readable bytes
+    private string _writeError;
+    /// the first digit typed on the cursor's byte, -1 if none
+    private int _typedDigit = -1;
     /// new at each stop: answers to older requests (and to another tab's) are dropped
     private ulong _token;
     private int _visibleRows = 1;
@@ -98,6 +114,8 @@ class HexView : Widget {
     /// shows the memory at `address`: its row first, the cursor on it
     void goTo(ulong address) {
         _hasAddress = true;
+        _typedDigit = -1;
+        _writeError = null;
         _cursor = address;
         _top = rowAddress(address) > MEMORY_MAX_TOP ? MEMORY_MAX_TOP : rowAddress(address);
         requestMissingRows();
@@ -109,6 +127,9 @@ class HexView : Widget {
         _previous = _rows;
         _rows = null;
         _pending = null;
+        _stale = null;
+        _typedDigit = -1;
+        _writeError = null;
         _token = nextMemoryToken();
         requestMissingRows();
         invalidate();
@@ -123,7 +144,7 @@ class HexView : Widget {
         bool any;
         foreach (i; 0 .. _visibleRows + 1) {
             ulong row = _top + cast(ulong)i * MEMORY_ROW_BYTES;
-            if (row in _rows || row in _pending)
+            if ((row in _rows && !(row in _stale)) || row in _pending)
                 continue;
             if (!any)
                 first = row;
@@ -157,10 +178,89 @@ class HexView : Widget {
             }
             _rows[row] = r;
             _pending.remove(row);
+            _stale.remove(row);
         }
         if (memoryError)
-            memoryError(blocks.length ? null : error);
+            memoryError(blocks.length ? _writeError : error);
         invalidate();
+    }
+
+    /**
+        Reads the rows again (after a write, or a variable set to a value): the rows shown stay until their new bytes
+        arrive, the others are dropped; bytes are still marked against the previous stop.
+    */
+    void refresh() {
+        MemoryRow[ulong] shown;
+        _stale = null;
+        foreach (i; 0 .. _visibleRows + 1) {
+            ulong row = _top + cast(ulong)i * MEMORY_ROW_BYTES;
+            if (MemoryRow* r = row in _rows) {
+                shown[row] = *r;
+                _stale[row] = true;
+            }
+        }
+        _rows = shown;
+        _pending = null;
+        _token = nextMemoryToken(); // answers to reads before the write are dropped
+        requestMissingRows();
+        invalidate();
+    }
+
+    /// a hex digit typed on the cursor's byte: the second one writes the byte; false if the byte can't be written
+    /// (not read, unreadable, a write can't be requested now)
+    bool typeDigit(int digit) {
+        ubyte old;
+        if (!_hasAddress || digit < 0 || digit > 15 || !byteAt(_cursor, old) || !memoryWriteRequested)
+            return false;
+        if (_typedDigit < 0) {
+            _typedDigit = digit;
+            invalidate();
+            return true;
+        }
+        ubyte value = cast(ubyte)(_typedDigit << 4 | digit);
+        _typedDigit = -1;
+        ulong token = nextMemoryToken();
+        ubyte[1] bytes = [value];
+        if (!memoryWriteRequested(_cursor, bytes[], token)) {
+            invalidate();
+            return false;
+        }
+        _writes[token] = true;
+        _writeError = null;
+        // shown until the row is read again
+        ulong row = rowAddress(_cursor);
+        _rows[row].bytes[cast(size_t)(_cursor - row)] = value;
+        _token = nextMemoryToken(); // a read sent before the write would show the old byte
+        _pending = null;
+        moveCursor(1); // (stays on the last byte of the address space)
+        return true;
+    }
+
+    /// the first digit typed on the cursor's byte, -1 if none
+    @property int typedDigit() const { return _typedDigit; }
+
+    /**
+        The result of a write asked for with `memoryWriteRequested`: an error is shown; when no other write is
+        pending, the rows are read again. True if the written memory has changed since this last returned true: all
+        writes are answered and at least one succeeded (variables and registers may show other values now).
+    */
+    bool onMemoryWritten(ulong token, string error) {
+        if (!(token in _writes))
+            return false;
+        _writes.remove(token);
+        if (error !is null) {
+            _writeError = error;
+            if (memoryError)
+                memoryError(error);
+        } else {
+            _written = true;
+        }
+        if (_writes.length)
+            return false;
+        refresh();
+        bool written = _written;
+        _written = false;
+        return written;
     }
 
     /// true if the byte at `address` is read and differs from the previous stop's
@@ -192,6 +292,7 @@ class HexView : Widget {
     void moveCursor(long delta) {
         if (!_hasAddress)
             return;
+        _typedDigit = -1;
         if (delta < 0)
             _cursor = _cursor < cast(ulong)(-delta) ? 0 : _cursor - cast(ulong)(-delta);
         else
@@ -240,8 +341,22 @@ class HexView : Widget {
                 case KeyCode.PAGEDOWN: moveCursor(page); return true;
                 case KeyCode.HOME: moveCursor(-inRow); return true;
                 case KeyCode.END: moveCursor(MEMORY_ROW_BYTES - 1 - inRow); return true;
+                case KeyCode.ESCAPE:
+                    if (_typedDigit < 0)
+                        break;
+                    _typedDigit = -1;
+                    invalidate();
+                    return true;
                 default:
                     break;
+            }
+        }
+        if (event.action == KeyAction.Text && _hasAddress && event.text.length == 1
+                && !(event.flags & (KeyFlag.Control | KeyFlag.Alt))) {
+            int digit = hexDigitValue(event.text[0]);
+            if (digit >= 0) {
+                typeDigit(digit);
+                return true;
             }
         }
         return super.onKeyEvent(event);
@@ -261,6 +376,7 @@ class HexView : Widget {
             int b = byteAtColumn((event.x - rc.left) / _charWidth);
             if (_hasAddress && row >= 0 && b >= 0) {
                 _cursor = _top + cast(ulong)row * MEMORY_ROW_BYTES + b; // _top <= MEMORY_MAX_TOP: no overflow
+                _typedDigit = -1;
                 ensureCursorShown();
                 requestMissingRows();
                 invalidate();
@@ -324,12 +440,35 @@ class HexView : Widget {
                 ubyte v;
                 bool readable = byteAt(a, v);
                 uint color = readable && isChanged(a) ? changedColor : textColor;
-                f.drawText(buf, rc.left + hexColumn(i) * _charWidth, y, readable ? hexByte(v) : "??"d, color);
+                dstring hex = readable ? hexByte(v) : "??"d;
+                if (a == _cursor && _typedDigit >= 0)
+                    hex = [hexByte(cast(ubyte)_typedDigit)[1], '_'];
+                f.drawText(buf, rc.left + hexColumn(i) * _charWidth, y, hex, color);
                 dchar[1] ch = [readable ? printableChar(v) : '?'];
                 f.drawText(buf, rc.left + asciiColumn(i) * _charWidth, y, ch[], color);
             }
         }
     }
+}
+
+/// the expression of a variable's address for "Show in memory": `&x`, `&s.a[1]`, `&(*p)`
+string addressOfExpression(string expr) {
+    foreach (char ch; expr)
+        if (!(ch == '_' || ch == '.' || ch == '[' || ch == ']' || (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z')
+                || (ch >= 'A' && ch <= 'Z') || ch >= 0x80))
+            return "&(" ~ expr ~ ")";
+    return "&" ~ expr;
+}
+
+/// the value of a hex digit, -1 for other characters
+int hexDigitValue(dchar ch) {
+    if (ch >= '0' && ch <= '9')
+        return ch - '0';
+    if (ch >= 'a' && ch <= 'f')
+        return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F')
+        return ch - 'A' + 10;
+    return -1;
 }
 
 /// the address of the row of `address`
@@ -473,6 +612,13 @@ class MemoryPanel : VerticalLayout {
     /// moves the focus to the address field
     void focusAddress() {
         _addressEdit.setFocus();
+    }
+
+    /// puts `text` into the address field and goes to it ("Show in memory" of a variable)
+    void showExpression(string text) {
+        import std.utf : toUTF32;
+        _addressEdit.text = toUTF32(text);
+        goToText(text);
     }
 
     /// shows a number at once; asks the debugger for the address of an expression
@@ -633,6 +779,159 @@ unittest {
     assert(reopened.isRowRead(0x1000));
 }
 
+// editing (#653): two hex digits write the cursor's byte, shown at once, and move the cursor; the rows are read
+// again after the answer (the rows shown stay until then, others when shown again; reads sent before the write are
+// dropped); bytes not read or unreadable can't be typed over; Escape, moving the cursor or the next stop drops a
+// first digit
+unittest {
+    import dlangui.widgets.styles : currentTheme, createDefaultTheme;
+    bool themeCreated = currentTheme is null;
+    if (themeCreated)
+        currentTheme = createDefaultTheme();
+    scope(exit)
+        if (themeCreated)
+            currentTheme = null;
+    auto view = new HexView("rows");
+    scope (exit) destroy(view);
+    import std.format : format;
+    string[] log;
+    ulong readToken, writeToken;
+    bool paused = true;
+    view.memoryRequested = delegate(ulong address, size_t length, ulong token) {
+        if (!paused)
+            return false;
+        readToken = token;
+        log ~= format("read 0x%x %d", address, length);
+        return true;
+    };
+    view.memoryWriteRequested = delegate(ulong address, const(ubyte)[] bytes, ulong token) {
+        if (!paused)
+            return false;
+        writeToken = token;
+        log ~= format("write 0x%x %(%02x%)", address, bytes);
+        return true;
+    };
+    string lastError;
+    view.memoryError = delegate(string error) { lastError = error; };
+    view.layout(Rect(0, 0, 800, 4 + 16 * 2)); // 2 rows
+    view.goTo(0x100e);
+    assert(log == ["read 0x1000 48"]);
+    ulong firstRead = readToken;
+    // not read yet: nothing typed
+    assert(!view.typeDigit(1) && view.typedDigit == -1);
+    view.onMemory(readToken, 0x1000, 48, [MemoryBlock(0x1000, [0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+        0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x50, 0x51])], null);
+    ubyte v;
+
+    // two digits (typed as characters): the byte is written and shown, the cursor moves on
+    view.onKeyEvent(new KeyEvent(KeyAction.Text, 0, 0, "a"d));
+    assert(view.typedDigit == 10 && log.length == 1 && view.byteAt(0x100e, v) && v == 0x4f);
+    view.onKeyEvent(new KeyEvent(KeyAction.Text, 0, 0, "B"d));
+    assert(log == ["read 0x1000 48", "write 0x100e ab"] && view.typedDigit == -1);
+    assert(view.byteAt(0x100e, v) && v == 0xab && view.cursorAddress == 0x100f);
+    ulong firstWrite = writeToken;
+    // the next byte while the first write isn't answered; not a digit, with Ctrl: not typed
+    assert(!view.onKeyEvent(new KeyEvent(KeyAction.Text, 0, 0, "g"d)) && view.typedDigit == -1);
+    view.onKeyEvent(new KeyEvent(KeyAction.Text, 0, KeyFlag.Control, "1"d));
+    assert(view.typedDigit == -1);
+    view.typeDigit(0);
+    view.typeDigit(7);
+    assert(log[$ - 1] == "write 0x100f 07" && view.cursorAddress == 0x1010);
+    // a read answered after the write was sent is dropped (it has the old byte)
+    view.onMemory(firstRead, 0x1000, 48, [MemoryBlock(0x1000, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x4f])], null);
+    assert(view.byteAt(0x100e, v) && v == 0xab);
+
+    // the answers: the rows shown are read again after the last one, and shown until then
+    size_t reads = log.length;
+    ulong secondWrite = writeToken;
+    assert(!view.onMemoryWritten(firstWrite, null) && log.length == reads);
+    assert(!view.onMemoryWritten(firstWrite, null) && log.length == reads); // answered: not again
+    assert(view.onMemoryWritten(secondWrite, null));
+    assert(log.length == reads + 1 && log[$ - 1] == "read 0x1000 48" && lastError is null);
+    assert(view.byteAt(0x100e, v) && v == 0xab && view.byteAt(0x1010, v) && v == 0x51);
+    assert(!view.onMemoryWritten(secondWrite, null) && log.length == reads + 1);
+    view.onMemory(readToken, 0x1000, 48, [MemoryBlock(0x1000, [0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+        0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0xab, 0x07, 0x51])], null);
+    assert(view.byteAt(0x100f, v) && v == 0x07);
+
+    // a failed write: its error, kept after the rows are read again; the byte read again shows the old value
+    view.goTo(0x1001);
+    view.typeDigit(0xf);
+    view.typeDigit(0xf);
+    assert(!view.onMemoryWritten(writeToken, "Could not write memory"));
+    assert(lastError == "Could not write memory" && log[$ - 1] == "read 0x1000 48");
+    view.onMemory(readToken, 0x1000, 48, [MemoryBlock(0x1000, [0x41, 0x42])], null);
+    assert(view.byteAt(0x1001, v) && v == 0x42 && lastError == "Could not write memory");
+    // one failed, one written: changed; the error stays until the next write
+    view.goTo(0x1000);
+    view.typeDigit(0xf);
+    view.typeDigit(0xf);
+    ulong failedWrite = writeToken;
+    view.typeDigit(1);
+    view.typeDigit(1);
+    assert(!view.onMemoryWritten(writeToken, null));
+    assert(view.onMemoryWritten(failedWrite, "Could not write memory"));
+    view.onMemory(readToken, 0x1000, 48, [MemoryBlock(0x1000, [0x41, 0x42, 0x11])], null);
+    assert(lastError == "Could not write memory");
+    view.typeDigit(2);
+    view.typeDigit(2);
+    assert(view.onMemoryWritten(writeToken, null));
+    view.onMemory(readToken, 0x1000, 48, [MemoryBlock(0x1000, [0x41, 0x42, 0x11, 0x22])], null);
+    assert(lastError is null);
+    // a new address or stop drops the error
+    view.typeDigit(0xf);
+    view.typeDigit(0xf);
+    view.onMemoryWritten(writeToken, "Could not write memory");
+    view.goTo(0x1001);
+    view.onMemory(readToken, 0x1000, 48, [MemoryBlock(0x1000, [0x41, 0x42])], null);
+    assert(lastError is null);
+    view.typeDigit(0xf);
+    view.typeDigit(0xf);
+    view.onMemoryWritten(writeToken, "Could not write memory");
+    view.newStop();
+    view.onMemory(readToken, 0x1000, 48, [MemoryBlock(0x1000, [0x41, 0x42])], null);
+    assert(lastError is null);
+
+    // a first digit is dropped by Escape, by moving the cursor, by the next stop
+    view.goTo(0x1001);
+    assert(view.typeDigit(1) && view.typedDigit == 1);
+    assert(view.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.ESCAPE, 0)) && view.typedDigit == -1);
+    view.typeDigit(1);
+    view.moveCursor(-1);
+    assert(view.typedDigit == -1);
+    view.typeDigit(1);
+    view.newStop();
+    assert(view.typedDigit == -1);
+    // unreadable: not typed over; not paused: no write, nothing changed
+    view.onMemory(readToken, 0x1000, 48, [MemoryBlock(0x1000, [0x41])], null);
+    view.goTo(0x1001);
+    assert(!view.typeDigit(1));
+    view.goTo(0x1000);
+    paused = false;
+    reads = log.length;
+    view.typeDigit(1);
+    assert(!view.typeDigit(2) && log.length == reads && view.byteAt(0x1000, v) && v == 0x41);
+    assert(view.cursorAddress == 0x1000 && view.typedDigit == -1);
+
+    // after a write's answer: rows requested before it are requested again, rows not shown are read again when
+    // shown, rows read again aren't requested once more
+    paused = true;
+    view.typeDigit(1);
+    view.typeDigit(2);
+    assert(log[$ - 1] == "write 0x1000 12");
+    ulong lastWrite = writeToken;
+    view.scrollRows(2);
+    assert(log[$ - 1] == "read 0x1030 32"); // not answered
+    view.onMemoryWritten(lastWrite, null);
+    assert(log[$ - 1] == "read 0x1020 48");
+    view.onMemory(readToken, 0x1020, 48, [MemoryBlock(0x1020, [1])], null);
+    reads = log.length;
+    view.requestMissingRows();
+    assert(log.length == reads);
+    view.scrollRows(-2);
+    assert(log.length == reads + 1 && log[$ - 1] == "read 0x1000 32");
+}
+
 unittest {
     assert(hexColumn(0) == 20 && hexColumn(7) == 41 && hexColumn(8) == 45 && hexColumn(15) == 66);
     assert(asciiColumn(0) == 70 && asciiColumn(15) == 85 && ROW_COLUMNS == 86);
@@ -642,6 +941,11 @@ unittest {
     assert(rowAddressText(0x7fffffffdb20) == "0x00007fffffffdb20"d && hexByte(0x0a) == "0a"d && hexByte(0xff) == "ff"d);
     assert(printableChar('A') == 'A' && printableChar(0x1f) == '.' && printableChar(0x7f) == '.');
     assert(rowAddress(0x1234) == 0x1230);
+    assert(hexDigitValue('0') == 0 && hexDigitValue('9') == 9 && hexDigitValue('a') == 10 && hexDigitValue('F') == 15);
+    assert(hexDigitValue('g') == -1 && hexDigitValue('/') == -1 && hexDigitValue(':') == -1 && hexDigitValue('`') == -1);
+    assert(hexDigitValue('@') == -1 && hexDigitValue('G') == -1);
+    assert(addressOfExpression("x") == "&x" && addressOfExpression("s.a[1]") == "&s.a[1]");
+    assert(addressOfExpression("*p") == "&(*p)" && addressOfExpression("(cast(int*)q)[0]") == "&((cast(int*)q)[0])");
 
     ulong a;
     assert(parseAddressText("0x1F", a) && a == 31 && parseAddressText(" 0X10 ", a) && a == 16);

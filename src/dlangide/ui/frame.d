@@ -2924,8 +2924,8 @@ unittest {
         "file context menu": WorkspacePanel.filePopupMenuItems(),
         "editor context menu": DSourceEdit.editorPopupMenuItems(),
         "editor left pane menu": leftPane,
-        "variable context menu": VariablesWindow.variableMenuItems(true, true),
-        "watch context menu": WatchExpressionsWindow.watchMenuItems(true),
+        "variable context menu": VariablesWindow.variableMenuItems(true, true, true),
+        "watch context menu": WatchExpressionsWindow.watchMenuItems(true, true),
         "breakpoint context menu (enabled)": BreakpointsWidget.breakpointMenuItems(true, true, true),
         "breakpoint context menu (disabled)": BreakpointsWidget.breakpointMenuItems(true, false, true),
     ];

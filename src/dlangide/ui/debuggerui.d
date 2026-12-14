@@ -186,9 +186,21 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             view.hexView.onMemory(token, address, length, blocks, error);
     }
 
+    /// a byte written in the Memory tab (#653): the tab reads its rows again after the last pending write; if one of
+    /// the writes succeeded, the context of the frame shown is requested again (the panels update their values in
+    /// place)
+    void onMemoryWritten(ulong token, ulong address, size_t length, string error) {
+        if (_finished)
+            return;
+        // the variables and registers are read again once, after the last of the bytes typed is written
+        MemoryPanel view = _ide.memoryView;
+        if (view && view.hexView.onMemoryWritten(token, error) && _state == DebuggingState.paused)
+            _debugger.requestDebugContextInfo(currentThreadId, _currentFrame);
+    }
+
     /**
-        Opens the Memory tab (#653) and connects it: memory is read and expressions are evaluated (in the frame shown)
-        only while the program is paused.
+        Opens the Memory tab (#653) and connects it: memory is read and written and expressions are evaluated (in the
+        frame shown) only while the program is paused.
     */
     private void showMemory() {
         MemoryPanel view = _ide.showMemory();
@@ -202,6 +214,12 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
             if (_finished || _state != DebuggingState.paused)
                 return false;
             _debugger.requestMemory(address, length, token);
+            return true;
+        };
+        view.hexView.memoryWriteRequested = delegate(ulong address, const(ubyte)[] bytes, ulong token) {
+            if (_finished || _state != DebuggingState.paused)
+                return false;
+            _debugger.writeMemory(address, bytes, token);
             return true;
         };
         if (view.hexView.hasAddress)
@@ -218,8 +236,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
 
     /**
         The result of an assignment (#651): after a successful one the context of the frame shown is requested again
-        (other values may depend on the changed one; the panels update in place); a failed one shows the
-        debugger's error.
+        (other values may depend on the changed one; the panels update in place) and the Memory tab reads its rows
+        again (#653); a failed one shows the debugger's error.
     */
     void onVariableAssigned(ulong generation, string id, bool success, string message) {
         Log.d("Variable assigned: ", id, " ", success, " ", message);
@@ -228,6 +246,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         if (success) {
             if (_state == DebuggingState.paused)
                 _debugger.requestDebugContextInfo(currentThreadId, _currentFrame);
+            if (MemoryPanel memory = _ide.memoryView)
+                memory.hexView.refresh(); // the variable's bytes (#653)
             return;
         }
         if (_ide && _ide.window)
@@ -546,6 +566,14 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         _watchPanel.registersRequested = delegate(ulong threadId, int frame, ulong token, bool all) {
             if (!_finished && _state == DebuggingState.paused)
                 _debugger.requestRegisters(threadId, frame, token, all);
+        };
+        // "Show in memory" (#653): the variable's address in the frame shown
+        _watchPanel.showMemoryRequested = delegate(string addressExpression) {
+            if (_finished || _state != DebuggingState.paused)
+                return;
+            showMemory();
+            if (MemoryPanel view = _ide.memoryView)
+                view.showExpression(addressExpression);
         };
         _watchPanel.paused = _state == DebuggingState.paused;
         _watchPanel.watchExpressions = _watchExpressions;

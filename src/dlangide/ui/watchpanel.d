@@ -6,6 +6,7 @@ import std.string : format, indexOf;
 import std.utf : toUTF32, toUTF8;
 import ddebug.common.debugger;
 import dlangide.ui.commands;
+import dlangide.ui.memoryview : addressOfExpression;
 
 /// the suffix of the id of the placeholder child shown while a variable's children are requested (#637)
 enum LOADING_ITEM_ID_SUFFIX = "\n...";
@@ -378,40 +379,57 @@ class VariablesWindow : TreeGridWidget {
 
     /// called with the expression of a variable to watch (#650)
     void delegate(string expression) addWatchRequested;
+    /// called with the expression of a variable's address to show in the Memory tab (#653)
+    void delegate(string addressExpression) showMemoryRequested;
     /// the item the popup menu was shown for
     protected TreeItem _menuItem;
     /// the expressions of the variables shown, by id (`DebugVariable.expr`, #650)
     protected string[string] _exprs;
 
-    /// a popup menu with "Add watch" for the variables that have an expression (#650) and "Set value" for the ones
-    /// that can be assigned (#651)
+    /// a popup menu with "Add watch" for the variables that have an expression (#650), "Set value" for the ones
+    /// that can be assigned (#651) and "Show in memory" for the ones with an expression (#653)
     protected void initPopupMenu() {
         popupMenu = delegate(TreeItems source, TreeItem item) {
             bool watch = addWatchRequested && (item.id in _exprs);
             bool assign = assignRequested && (item.id in _editable);
-            if (!watch && !assign)
+            bool memory = showMemoryRequested && memoryExpression(item).length;
+            if (!watch && !assign && !memory)
                 return cast(MenuItem)null;
             _menuItem = item;
             selectItem(item);
-            return variableMenuItems(watch, assign);
+            return variableMenuItems(watch, assign, memory);
         };
         menuItemAction = delegate(const Action a) {
             return handleVariableAction(a.id, _menuItem);
         };
     }
 
-    /// the context menu of a variable: Add watch, Set value (a function for the unittest of the access keys, #630)
-    package static MenuItem variableMenuItems(bool watch, bool assign) {
+    /// the context menu of a variable: Add watch, Set value, Show in memory (a function for the unittest of the access
+    /// keys, #630)
+    package static MenuItem variableMenuItems(bool watch, bool assign, bool memory) {
         MenuItem menu = new MenuItem(null);
         if (watch)
             menu.add(ACTION_DEBUG_ADD_VARIABLE_WATCH);
         if (assign)
             menu.add(ACTION_DEBUG_SET_VARIABLE_VALUE);
+        if (memory)
+            menu.add(ACTION_DEBUG_SHOW_VARIABLE_IN_MEMORY);
         return menu;
     }
 
-    /// Add watch and Set value for `item`
+    /// the expression of the variable of `item` for "Show in memory" (#653), null if it has none
+    protected string memoryExpression(TreeItem item) {
+        return item ? _exprs.get(item.id, null) : null;
+    }
+
+    /// Add watch, Set value and Show in memory for `item`
     protected bool handleVariableAction(int actionId, TreeItem item) {
+        if (actionId == IDEActions.DebugShowVariableInMemory) {
+            string expr = memoryExpression(item);
+            if (expr.length && showMemoryRequested && _paused)
+                showMemoryRequested(addressOfExpression(expr));
+            return true;
+        }
         if (actionId == IDEActions.DebugAddVariableWatch && item && addWatchRequested) {
             if (string* expr = item.id in _exprs)
                 addWatchRequested(*expr);
@@ -431,6 +449,10 @@ class VariablesWindow : TreeGridWidget {
         }
         if (a.id == IDEActions.DebugSetVariableValue) {
             a.state = canEditValue(_menuItem) ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
+            return true;
+        }
+        if (a.id == IDEActions.DebugShowVariableInMemory) {
+            a.state = _paused && memoryExpression(_menuItem).length ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
             return true;
         }
         return super.handleActionStateRequest(a);
@@ -612,18 +634,30 @@ class WatchExpressionsWindow : VariablesWindow {
     }
 
     /// the context menu of the Watch tab (a function for the unittest of the access keys, #630)
-    package static MenuItem watchMenuItems(bool assign) {
+    package static MenuItem watchMenuItems(bool assign, bool memory) {
         MenuItem res = new MenuItem(null);
         res.add(ACTION_DEBUG_NEW_WATCH, ACTION_DEBUG_EDIT_WATCH, ACTION_DEBUG_REMOVE_WATCH,
             ACTION_DEBUG_REMOVE_ALL_WATCHES);
         if (assign)
             res.add(ACTION_DEBUG_SET_VARIABLE_VALUE);
+        if (memory)
+            res.add(ACTION_DEBUG_SHOW_VARIABLE_IN_MEMORY);
         return res;
+    }
+
+    /// a watch expression's own, its children's from the debugger (#653)
+    override protected string memoryExpression(TreeItem item) {
+        if (item && item is watchItem(item)) {
+            ptrdiff_t i = expressionIndex(item);
+            return i >= 0 ? _expressions[i] : null;
+        }
+        return super.memoryExpression(item);
     }
 
     override protected void initPopupMenu() {
         MenuItem menu() {
-            return watchMenuItems(_menuItem && assignRequested && (_menuItem.id in _editable)); // (#651)
+            return watchMenuItems(_menuItem && assignRequested && (_menuItem.id in _editable), // (#651)
+                showMemoryRequested && memoryExpression(_menuItem).length); // (#653)
         }
         popupMenu = delegate(TreeItems source, TreeItem item) {
             _menuItem = item;
@@ -1055,6 +1089,11 @@ class WatchPanel : DockWindow {
         _watches.childrenRequested = &onChildrenRequested;
         _locals.addWatchRequested = &onAddWatchRequested;
         _autos.addWatchRequested = &onAddWatchRequested;
+        foreach (w; [_locals, _autos, cast(VariablesWindow)_watches])
+            w.showMemoryRequested = delegate(string addressExpression) {
+                if (showMemoryRequested)
+                    showMemoryRequested(addressExpression);
+            };
         _locals.valuesRequested = &onValuesRequested;
         _autos.valuesRequested = &onValuesRequested;
         _watches.valuesRequested = &onValuesRequested;
@@ -1164,6 +1203,9 @@ class WatchPanel : DockWindow {
     }
 
     /// a variable of Locals or Autos to watch (#650)
+    /// called with the expression of a variable's address for the Memory tab (#653)
+    void delegate(string addressExpression) showMemoryRequested;
+
     protected void onAddWatchRequested(string expression) {
         string[] list = _watches.expressions;
         foreach (e; list)
@@ -1652,6 +1694,81 @@ unittest {
     assert(watches._alive);
     destroy(watches);
     assert(!watches._alive);
+}
+
+// Show in memory (#653): for variables with an expression, the address of it; in the Watch tab also for the
+// expressions themselves; enabled and run only while paused
+unittest {
+    import dlangui.widgets.styles : currentTheme, createDefaultTheme;
+    bool themeCreated = currentTheme is null;
+    if (themeCreated)
+        currentTheme = createDefaultTheme();
+    scope(exit)
+        if (themeCreated)
+            currentTheme = null;
+    DebugVariable v(string id, string expr, int numChildren = 0) {
+        auto res = new DebugVariable();
+        res.id = res.name = id;
+        res.value = "1";
+        res.expr = expr;
+        res.numChildren = numChildren;
+        return res;
+    }
+    bool hasShowInMemory(MenuItem menu) {
+        if (!menu)
+            return false;
+        foreach (i; 0 .. menu.subitemCount)
+            if (menu.subitem(i).action && menu.subitem(i).action.id == IDEActions.DebugShowVariableInMemory)
+                return true;
+        return false;
+    }
+    string[] shown;
+    auto f = new DebugFrame();
+    f.locals = new DebugVariableList();
+    f.locals.generation = 1;
+    f.locals.variables = [v("a", "a"), v("i", null), v("s", "s", 1)];
+    auto w = new VariablesWindow();
+    scope(exit) destroy(w);
+    w.setFrame(f, "place");
+    TreeItem a = w.items.findItemById("a");
+    // not connected: no menu
+    assert(w.popupMenu(w.items, a) is null);
+    w.showMemoryRequested = delegate(string expr) { shown ~= expr; };
+    w.paused = true;
+    assert(hasShowInMemory(w.popupMenu(w.items, a)) && w.popupMenu(w.items, w.items.findItemById("i")) is null);
+    assert(w.menuItemAction(ACTION_DEBUG_SHOW_VARIABLE_IN_MEMORY) && shown == ["&a"]);
+    // a child: its own expression
+    TreeItem s = w.items.findItemById("s");
+    w.childrenRequested = delegate(ulong generation, string id) {};
+    s.expand();
+    w.onVariableChildren(1, "s", [v("s.p", "*s.p")]);
+    assert(hasShowInMemory(w.popupMenu(w.items, w.items.findItemById("s.p"))));
+    w.menuItemAction(ACTION_DEBUG_SHOW_VARIABLE_IN_MEMORY);
+    assert(shown == ["&a", "&(*s.p)"]);
+    // running: disabled, nothing shown
+    w.popupMenu(w.items, a);
+    w.paused = false;
+    Action state = ACTION_DEBUG_SHOW_VARIABLE_IN_MEMORY.clone;
+    assert(w.handleActionStateRequest(state) && !state.state.enabled);
+    w.menuItemAction(ACTION_DEBUG_SHOW_VARIABLE_IN_MEMORY);
+    assert(shown.length == 2);
+    w.paused = true;
+    state = ACTION_DEBUG_SHOW_VARIABLE_IN_MEMORY.clone;
+    assert(w.handleActionStateRequest(state) && state.state.enabled);
+
+    // the Watch tab: an expression's own text
+    auto watches = new WatchExpressionsWindow();
+    scope(exit) destroy(watches);
+    watches.showMemoryRequested = delegate(string expr) { shown ~= expr; };
+    watches.paused = true;
+    watches.expressions = ["buf[1]", "x + 1"];
+    assert(hasShowInMemory(watches.popupMenu(watches.items, watches.items.findItemById(watchExpressionId("buf[1]")))));
+    watches.menuItemAction(ACTION_DEBUG_SHOW_VARIABLE_IN_MEMORY);
+    watches.popupMenu(watches.items, watches.items.findItemById(watchExpressionId("x + 1")));
+    watches.menuItemAction(ACTION_DEBUG_SHOW_VARIABLE_IN_MEMORY);
+    assert(shown[2 .. $] == ["&buf[1]", "&(x + 1)"]);
+    // below the rows: no item, not in the menu
+    assert(!hasShowInMemory(watches.cellPopupMenu(watches, 0, 5)));
 }
 
 // a frame index equal to the stack depth (a stale selection after the stack got shorter) shows no frame (#640: it
