@@ -19,6 +19,7 @@ import dlangui.core.files;
 
 import dlangide.ui.commands;
 import dlangide.ui.disassemblyview;
+import dlangide.ui.memoryview;
 import dlangide.ui.breakpointspanel;
 import dlangide.ui.wspanel;
 import dlangide.ui.outputpanel;
@@ -737,6 +738,31 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             closeTab(DISASSEMBLY_ID);
     }
 
+    static immutable MEMORY_ID = "MEMORY";
+    /// the Memory tab (#653), null if it isn't open
+    @property MemoryPanel memoryView() {
+        return cast(MemoryPanel)_tabs.tabBody(MEMORY_ID);
+    }
+    /// opens the Memory tab if it isn't open, and selects it
+    MemoryPanel showMemory() {
+        MemoryPanel view = memoryView;
+        if (!view) {
+            view = new MemoryPanel(MEMORY_ID);
+            view.applySettings(settings);
+            _tabs.addTab(view, UIString.fromId("TAB_MEMORY"c), null, true);
+        }
+        _tabs.selectTab(MEMORY_ID, true);
+        return view;
+    }
+    /// true if the Memory tab is the selected tab
+    @property bool memoryActive() {
+        return _tabs.selectedTabId == MEMORY_ID;
+    }
+    void closeMemory() {
+        if (_tabs.tabIndex(MEMORY_ID) >= 0)
+            closeTab(MEMORY_ID);
+    }
+
     /// uiState key: the Workspace Explorer follows the active editor (#341)
     enum LINK_WITH_EDITOR = "workspaceLinkWithEditor";
 
@@ -1200,6 +1226,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             case IDEActions.DebugStepIntoInstruction:
             case IDEActions.DebugStepOverInstruction:
             case IDEActions.DebugShowDisassembly:
+            case IDEActions.DebugShowMemory:
                 if (_debugHandler)
                     return _debugHandler.handleActionStateRequest(a);
                 else
@@ -1455,6 +1482,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 case IDEActions.DebugStepIntoInstruction:
                 case IDEActions.DebugStepOverInstruction:
                 case IDEActions.DebugShowDisassembly:
+                case IDEActions.DebugShowMemory:
                     if (_debugHandler)
                         return _debugHandler.handleAction(a);
                     return true;
@@ -2113,6 +2141,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 applySettings(ed, settings);
             } else if (auto view = cast(DisassemblyView)_tabs.tabBody(i)) {
                 view.applySettings(settings);
+            } else if (auto memory = cast(MemoryPanel)_tabs.tabBody(i)) {
+                memory.applySettings(settings);
             }
         }
         FontManager.fontGamma = settings.fontGamma;
@@ -2796,6 +2826,7 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem) {
         ACTION_DEBUG_STEP_INTO_INSTRUCTION,
         ACTION_DEBUG_STEP_OVER_INSTRUCTION,
         ACTION_DEBUG_SHOW_DISASSEMBLY,
+        ACTION_DEBUG_SHOW_MEMORY,
         ACTION_DEBUG_TOGGLE_BREAKPOINT, ACTION_DEBUG_ENABLE_BREAKPOINT, ACTION_DEBUG_DISABLE_BREAKPOINT,
         ACTION_DEBUG_ADD_WATCH
         );

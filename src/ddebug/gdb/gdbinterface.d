@@ -1499,11 +1499,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
     }
 
     private void submitRegisterValues(ulong threadId, int frame, ulong token, bool all) {
-        if (isLldbDebugger) {
-            // each on its own (not chained): the values are answered also if a selection fails
-            submitRequest(new GDBRequest("-thread-select " ~ to!string(threadId)));
-            submitRequest(new GDBRequest("-stack-select-frame " ~ to!string(frame)));
-        }
+        submitFrameSelection(threadId, frame);
         submitRequest(new RegisterValuesRequest(threadId, frame, token, all));
     }
 
@@ -1570,6 +1566,151 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         override void onError() {
             string msg = params ? params.getString("msg") : null;
             _callback.onRegisters(_token, null, hasOtherRegisters(), msg.length ? msg : "-data-list-register-values failed");
+        }
+        override void onOtherResult() { onError(); }
+    }
+
+    /// the debugger has no memory commands (mago-mi): its error, sent for each memory request without asking again
+    private string _memoryError;
+    /// the bytes of each read when a range can't be read as a whole (#653): lldb-mi reads a range only if all of it
+    /// is readable, GDB only if its start is
+    enum MEMORY_CHUNK_SIZE = 16;
+
+    /// selects the thread and frame for lldb-mi, which evaluates expressions in the selected frame
+    private void submitFrameSelection(ulong threadId, int frame) {
+        if (isLldbDebugger) {
+            // each on its own (not chained): the request after them is answered also if a selection fails
+            submitRequest(new GDBRequest("-thread-select " ~ to!string(threadId)));
+            submitRequest(new GDBRequest("-stack-select-frame " ~ to!string(frame)));
+        }
+    }
+
+    /**
+        The address of an expression (#653): of the memory it points to (`-data-read-memory-bytes` of one byte, which
+        takes the expression as an address); where that memory can't be read, the address in its value
+        (`-data-evaluate-expression`, `parseAddressValue()`).
+    */
+    void requestAddress(ulong threadId, int frame, string expression, ulong token) {
+        if (_memoryError !is null) {
+            _callback.onAddress(token, expression, 0, _memoryError);
+            return;
+        }
+        submitFrameSelection(threadId, frame);
+        submitRequest(new AddressRequest(threadId, frame, expression, token));
+    }
+
+    /// true for the error of a debugger without the command (GDB and mago-mi: code="undefined-command")
+    private static bool isUndefinedCommand(MIValue params) {
+        return params && params.getString("code") == "undefined-command";
+    }
+
+    class AddressRequest : GDBRequest {
+        private ulong _threadId, _token;
+        private int _frame;
+        private string _expression;
+        this(ulong threadId, int frame, string expression, ulong token) {
+            _threadId = threadId;
+            _frame = frame;
+            _expression = expression;
+            _token = token;
+            command = "-data-read-memory-bytes" ~ threadFrameParams(threadId, frame) ~ " " ~ quoteMIExpr(expression)
+                ~ " 1";
+        }
+        override void onResult() {
+            MemoryBlock[] blocks = parseMemoryBlocks(params ? params["memory"] : null);
+            if (blocks.length)
+                _callback.onAddress(_token, _expression, blocks[0].address, null);
+            else
+                onError();
+        }
+        override void onError() {
+            string msg = params ? params.getString("msg") : null;
+            if (!msg.length)
+                msg = "-data-read-memory-bytes failed";
+            if (isUndefinedCommand(params)) {
+                _memoryError = msg;
+                _callback.onAddress(_token, _expression, 0, msg);
+                return;
+            }
+            submitRequest(new AddressValueRequest(_threadId, _frame, _expression, _token, msg));
+        }
+        override void onOtherResult() { onError(); }
+    }
+
+    class AddressValueRequest : GDBRequest {
+        private ulong _token;
+        private string _expression, _readError;
+        this(ulong threadId, int frame, string expression, ulong token, string readError) {
+            _expression = expression;
+            _token = token;
+            _readError = readError;
+            command = "-data-evaluate-expression" ~ threadFrameParams(threadId, frame) ~ " " ~ quoteMIExpr(expression);
+        }
+        override void onResult() {
+            ulong address;
+            if (parseAddressValue(params ? params.getString("value") : null, address))
+                _callback.onAddress(_token, _expression, address, null);
+            else
+                _callback.onAddress(_token, _expression, 0, _readError);
+        }
+        override void onError() {
+            string msg = params ? params.getString("msg") : null;
+            _callback.onAddress(_token, _expression, 0, msg.length ? msg : _readError);
+        }
+        override void onOtherResult() { onError(); }
+    }
+
+    /**
+        Reads memory (#653) with `-data-read-memory-bytes`. A range that can't be read as a whole is read again in
+        chunks of `MEMORY_CHUNK_SIZE` bytes, one after another; the blocks of all chunks are sent together.
+    */
+    void requestMemory(ulong address, size_t length, ulong token) {
+        if (_memoryError !is null) {
+            _callback.onMemory(token, address, length, null, _memoryError);
+            return;
+        }
+        submitRequest(new MemoryRequest(address, length, delegate(MemoryBlock[] blocks, string error, bool undefined) {
+            if (error is null || undefined || length <= MEMORY_CHUNK_SIZE) {
+                _callback.onMemory(token, address, length, blocks, error);
+                return;
+            }
+            MemoryBlock[] all;
+            size_t offset = 0;
+            void next() {
+                if (offset >= length) {
+                    _callback.onMemory(token, address, length, all, all.length ? null : error);
+                    return;
+                }
+                size_t n = length - offset < MEMORY_CHUNK_SIZE ? length - offset : MEMORY_CHUNK_SIZE;
+                ulong chunk = address + offset;
+                offset += n;
+                submitRequest(new MemoryRequest(chunk, n, delegate(MemoryBlock[] b, string e, bool u) {
+                    all ~= b;
+                    next();
+                }));
+            }
+            next();
+        }));
+    }
+
+    class MemoryRequest : GDBRequest {
+        private void delegate(MemoryBlock[] blocks, string error, bool undefined) _done;
+        this(ulong address, size_t length, void delegate(MemoryBlock[] blocks, string error, bool undefined) done) {
+            import std.format : format;
+            _done = done;
+            command = format("-data-read-memory-bytes 0x%x %d", address, length);
+        }
+        override void onResult() {
+            _done(parseMemoryBlocks(params ? params["memory"] : null), null, false);
+        }
+        override void onError() {
+            string msg = params ? params.getString("msg") : null;
+            if (!msg.length)
+                msg = "-data-read-memory-bytes failed";
+            bool undefined = isUndefinedCommand(params);
+            if (undefined)
+                _memoryError = msg;
+            _done(null, msg, undefined);
         }
         override void onOtherResult() { onError(); }
     }
@@ -2204,6 +2345,8 @@ unittest {
                 s ~= format(" %d:%s=%s%s", r.number, r.name, r.value, r.general ? "" : "*");
             results ~= s ~ (hasOthers ? " others" : "") ~ (error is null ? "" : " error " ~ error);
         }
+        void onAddress(ulong token, string expression, ulong address, string error) {}
+        void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
     }
     auto gdb = new GDBInterface();
     auto recorder = new Recorder;
@@ -2285,6 +2428,147 @@ unittest {
     assert(recorder.results == ["3 error -data-list-register-names: no registers"]);
 }
 
+// memory (#653): an expression's address from a one-byte read, else from its value; ranges that can't be read as
+// a whole are read again in chunks; a debugger without the commands (mago-mi): its error, at once for later requests
+unittest {
+    static class Recorder : DebuggerCallback {
+        string[] results;
+        void onProgramExecutionStatus(ProgramExecution process, ExecutionStatus status, int exitCode) {}
+        void onDebuggerMessage(string msg) {}
+        void onProgramLoaded(bool successful, bool debugInfoLoaded) {}
+        void onDebugState(DebuggingState state, StateChangeReason reason, DebugFrame location, Breakpoint bp) {}
+        void onResponse(ResponseCode code, string msg) {}
+        void onDebugContextInfo(DebugThreadList info, ulong threadId, int frame) {}
+        void onVariableChildren(ulong generation, string id, DebugVariable[] children) {}
+        void onVariableInfo(ulong generation, DebugVariable[] variables) {}
+        void onWatchValues(ulong generation, DebugVariable[] values) {}
+        void onVariableValues(ulong generation, string[] ids, string[] values) {}
+        void onVariableAssigned(ulong generation, string id, bool success, string message) {}
+        void onBreakpointStates(BreakpointState[] states) {}
+        void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
+        void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
+        void onAddress(ulong token, string expression, ulong address, string error) {
+            import std.format : format;
+            results ~= format("%d %s 0x%x", token, expression, address) ~ (error is null ? "" : " error " ~ error);
+        }
+        void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {
+            import std.format : format;
+            string s = format("%d 0x%x %d", token, address, length);
+            foreach (b; blocks)
+                s ~= format(" 0x%x:%(%02x%)", b.address, b.bytes);
+            results ~= s ~ (error is null ? "" : " error " ~ error);
+        }
+    }
+    auto gdb = new GDBInterface();
+    auto recorder = new Recorder;
+    gdb.setDebuggerCallback(recorder);
+    GDBRequest pending(size_t i) { return gdb._requests._pendingRequests[i]; }
+
+    // an expression whose memory can be read: the block's address
+    gdb.requestAddress(1, 0, "&buf[2]", 1);
+    assert(pending(0).command == `-data-read-memory-bytes --thread 1 --frame 0 "&buf[2]" 1`);
+    pending(0).params = parseMI(`memory=[{begin="0x00007fffffffdb22",offset="0x0",end="0x00007fffffffdb23",contents="6c"}]`);
+    pending(0).onResult();
+    assert(recorder.results == ["1 &buf[2] 0x7fffffffdb22"]);
+
+    // a null pointer: the read fails, its value is the address
+    recorder.results = null;
+    gdb.requestAddress(1, 1, "p", 2);
+    pending(1).params = parseMI(`msg="Unable to read memory."`);
+    pending(1).onError();
+    assert(pending(2).command == "-data-evaluate-expression --thread 1 --frame 1 p");
+    pending(2).params = parseMI(`value="0x0"`);
+    pending(2).onResult();
+    // a value without an address: the read's error; an unknown symbol: the evaluation's
+    gdb.requestAddress(1, 0, "s", 3);
+    pending(3).params = parseMI(`msg="Unable to read memory."`);
+    pending(3).onError();
+    pending(4).params = parseMI(`value="\"hello\""`);
+    pending(4).onResult();
+    gdb.requestAddress(1, 0, "nosuch", 4);
+    pending(5).params = parseMI(`msg="No symbol \"nosuch\" in current context."`);
+    pending(5).onError();
+    pending(6).params = parseMI(`msg="No symbol \"nosuch\" in current context."`);
+    pending(6).onError();
+    assert(recorder.results == ["2 p 0x0", "3 s 0x0 error Unable to read memory.",
+        `4 nosuch 0x0 error No symbol "nosuch" in current context.`]);
+
+    // a range that can be read; GDB's partial answer: the readable blocks
+    recorder.results = null;
+    gdb.requestMemory(0x1000, 32, 5);
+    assert(pending(7).command == "-data-read-memory-bytes 0x1000 32");
+    pending(7).params = parseMI(`memory=[{begin="0x1000",offset="0x0",end="0x1002",contents="0102"},`
+        ~ `{begin="0x1010",offset="0x10",end="0x1011",contents="ff"}]`);
+    pending(7).onResult();
+    assert(recorder.results == ["5 0x1000 32 0x1000:0102 0x1010:ff"]);
+
+    // a range that can't be read as a whole: in chunks, one after another
+    recorder.results = null;
+    gdb.requestMemory(0x2000, 40, 6);
+    pending(8).params = parseMI(`msg="Unable to read memory."`);
+    pending(8).onError();
+    assert(pending(9).command == "-data-read-memory-bytes 0x2000 16" && gdb._requests._pendingRequests.length == 10);
+    pending(9).params = parseMI(`msg="Unable to read memory."`);
+    pending(9).onError();
+    assert(pending(10).command == "-data-read-memory-bytes 0x2010 16");
+    pending(10).params = parseMI(`memory=[{begin="0x2010",offset="0x0",end="0x2020",contents="00112233445566778899aabbccddeeff"}]`);
+    pending(10).onResult();
+    assert(pending(11).command == "-data-read-memory-bytes 0x2020 8" && recorder.results.length == 0);
+    pending(11).params = parseMI(`msg="Unable to read memory."`);
+    pending(11).onError();
+    assert(recorder.results == ["6 0x2000 40 0x2010:00112233445566778899aabbccddeeff"]);
+    // none of the chunks: the first error; a range of one chunk isn't read again
+    recorder.results = null;
+    gdb.requestMemory(0, 32, 7);
+    pending(12).params = parseMI(`msg="Unable to read memory."`);
+    pending(12).onError();
+    foreach (i; 13 .. 15) {
+        pending(i).params = parseMI(`msg="Cannot access memory at address 0x0"`);
+        pending(i).onError();
+    }
+    gdb.requestMemory(0, 16, 8);
+    pending(15).params = parseMI(`msg="Unable to read memory."`);
+    pending(15).onError();
+    assert(recorder.results == ["7 0x0 32 error Unable to read memory.", "8 0x0 16 error Unable to read memory."]);
+    assert(gdb._requests._pendingRequests.length == 16);
+
+    // lldb-mi evaluates in the selected frame: the thread and frame are selected first
+    auto lldb = new GDBInterface();
+    lldb.setDebuggerCallback(recorder);
+    lldb.setDebuggerExecutable("/usr/bin/lldb-mi");
+    lldb.requestAddress(2, 1, "&b", 1);
+    string[] lldbCommands;
+    foreach (r; lldb._requests._pendingRequests)
+        lldbCommands ~= r.command;
+    assert(lldbCommands == ["-thread-select 2", "-stack-select-frame 1",
+        `-data-read-memory-bytes --thread 2 --frame 1 "&b" 1`]);
+
+    // mago-mi: no memory commands; later requests get the error without a command
+    auto mago = new GDBInterface();
+    mago.setDebuggerCallback(recorder);
+    recorder.results = null;
+    mago.requestMemory(0x1000, 64, 1);
+    mago._requests._pendingRequests[0].params = parseMI(`msg="Undefined MI command: 12-data-read-memory-bytes 0x1000 64",code="undefined-command"`);
+    mago._requests._pendingRequests[0].onError();
+    mago.requestAddress(1, 0, "&x", 2);
+    mago.requestMemory(0x1000, 16, 3);
+    assert(mago._requests._pendingRequests.length == 1);
+    assert(recorder.results == ["1 0x1000 64 error Undefined MI command: 12-data-read-memory-bytes 0x1000 64",
+        "2 &x 0x0 error Undefined MI command: 12-data-read-memory-bytes 0x1000 64",
+        "3 0x1000 16 error Undefined MI command: 12-data-read-memory-bytes 0x1000 64"]);
+    // an expression first: the same
+    auto mago2 = new GDBInterface();
+    mago2.setDebuggerCallback(recorder);
+    recorder.results = null;
+    mago2.requestAddress(1, 0, "&x", 1);
+    mago2._requests._pendingRequests[0].params = parseMI(`msg="Undefined MI command: 5-data-read-memory-bytes --thread 1 --frame 0 &x 1",code="undefined-command"`);
+    mago2._requests._pendingRequests[0].onError();
+    mago2.requestMemory(0x1000, 16, 2);
+    assert(mago2._requests._pendingRequests.length == 1);
+    assert(recorder.results == ["1 &x 0x0 error Undefined MI command: 5-data-read-memory-bytes --thread 1 --frame 0 &x 1",
+        "2 0x1000 16 error Undefined MI command: 5-data-read-memory-bytes --thread 1 --frame 0 &x 1"]);
+}
+
 // disassembly (#652): the whole function (GDB), else the code after the address (lldb-mi, code without a symbol),
 // then from the function's start when the first instruction's offset is known; the error of the last step if
 // nothing can be disassembled (mago-mi)
@@ -2311,6 +2595,8 @@ unittest {
             results ~= s ~ (error is null ? "" : " error " ~ error);
         }
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
+        void onAddress(ulong token, string expression, ulong address, string error) {}
+        void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
     }
     auto gdb = new GDBInterface();
     auto recorder = new Recorder;
@@ -2384,6 +2670,8 @@ unittest {
         void onBreakpointStates(BreakpointState[] states) {}
         void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
+        void onAddress(ulong token, string expression, ulong address, string error) {}
+        void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
         void onVariableAssigned(ulong generation, string id, bool success, string message) {
             results ~= to!string(generation) ~ " " ~ id ~ " " ~ to!string(success) ~ " " ~ (message is null ? "null" : message);
         }
@@ -2427,6 +2715,8 @@ unittest {
         void onBreakpointStates(BreakpointState[] states) {}
         void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
+        void onAddress(ulong token, string expression, ulong address, string error) {}
+        void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
         void onVariableValues(ulong generation, string[] ids, string[] values) {
             valueReplies++;
             valueIds = ids;
@@ -2518,6 +2808,8 @@ unittest {
         void onBreakpointStates(BreakpointState[] states) { this.states = states; reports++; }
         void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
+        void onAddress(ulong token, string expression, ulong address, string error) {}
+        void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
     }
     Breakpoint bp(int line, string condition = null, bool enabled = true) {
         auto b = new Breakpoint();
@@ -2651,6 +2943,8 @@ unittest {
         void onBreakpointStates(BreakpointState[] states) {}
         void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
+        void onAddress(ulong token, string expression, ulong address, string error) {}
+        void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
     }
     auto gdb = new GDBInterface();
     auto recorder = new Recorder;
@@ -2716,6 +3010,8 @@ unittest {
         void onBreakpointStates(BreakpointState[] states) {}
         void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
+        void onAddress(ulong token, string expression, ulong address, string error) {}
+        void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
     }
     enum frame = `frame={addr="0x00005555555686f0",func="D main",args=[],file="source/app.d",`
         ~ `fullname="/src/source/app.d",line="12",arch="i386:x86-64"}`;
