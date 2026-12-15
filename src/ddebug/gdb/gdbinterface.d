@@ -1570,7 +1570,8 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         override void onOtherResult() { onError(); }
     }
 
-    /// the debugger has no memory commands (mago-mi): its error, sent for each memory request without asking again
+    /// the debugger has no memory commands (mago-mi before rainers/mago#44): its error, sent for each memory request
+    /// without asking again
     private string _memoryError;
     /// the debugger has no write command: its error, sent for each write; reads are still sent
     private string _memoryWriteError;
@@ -2466,8 +2467,8 @@ unittest {
 }
 
 // memory (#653): an expression's address from a one-byte read, else from its value; ranges that can't be read as
-// a whole are read again in chunks; writes; a debugger without the commands (mago-mi): its error, at once for later
-// requests
+// a whole are read again in chunks; writes; a debugger without the commands (mago-mi before rainers/mago#44): its
+// error, at once for later requests
 unittest {
     static class Recorder : DebuggerCallback {
         string[] results;
@@ -2597,7 +2598,7 @@ unittest {
     assert(lldbCommands == ["-thread-select 2", "-stack-select-frame 1",
         `-data-read-memory-bytes --thread 2 --frame 1 "&b" 1`]);
 
-    // mago-mi: no memory commands; later requests get the error without a command
+    // an older mago-mi (before rainers/mago#44): no memory commands; later requests get the error without a command
     auto mago = new GDBInterface();
     mago.setDebuggerCallback(recorder);
     recorder.results = null;
@@ -2641,7 +2642,7 @@ unittest {
 
 // disassembly (#652): the whole function (GDB), else the code after the address (lldb-mi, code without a symbol),
 // then from the function's start when the first instruction's offset is known; the error of the last step if
-// nothing can be disassembled (mago-mi)
+// nothing can be disassembled (mago-mi before rainers/mago#44)
 unittest {
     static class Recorder : DebuggerCallback {
         string[] results;
@@ -2695,7 +2696,7 @@ unittest {
     pending(3).onError(); // the start can't be disassembled: the code after the address
     assert(recorder.results == ["1008 L3 1008"]);
 
-    // code without a symbol: no offset, no third step; nothing at all: the error
+    // code without a symbol: no offset, no third step; nothing at all (an older mago-mi): the error
     recorder.results = null;
     gdb.requestDisassembly(0x2000);
     pending(4).onError();
