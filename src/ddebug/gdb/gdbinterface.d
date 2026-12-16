@@ -508,6 +508,9 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         int createRequestId;
         BreakpointState state; // reported to the IDE (#78)
         bool refused;          // GDB refused its -break-insert: no number (a pending insert has none yet either)
+        /// the debugger's error for the insert without -f, which a pending insert with -f followed (#745): shown
+        /// while the breakpoint isn't bound (e.g. "No source file named x.d."), dropped once it is bound
+        string pendingReason;
     }
 
     /// mago-mi has no breakpoint conditions (#78): `-break-insert -c` and `-break-condition` are unknown to it
@@ -516,8 +519,13 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
     /// reports the states of all breakpoints (#78)
     private void reportBreakpointStates() {
         BreakpointState[] states;
-        foreach (gdbbp; _breakpoints)
-            states ~= gdbbp.state;
+        foreach (gdbbp; _breakpoints) {
+            BreakpointState st = gdbbp.state;
+            // a condition's note or error first; else why it isn't bound yet (#745)
+            if (!st.message.length && !st.bound)
+                st.message = gdbbp.pendingReason;
+            states ~= st;
+        }
         if (_callback)
             _callback.onBreakpointStates(states);
     }
@@ -526,8 +534,11 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
     /// `=breakpoint-modified`) (#78)
     private void updateBreakpointState(GDBBreakpoint gdbbp, MIValue bkpt) {
         string addr = bkpt.getString("addr");
-        // <PENDING>: not in the code yet; <MULTIPLE>: in several places (e.g. templates), set
-        gdbbp.state.bound = addr.length && addr != "<PENDING>";
+        // not in the code yet: <PENDING> (GDB, mago-mi) or all ones (lldb-mi, which also keeps its pending=[...]
+        // list once bound) (#745); <MULTIPLE>: in several places (e.g. templates), set
+        gdbbp.state.bound = addr.length && addr != "<PENDING>" && addr != "0xffffffffffffffff";
+        if (gdbbp.state.bound)
+            gdbbp.pendingReason = null; // its location exists: the error no longer applies (#745)
         string func = bkpt.getString("func");
         if (func.length || gdbbp.state.bound)
             gdbbp.state.func = func;
@@ -611,17 +622,38 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         return buf.dup;
     }
 
+    /// `-break-insert`. A location without code yet (a DLL or shared library loaded later) is refused; then it is
+    /// inserted again with -f, as a pending breakpoint, set when the library is loaded, and the first error is kept
+    /// to show why it isn't bound (#745). With -f only, a location that never gets code (a file outside the program,
+    /// a mistyped line) would be pending without a word. lldb-mi doesn't refuse it: with `breakpoint pending on` it
+    /// sets a pending breakpoint already without -f.
     class AddBreakpointRequest : GDBRequest {
         GDBBreakpoint gdbbp;
         private bool _sentEnabled;     // as inserted: changes made before the result are sent with it (#78)
         private string _sentCondition;
+        private bool _pending;         // with -f: the second insert (#745)
         this(Breakpoint bp) { 
             gdbbp = new GDBBreakpoint();
             gdbbp.bp = bp;
+            gdbbp.state.id = bp.id;
+            gdbbp.state.message = conditionNote(bp);
+            _breakpoints ~= gdbbp;
+            setCommand();
+        }
+        /// the insert with -f after the debugger refused the one without it
+        private this(GDBBreakpoint gdbbp) {
+            this.gdbbp = gdbbp;
+            _pending = true;
+            setCommand();
+        }
+        private void setCommand() {
+            Breakpoint bp = gdbbp.bp;
             _sentEnabled = bp.enabled;
             _sentCondition = isMagoDebugger ? null : bp.condition;
             char[] cmd;
             cmd ~= "-break-insert ";
+            if (_pending)
+                cmd ~= "-f ";
             if (!bp.enabled)
                 cmd ~= "-d "; // create disabled
             if (bp.condition.length && !isMagoDebugger)
@@ -630,9 +662,6 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             cmd ~= ":";
             cmd ~= to!string(bp.line);
             command = cmd.dup; 
-            gdbbp.state.id = bp.id;
-            gdbbp.state.message = conditionNote(bp);
-            _breakpoints ~= gdbbp;
         }
 
         override void onResult() {
@@ -657,10 +686,22 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         }
 
         override void onError() {
-            // e.g. a condition GDB can't evaluate there: the breakpoint isn't set (no number)
+            string msg = params ? params.getString("msg") : null;
+            import std.algorithm : canFind;
+            if (!_pending && _breakpoints.canFind!(a => a is gdbbp)) {
+                // maybe a location without code yet: again with -f, the error kept for the panel (#745). Before
+                // the other waiting requests: at the start, -exec-run is queued after the inserts, and the library
+                // may be loaded and run before a later insert would arrive
+                gdbbp.pendingReason = msg;
+                _requests.submitFirst(new AddBreakpointRequest(gdbbp));
+                return;
+            }
+            // refused also with -f, e.g. for a condition GDB can't evaluate there: the breakpoint isn't set (no
+            // number); or removed meanwhile
             gdbbp.refused = true;
             gdbbp.state.bound = false;
-            gdbbp.state.message = params ? params.getString("msg") : null;
+            gdbbp.pendingReason = null;
+            gdbbp.state.message = msg;
             reportBreakpointStates();
         }
     }
@@ -1029,8 +1070,10 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         } else if (externalTerminalTty)
             submitRequest(new GDBInitRequest("-inferior-tty-set " ~ quotePathIfNeeded(externalTerminalTty), true));
         
-        submitRequest(new GDBInitRequest("-gdb-set breakpoint pending on", false));
         //submitRequest(new GDBInitRequest("-enable-pretty-printing", false));
+        // lldb-mi: pending breakpoints also without -f (Run to cursor in a library loaded later); GDB applies it only
+        // to its console `break` command: there -break-insert -f makes them (#745)
+        submitRequest(new GDBInitRequest("-gdb-set breakpoint pending on", false));
         submitRequest(new GDBInitRequest("-gdb-set print object on", false));
         submitRequest(new GDBInitRequest("-gdb-set print sevenbit-strings on", false));
         submitRequest(new GDBInitRequest("-gdb-set host-charset UTF-8", false));
@@ -2140,6 +2183,16 @@ struct GDBRequestList {
     }
 
     int submit(GDBRequest request, bool forceNoWaitDebuggerReady = false) {
+        return submit(request, forceNoWaitDebuggerReady, false);
+    }
+
+    /// like `submit`, but ahead of the requests already waiting: a follow-up that must be sent before them, e.g. a
+    /// breakpoint's insert with -f before the queued `-exec-run` (#745)
+    int submitFirst(GDBRequest request) {
+        return submit(request, false, true);
+    }
+
+    private int submit(GDBRequest request, bool forceNoWaitDebuggerReady, bool first) {
         if (!request.id)
             request.id = _target.reserveCommandId();
         if (Log.traceEnabled)
@@ -2149,7 +2202,9 @@ struct GDBRequestList {
                 _ready = _synchronousMode;
             if (!executeRequest(request) && !forceNoWaitDebuggerReady)
                 _ready = true; // no prompt comes for it
-        } else
+        } else if (first)
+            _pendingRequests = request ~ _pendingRequests;
+        else
             _pendingRequests ~= request;
         return request.id;
     }
@@ -2246,6 +2301,18 @@ unittest {
     assert(target.sent[$ - 1] == "h");
     list.targetIsReady(); // the prompt after "h": "i" and "j" skipped
     assert(target.sent[$ - 1] == "k" && target.sent.length == 8);
+
+    // ahead of the waiting requests (#745)
+    list.submit(new GDBRequest("l"));
+    list.submit(new GDBRequest("m"));
+    list.submitFirst(new GDBRequest("n"));
+    list.targetIsReady(); // the prompt after "k"
+    list.targetIsReady();
+    list.targetIsReady();
+    assert(target.sent[8 .. $] == ["n", "l", "m"]);
+    list.targetIsReady(); // nothing pending: sent at once
+    list.submitFirst(new GDBRequest("o"));
+    assert(target.sent[$ - 1] == "o");
 }
 
 /// ` --thread T --frame F` for commands about a frame's variables (#637)
@@ -2913,10 +2980,15 @@ unittest {
     pending(1).params = parseMI(`bkpt={number="2",type="breakpoint",enabled="n",addr="<PENDING>",pending="app.d:9",times="0"}`);
     pending(1).onResult();
     assert(recorder.states[1] == BreakpointState(b2.id, 0, false, null, null));
-    // refused, e.g. for its condition: not set, the debugger's message
+    // refused, e.g. for its condition: again with -f (#745), refused again: not set, the debugger's message
     pending(2).params = parseMI(`msg="No symbol \"y\" in current context."`);
     pending(2).onError();
+    // (first in the queue; nothing is sent in this test: the refused insert is still there, behind it)
+    assert(pendingCount == 4 && pending(0).command == `-break-insert -f -c "y > 0" /src/app.d:11`);
+    pending(0).params = parseMI(`msg="No symbol \"y\" in current context."`);
+    pending(0).onError();
     assert(recorder.states[2] == BreakpointState(b3.id, 0, false, null, `No symbol "y" in current context.`));
+    assert(pendingCount == 4);
 
     // a hit: GDB's new hit count
     gdb.handleNotifyAsyncMessage(0, `breakpoint-modified,bkpt={number="1",type="breakpoint",enabled="y",`
@@ -2929,27 +3001,27 @@ unittest {
     // a changed condition: -break-condition, an error kept until the next success; an empty one removes it
     b1.condition = "x > 2";
     gdb.setBreakpoints([b1.clone(), b2.clone(), b3.clone()]);
-    assert(pendingCount == 4 && pending(3).command == `-break-condition 1 "x > 2"`);
-    pending(3).params = parseMI(`msg="No symbol \"x\" in current context."`);
-    pending(3).onError();
+    assert(pendingCount == 5 && pending(4).command == `-break-condition 1 "x > 2"`);
+    pending(4).params = parseMI(`msg="No symbol \"x\" in current context."`);
+    pending(4).onError();
     assert(recorder.states[0].message == `No symbol "x" in current context.`);
     b1.condition = null;
     gdb.setBreakpoints([b1.clone(), b2.clone(), b3.clone()]);
-    assert(pendingCount == 5 && pending(4).command == "-break-condition 1");
-    pending(4).onResult();
+    assert(pendingCount == 6 && pending(5).command == "-break-condition 1");
+    pending(5).onResult();
     assert(recorder.states[0].message is null);
     gdb.setBreakpoints([b1.clone(), b2.clone(), b3.clone()]); // unchanged: nothing sent
-    assert(pendingCount == 5);
+    assert(pendingCount == 6);
     // the refused one with a new condition: inserted again
     b3.condition = "x > 0";
     gdb.setBreakpoints([b1.clone(), b2.clone(), b3.clone()]);
-    assert(pendingCount == 6 && pending(5).command == `-break-insert -c "x > 0" /src/app.d:11`);
+    assert(pendingCount == 7 && pending(6).command == `-break-insert -c "x > 0" /src/app.d:11`);
     assert(gdb._breakpoints.length == 3);
     // removed or switched without a GDB number: nothing sent for it
     b3.enabled = false;
     gdb.setBreakpoints([b1.clone(), b2.clone(), b3.clone()]);
     gdb.setBreakpoints([b1.clone(), b2.clone()]);
-    assert(pendingCount == 6 && gdb._breakpoints.length == 2);
+    assert(pendingCount == 7 && gdb._breakpoints.length == 2);
 
     // a string literal keeps its quotes
     b1.condition = `s == "a b"`;
@@ -2991,6 +3063,70 @@ unittest {
     assert(magoRecorder.states[0].hitCount == 2);
     mago.handleNotifyAsyncMessage(0, `breakpoint-modified,bkpt={number="1",addr="0x1234",func="D main",times="0"}`);
     assert(magoRecorder.states[0].hitCount == 2); // mago-mi's own count is always 0
+
+    // pending breakpoints (#745), e.g. in a library loaded later: refused without -f, inserted again with -f;
+    // the first error shown until it is bound
+    auto lib = new GDBInterface();
+    auto libRecorder = new Recorder;
+    lib.setDebuggerCallback(libRecorder);
+    auto l1 = bp(4);
+    lib.setBreakpoints([l1.clone()]);
+    GDBRequest libInsert = lib._requests._pendingRequests[0];
+    assert(libInsert.command == "-break-insert /src/app.d:4");
+    lib.execStart(); // queued after the insert, as at the start of a session
+    libInsert.params = parseMI(`msg="No source file named /src/app.d."`);
+    libInsert.onError();
+    assert(libRecorder.reports == 0 && lib._requests._pendingRequests.length == 5);
+    // ahead of the queued run: set before the library can be loaded
+    GDBRequest libPending = lib._requests._pendingRequests[0];
+    assert(libPending.command == "-break-insert -f /src/app.d:4"
+        && lib._requests._pendingRequests[$ - 1].command == "-exec-run");
+    libPending.params = parseMI(`bkpt={number="1",type="breakpoint",enabled="y",addr="<PENDING>",`
+        ~ `pending="/src/app.d:4",times="0"}`);
+    libPending.onResult();
+    assert(libRecorder.states[0] == BreakpointState(l1.id, 0, false, null, "No source file named /src/app.d."));
+    // bound when the library is loaded: the error is gone, also when it is unloaded again (<PENDING>)
+    lib.handleNotifyAsyncMessage(0, `breakpoint-modified,bkpt={number="1",type="breakpoint",enabled="y",`
+        ~ `addr="0x7ffff7fb910c",func="foo",file="app.d",line="4",times="0"}`);
+    assert(libRecorder.states[0] == BreakpointState(l1.id, 0, true, "foo", null));
+    lib.handleNotifyAsyncMessage(0, `breakpoint-modified,bkpt={number="1",type="breakpoint",enabled="y",`
+        ~ `addr="<PENDING>",pending="/src/app.d:4",times="1"}`);
+    assert(!libRecorder.states[0].bound && libRecorder.states[0].message is null);
+    // refused also with -f: refused, with the second error
+    auto l2 = bp(5);
+    lib.setBreakpoints([l1.clone(), l2.clone()]);
+    GDBRequest l2Insert = lib._requests._pendingRequests[$ - 1];
+    l2Insert.params = parseMI(`msg="first"`);
+    l2Insert.onError();
+    GDBRequest l2Pending = lib._requests._pendingRequests[0];
+    assert(l2Pending.command == "-break-insert -f /src/app.d:5");
+    l2Pending.params = parseMI(`msg="second"`);
+    l2Pending.onError();
+    assert(libRecorder.states[1] == BreakpointState(l2.id, 0, false, null, "second"));
+    // removed before the first error: not inserted again
+    auto l3 = bp(6);
+    lib.setBreakpoints([l1.clone(), l2.clone(), l3.clone()]);
+    GDBRequest l3Insert = lib._requests._pendingRequests[$ - 1];
+    lib.setBreakpoints([l1.clone(), l2.clone()]);
+    size_t requests = lib._requests._pendingRequests.length;
+    l3Insert.params = parseMI(`msg="No source file named /src/app.d."`);
+    l3Insert.onError();
+    assert(lib._requests._pendingRequests.length == requests);
+
+    // lldb-mi (`breakpoint pending on`: pending already without -f): an all-ones address while pending, its
+    // pending list kept once bound
+    auto lldb = new GDBInterface();
+    auto lldbRecorder = new Recorder;
+    lldb.setDebuggerCallback(lldbRecorder);
+    lldb.setBreakpoints([bp(4).clone()]);
+    GDBRequest lldbInsert = lldb._requests._pendingRequests[0];
+    lldbInsert.params = parseMI(`bkpt={number="2",type="breakpoint",enabled="y",pending=["/src/app.d:4"],`
+        ~ `times="0",addr="0xffffffffffffffff",func="??",file="??",line="0"}`);
+    lldbInsert.onResult();
+    assert(!lldbRecorder.states[0].bound && lldbRecorder.states[0].message is null);
+    lldb.handleNotifyAsyncMessage(0, `breakpoint-modified,bkpt={number="2",type="breakpoint",enabled="y",`
+        ~ `pending=["/src/app.d:4"],times="0",addr="0x00007ffff7fb910c",func="foo",file="app.d",line="4"}`);
+    assert(lldbRecorder.states[0].bound && lldbRecorder.states[0].func == "foo");
 }
 
 // stop reasons (#725): Step out's function-finished, lldb-mi's exception-received and other reasons with a frame
