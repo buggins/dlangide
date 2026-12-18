@@ -121,6 +121,18 @@ class BlockingQueue(T) {
         return false;
     }
 
+    /// the next item if there is one, without waiting; false if the queue is empty or closed
+    bool tryGet(ref T value) {
+        if (_closed)
+            return false;
+        synchronized(_mutex) {
+            if (_closed || _readPos >= _writePos)
+                return false;
+            value = _buffer[_readPos++];
+            return true;
+        }
+    }
+
     bool getAll(ref T[] values, int timeoutMillis) {
         if (_closed)
             return false;

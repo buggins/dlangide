@@ -18,6 +18,8 @@ import std.experimental.allocator.gc_allocator;
 import dcd.server.autocomplete;
 import dcd.common.messages;
 import dsymbol.modulecache;
+public import dlangide.tools.d.dcdreferences : ReferenceTarget, SymbolReference;
+import dlangide.tools.d.dcdreferences;
 
 enum DCDResult : int {
     SUCCESS,
@@ -122,6 +124,20 @@ class DCDTask {
                 _guiExecutor.executeInUiThread(&postResultsIfNotCancelled);
         }
     }
+    /// runs `dg` in the UI thread unless the task is cancelled first (for results posted while it runs, #747)
+    protected void postToUiThread(void delegate() dg) {
+        synchronized(this) {
+            if (_cancelled || !_guiExecutor)
+                return;
+            _guiExecutor.executeInUiThread(delegate() {
+                synchronized(this) {
+                    if (_cancelled)
+                        return;
+                }
+                dg();
+            });
+        }
+    }
     /// runs in the UI thread: a task cancelled after its result was posted doesn't deliver it (#601)
     private void postResultsIfNotCancelled() {
         synchronized(this) {
@@ -150,16 +166,29 @@ class DCDInterface : Thread {
     import dsymbol.modulecache;
     ModuleCacheAccessor _moduleCache;
     protected BlockingQueue!DCDTask _queue;
+    /// the task the DCD thread runs (null between tasks), for the destructor to cancel; guarded by `_currentTaskLock`
+    private DCDTask _currentTask;
+    private Object _currentTaskLock;
+    /// searches taken from the queue while another search let waiting tasks run: they run after it, in queue order
+    /// (DCD thread only)
+    private DCDTask[] _deferredTasks;
 
     this() {
         super(&threadFunc);
         _queue = new BlockingQueue!DCDTask();
+        _currentTaskLock = new Object;
         name = "DCDthread";
         start();
     }
 
     ~this() {
         _queue.close();
+        // a running find references task stops between files only when it is cancelled (#747): the window closes
+        // without waiting for the rest of the search
+        synchronized (_currentTaskLock) {
+            if (_currentTask)
+                _currentTask.cancel();
+        }
         join();
         destroy(_queue);
         _queue = null;
@@ -202,17 +231,42 @@ class DCDInterface : Thread {
         Log.d("Starting DCD tasks thread");
         while (!_queue.closed()) {
             DCDTask task;
-            if (!_queue.get(task))
+            if (_deferredTasks.length) {
+                task = _deferredTasks[0];
+                _deferredTasks = _deferredTasks[1 .. $];
+            } else if (!_queue.get(task)) {
                 break;
+            }
             if (task && !task.cancelled) {
+                // set under the lock with the check, so the destructor either cancels it or the loop ends here
+                synchronized (_currentTaskLock) {
+                    if (_queue.closed())
+                        break;
+                    _currentTask = task;
+                }
                 import std.file : getcwd;
                 Log.d("Execute DCD task; current dir=", getcwd);
                 task.execute();
                 Log.d("DCD task execution finished");
+                synchronized (_currentTaskLock)
+                    _currentTask = null;
             }
         }
         Log.d("Exiting DCD tasks thread");
         destroyModuleCache();
+    }
+
+    /// runs the tasks waiting in the queue (completion, Go to Definition, doc comments), called by a long task between
+    /// its steps in the DCD thread, so they don't wait for the end of a search (#747); other searches are deferred
+    /// until the running one ends
+    protected void runWaitingTasks() {
+        DCDTask task;
+        while (_queue.tryGet(task)) {
+            if (cast(FindReferencesTask)task)
+                _deferredTasks ~= task;
+            else if (task && !task.cancelled)
+                task.execute();
+        }
     }
 
     import dsymbol.modulecache;
@@ -387,6 +441,124 @@ class DCDInterface : Thread {
         return task;
     }
 
+
+    /// DCD find references task (#747): the declaration at the cursor, then its references in the files
+    class FindReferencesTask : DCDTask {
+        protected FindReferencesCallbacks _callbacks;
+        protected string[] _files;
+        protected int _line;
+        protected int _column;
+
+        this(CustomEventTarget guiExecutor, string[] importPaths, in string filename, int line, int column,
+                string[] files, FindReferencesCallbacks callbacks) {
+            super(guiExecutor, importPaths, filename, null, 0);
+            _line = line;
+            _column = column;
+            _files = files;
+            _callbacks = callbacks;
+        }
+
+        override void performRequest() {
+            import std.datetime : MonoTime, msecs;
+            import std.file : read;
+            ModuleCache* cache = getModuleCache(_importPaths);
+            ReferenceTarget target;
+            bool found;
+            int declarationLine;
+            bool local;
+            try {
+                // the file as saved, like all the files searched and the module cache: the editor's text can have
+                // other line ends (CRLF files) and no byte order mark, so its offsets differ
+                string text = withoutByteOrderMark(cast(string)read(_filename));
+                size_t offset = LineIndex(text).offsetOf(_line, _column);
+                found = findReferenceTarget(*cache, _importPaths, _filename, text, offset, target);
+                if (found) {
+                    string declarationText = sameFile(target.fileName, normalizedFileName(_filename)) ? text
+                        : withoutByteOrderMark(cast(string)read(target.fileName));
+                    declarationLine = lineOfOffset(target, declarationText);
+                    local = isLocalDeclaration(declarationText, target.fileName, target.offset);
+                }
+            } catch (Exception e) {
+                // swallowed: a file that can't be read, or a declaration DCD fails on, is reported as not found
+                Log.e("DCD find references: declaration lookup failed: ", e.msg);
+                found = false;
+            }
+            postTarget(found, target, declarationLine);
+            if (!found)
+                return;
+            // a local variable, parameter or nested declaration: its own file only (searching all files for a name
+            // like `i` would keep the DCD thread busy, and fill the unresolved group with other locals)
+            if (local)
+                _files = [target.fileName];
+            SymbolReference[] pending;
+            MonoTime lastPost = MonoTime.currTime;
+            foreach (i, fileName; _files) {
+                // completion and the other requests made meanwhile answer between files
+                runWaitingTasks();
+                if (cancelled)
+                    return;
+                try {
+                    string text = withoutByteOrderMark(cast(string)read(fileName));
+                    pending ~= findReferencesInText(*cache, fileName, text, target);
+                } catch (Exception e) {
+                    // swallowed: a file that can't be read or parsed is skipped, the others are searched
+                    Log.w("DCD find references: skipped ", fileName, ": ", e.msg);
+                }
+                // references at once; progress only now and then
+                if (pending.length || MonoTime.currTime - lastPost > 200.msecs || i + 1 == _files.length) {
+                    postProgress(pending, i + 1, _files.length);
+                    pending = null;
+                    lastPost = MonoTime.currTime;
+                }
+            }
+        }
+
+        /// the line (0-based) of the declaration in `text`, its file's text; -1 if it is outside
+        protected static int lineOfOffset(const ref ReferenceTarget target, string text) {
+            if (target.offset > text.length)
+                return -1;
+            int line, column;
+            LineIndex(text).position(target.offset, line, column);
+            return line;
+        }
+
+        // posted delegates take their values from these parameters, not from variables that change later
+        protected void postTarget(bool found, ReferenceTarget target, int declarationLine) {
+            if (_callbacks.onTarget)
+                postToUiThread(() => _callbacks.onTarget(found, target, declarationLine));
+        }
+        protected void postProgress(SymbolReference[] references, size_t done, size_t total) {
+            if (_callbacks.onProgress)
+                postToUiThread(() => _callbacks.onProgress(references, done, total));
+        }
+
+        override void postResults() {
+            if (_callbacks.onFinished)
+                _callbacks.onFinished();
+        }
+    }
+
+    /// find the references to the symbol at `line` and `column` (0-based, in code points, as the editor counts) of
+    /// `filename`, read from disk (save it first), in `files`; the callbacks are called in the UI thread, never after
+    /// the task is cancelled
+    DCDTask findReferences(CustomEventTarget guiExecutor, string[] importPaths, string filename, int line, int column,
+            string[] files, FindReferencesCallbacks callbacks) {
+        FindReferencesTask task = new FindReferencesTask(guiExecutor, importPaths, filename, line, column, files,
+                callbacks);
+        _queue.put(task);
+        return task;
+    }
+}
+
+/// the callbacks of `DCDInterface.findReferences`, called in the UI thread in this order
+struct FindReferencesCallbacks {
+    /// the declaration at the cursor (`found` false if there is none: then only `onFinished` follows);
+    /// `declarationLine` is 0-based, -1 if unknown
+    void delegate(bool found, ReferenceTarget target, int declarationLine) onTarget;
+    /// references found (maybe none), and the progress: `done` of `total` files searched
+    void delegate(SymbolReference[] references, size_t done, size_t total) onProgress;
+    /// the search ended (not called if it was cancelled)
+    void delegate() onFinished;
 }
 
 int completionTypePriority(char t) {

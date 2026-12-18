@@ -201,6 +201,7 @@ Other modules:
 | `outputpanel.d` | `OutputPanel : DockWindow`: tabs with `CompilerLogWidget` (clickable errors), search results, and on posix only (`ENABLE_INTERNAL_TERMINAL`) the internal terminal |
 | `terminal.d` | `TerminalWidget` + `TerminalDevice` (pty-based VT emulation for program/debuggee I/O, posix) |
 | `searchPanel.d` | `SearchWidget`: find in files |
+| `referencespanel.d` | `ReferencesWidget`: the References tab of Find References (#747): status line, Stop, `TreeGridWidget` (file > line, code, enclosing function; unresolved candidates in their own group) |
 | `debuggerui.d` | `DebuggerUIHandler`: links the debugger callbacks to the UI (current line, stack, locals, breakpoints) |
 | `stackpanel.d`, `watchpanel.d` | Debugger stack (`StringGridWidget`) and variables (`TreeGridWidget`: Locals, Autos, Watch; values set by cell editing, `-var-assign`, #651; full values of compound children read only for the rows in view, #641) |
 | `homescreen.d` | Start page (recent workspaces, links) |
@@ -293,9 +294,23 @@ It runs in the internal terminal on posix, or in an external terminal (`terminal
 - `d/deditortool.d`: `DEditorTool`, which routes requests to DCD.
 - `d/dcdinterface.d`: `DCDInterface : Thread`.
   - Runs DCD **in-process**: `dcd.server.autocomplete`, `dsymbol.modulecache`.
-  - Requests are tasks on a queue: `ModuleCacheWarmupTask`, `GetCompletionsTask`, `GoToDefinitionTask`, `DocCommentsTask`.
-  - Results are posted back to the UI thread.
+  - Requests are tasks on a queue: `ModuleCacheWarmupTask`, `GetCompletionsTask`, `GoToDefinitionTask`, `DocCommentsTask`,
+    `FindReferencesTask` (#747).
+  - Results are posted back to the UI thread (`FindReferencesTask` also while it runs, through `postToUiThread`: per
+    file with references, progress at most every 200 ms; nothing after `cancel()`).
+  - One thread for all tasks: `FindReferencesTask` calls `runWaitingTasks()` between files, so completion and Go to
+    Definition answer during a search (other searches are deferred until it ends); the destructor cancels the running
+    task before `join()`, so closing the window doesn't wait for a search.
   - Import paths come from the project, its dependencies, the compiler, and the workspace `includePath`.
+- `d/dcdreferences.d`: Find References (#747) with DCD as a library: `findReferenceTarget` (the declaration at the
+  cursor), `findReferencesInText` (the uses in one file: the steps of DCD's `localUse`, plus the enclosing function from
+  the libdparse AST). DCD reads other files from disk, so the frame saves modified D editors first (after asking),
+  and doesn't search while the current file differs from its editor (changed on disk, or just reloaded; not checked when
+  the editors ignore external changes). Files are
+  read without a UTF-8 byte order mark (DCD's offsets count from after it); UTF-16/32 files are not supported (DCD
+  reads UTF-8 only). Declarations whose innermost scope is a function are searched in their own file only.
+  Limits from DCD: overloads count as one symbol, overrides are separate, `foreach` variables with inferred types and
+  string mixins are not resolved (listed as unresolved candidates).
 - `d/dsyntax.d`: `SimpleDSyntaxSupport : SyntaxSupport`. Token highlighting, bracket matching, smart indent, comment toggling. Uses `ddc.lexer.tokenizer`.
 - `d/dparser.d`: libdparse-based module parser. Compiled only with `version(USE_LIBDPARSE)`, which is off by default.
 - `d/dmdtrace.d`: parser for DMD `trace.log` (profiler), run as a background operation.

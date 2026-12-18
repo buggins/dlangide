@@ -264,7 +264,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         MenuItem res = new MenuItem(null);
         res.add(ACTION_EDIT_COPY, ACTION_EDIT_PASTE, ACTION_EDIT_CUT, ACTION_EDIT_UNDO,
                 ACTION_EDIT_REDO, ACTION_EDIT_INDENT, ACTION_EDIT_UNINDENT, ACTION_EDIT_TOGGLE_LINE_COMMENT,
-                ACTION_GET_COMPLETIONS, ACTION_GO_TO_DEFINITION, ACTION_DEBUG_TOGGLE_BREAKPOINT,
+                ACTION_GET_COMPLETIONS, ACTION_GO_TO_DEFINITION, ACTION_FIND_REFERENCES, ACTION_DEBUG_TOGGLE_BREAKPOINT,
                 ACTION_DEBUG_RUN_TO_CURSOR, ACTION_DEBUG_ADD_WATCH);
         return res;
     }
@@ -741,6 +741,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     override bool handleActionStateRequest(const Action a) {
         switch (a.id) {
             case IDEActions.GoToDefinition:
+            case IDEActions.FindReferences:
             case IDEActions.GetCompletionSuggestions:
             case IDEActions.GetDocComments:
             case IDEActions.GetParenCompletion:
@@ -1072,6 +1073,21 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     /// true while the completion popup is shown
     @property bool completionPopupShown() {
         return _completionPopup !is null;
+    }
+
+    /// a right click in the text moves the caret there first, unless it is in the selection: the context menu's
+    /// actions (Go to Definition, Find References) work on the clicked symbol, not where the caret was (#747)
+    override bool onMouseEvent(MouseEvent event) {
+        if (event.action == MouseAction.ButtonDown && event.button == MouseButton.Right
+                && _clientRect.isPointInside(event.x, event.y)) {
+            int x = event.x - _clientRect.left;
+            int y = event.y - _clientRect.top;
+            // the position as updateCaretPositionByMouse computes it
+            TextPosition pos = _wordWrap ? wordWrapMouseOffset(x, y) : clientToTextPos(Point(x, y));
+            if (_selectionRange.empty || !_selectionRange.isInsideOrNext(pos))
+                updateCaretPositionByMouse(x, y, false);
+        }
+        return super.onMouseEvent(event);
     }
 
     protected uint _lastKeyDownCode;
@@ -1524,7 +1540,7 @@ unittest {
     alias enabled = DSourceEdit.sourceActionEnabled;
     auto on = new Breakpoint(), off = new Breakpoint();
     off.enabled = false;
-    foreach (id; [IDEActions.GoToDefinition, IDEActions.GetCompletionSuggestions, IDEActions.GetDocComments,
+    foreach (id; [IDEActions.GoToDefinition, IDEActions.FindReferences, IDEActions.GetCompletionSuggestions, IDEActions.GetDocComments,
             IDEActions.GetParenCompletion, IDEActions.DebugToggleBreakpoint, IDEActions.DebugAddWatch]) {
         assert(enabled(id, true, null) && enabled(id, true, on) && enabled(id, true, off));
         assert(!enabled(id, false, null));
