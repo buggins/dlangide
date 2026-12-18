@@ -952,7 +952,6 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     /// starts the search of `findReferences` in the DCD thread: the D files and import paths of all projects
     protected void startFindReferences(DSourceEdit ed) {
         import dlangide.ui.referencespanel;
-        import dlangide.tools.d.dcdreferences : normalizedFileName, fileKey;
         // the task maps the caret onto the file as saved: the editor reacts to a change on disk first (reloads its
         // text or shows its message, as set in the options); then no search: the text isn't the file's, or the
         // caret's line and column now point into the reloaded text, maybe at another symbol. No check when the
@@ -965,8 +964,22 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             return;
         }
         string[] files;
-        bool[string] seenFiles;
         string[] importPaths;
+        workspaceSourceFiles(ed, files, importPaths);
+        ReferencesWidget panel = referencesPanel();
+        FindReferencesCallbacks callbacks = panel.newSearch();
+        // the task reads the saved file: the caret's line and column, not an offset in the editor's text
+        panel.searchStarted(dcdInterface.findReferences(window, importPaths, ed.filename, ed.caretPos.line,
+                ed.caretPos.pos, files, callbacks));
+    }
+
+    /**
+        The D files of the workspace's projects and the import paths of all projects, each once (for Find References
+        and Open Type); `ed`'s import paths and file first, if given
+    */
+    protected void workspaceSourceFiles(DSourceEdit ed, out string[] files, out string[] importPaths) {
+        import dlangide.tools.d.dcdreferences : normalizedFileName, fileKey;
+        bool[string] seenFiles;
         bool[string] seenPaths;
         void addPaths(string[] paths) {
             foreach (p; paths)
@@ -993,19 +1006,33 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         }
         // DCD's module cache is shared: it keeps import paths in the order they were first added (the workspace's
         // warm-up adds them all), so a module found in two paths resolves to the same copy for every project
-        addPaths(ed.importPaths(settings));
-        addFile(ed.filename);
+        if (ed) {
+            addPaths(ed.importPaths(settings));
+            addFile(ed.filename);
+        }
         if (currentWorkspace) {
             foreach (project; currentWorkspace.projects) {
                 addPaths(project.importPaths(settings));
                 addSourceFiles(project.items);
             }
         }
-        ReferencesWidget panel = referencesPanel();
-        FindReferencesCallbacks callbacks = panel.newSearch();
-        // the task reads the saved file: the caret's line and column, not an offset in the editor's text
-        panel.searchStarted(dcdInterface.findReferences(window, importPaths, ed.filename, ed.caretPos.line,
-                ed.caretPos.pos, files, callbacks));
+    }
+
+    /// Open Type (#750): a dialog listing the types of the workspace, its dependencies and the compiler's imports by
+    /// name; the chosen one's declaration opens in an editor
+    void showOpenType() {
+        import dlangide.ui.opentype;
+        if (!currentWorkspace)
+            return;
+        string[] files;
+        string[] importPaths;
+        workspaceSourceFiles(null, files, importPaths);
+        auto dlg = new OpenTypeDialog(window, dcdInterface, importPaths, files);
+        dlg.openType = delegate(TypeDeclaration type) {
+            // after the dialog is gone: the editor gets the focus
+            window.executeInUiThread(delegate() { openReference(type.fileName, type.line, type.column); });
+        };
+        dlg.show();
     }
 
     /// the References tab, created and selected (#747)
@@ -1373,6 +1400,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
                 return true;
             case IDEActions.FindInFiles:
+            case IDEActions.OpenType:
                 a.state = currentWorkspace !is null ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
                 return true;
             case IDEActions.CloseWorkspace:
@@ -1721,6 +1749,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     return true;
                 case IDEActions.FindReferences:
                     findReferences();
+                    return true;
+                case IDEActions.OpenType:
+                    showOpenType();
                     return true;
                 case IDEActions.GotoLine:
                     // Go to line without editor is meaningless command
@@ -2909,7 +2940,7 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem) {
     viewItem.addCheck(ACTION_VIEW_TOGGLE_TAB_POSITIONS);
 
     MenuItem navItem = new MenuItem(new Action(21, "MENU_NAVIGATE"));
-    navItem.add(ACTION_GO_TO_DEFINITION, ACTION_FIND_REFERENCES, ACTION_GET_COMPLETIONS, ACTION_GET_DOC_COMMENTS, 
+    navItem.add(ACTION_GO_TO_DEFINITION, ACTION_FIND_REFERENCES, ACTION_OPEN_TYPE, ACTION_GET_COMPLETIONS, ACTION_GET_DOC_COMMENTS, 
         ACTION_GET_PAREN_COMPLETION, ACTION_EDITOR_GOTO_PREVIOUS_BOOKMARK, 
         ACTION_EDITOR_GOTO_NEXT_BOOKMARK, ACTION_GO_TO_LINE, ACTION_GO_TO_PREV_POSITION, ACTION_GO_TO_NEXT_POSITION);
 
