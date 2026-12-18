@@ -202,6 +202,7 @@ Other modules:
 | `terminal.d` | `TerminalWidget` + `TerminalDevice` (pty-based VT emulation for program/debuggee I/O, posix) |
 | `searchPanel.d` | `SearchWidget`: find in files |
 | `referencespanel.d` | `ReferencesWidget`: the References tab of Find References (#747): status line, Stop, `TreeGridWidget` (file > line, code, enclosing function; unresolved candidates in their own group) |
+| `opentype.d` | `OpenTypeDialog`: Open Type (#750, Navigate menu, Ctrl+Shift+T): a filter and a `TreeGridWidget` of the matching types (kind icon, name, module, file:line; at most 500 rows), the types opened in this run while the filter is empty |
 | `debuggerui.d` | `DebuggerUIHandler`: links the debugger callbacks to the UI (current line, stack, locals, breakpoints) |
 | `stackpanel.d`, `watchpanel.d` | Debugger stack (`StringGridWidget`) and variables (`TreeGridWidget`: Locals, Autos, Watch; values set by cell editing, `-var-assign`, #651; full values of compound children read only for the rows in view, #641) |
 | `homescreen.d` | Start page (recent workspaces, links) |
@@ -295,12 +296,13 @@ It runs in the internal terminal on posix, or in an external terminal (`terminal
 - `d/dcdinterface.d`: `DCDInterface : Thread`.
   - Runs DCD **in-process**: `dcd.server.autocomplete`, `dsymbol.modulecache`.
   - Requests are tasks on a queue: `ModuleCacheWarmupTask`, `GetCompletionsTask`, `GoToDefinitionTask`, `DocCommentsTask`,
-    `FindReferencesTask` (#747).
+    `FindReferencesTask` (#747), `CollectTypesTask` (Open Type's list, #750).
   - Results are posted back to the UI thread (`FindReferencesTask` also while it runs, through `postToUiThread`: per
     file with references, progress at most every 200 ms; nothing after `cancel()`).
-  - One thread for all tasks: `FindReferencesTask` calls `runWaitingTasks()` between files, so completion and Go to
-    Definition answer during a search (other searches are deferred until it ends); the destructor cancels the running
-    task before `join()`, so closing the window doesn't wait for a search.
+  - One thread for all tasks: `FindReferencesTask` and `CollectTypesTask` call `runWaitingTasks()` between files, so
+    completion and Go to Definition answer during a search (other long tasks are deferred until it ends: Open Type
+    opened during a search shows its list after the search); the destructor cancels the running task before `join()`,
+    so closing the window doesn't wait for a search.
   - Import paths come from the project, its dependencies, the compiler, and the workspace `includePath`.
 - `d/dcdreferences.d`: Find References (#747) with DCD as a library: `findReferenceTarget` (the declaration at the
   cursor), `findReferencesInText` (the uses in one file: the steps of DCD's `localUse`, plus the enclosing function from
@@ -311,6 +313,15 @@ It runs in the internal terminal on posix, or in an external terminal (`terminal
   reads UTF-8 only). Declarations whose innermost scope is a function are searched in their own file only.
   Limits from DCD: overloads count as one symbol, overrides are separate, `foreach` variables with inferred types and
   string mixins are not resolved (listed as unresolved candidates).
+- `d/typeindex.d`: Open Type (#750): `collectTypes` lists the classes, interfaces, structs, unions, named enums,
+  templates (also eponymous `enum`/`alias` templates), mixin templates and aliases of a file, parsed with libdparse
+  (not DCD's module cache: lines come straight from the tokens, no semantic step); declarations inside functions,
+  unittests and invariants are left out. `CollectTypesTask` reads the workspace's D files, then the `.d`/`.di` files
+  under the import paths (directories starting with "." and links to directories skipped), and keeps each file's
+  types in `DCDInterface._typeCache` (by `fileKey`, while size and time are unchanged): the first list of a workspace
+  with Phobos takes seconds, later ones milliseconds. The filter (`filterTypes`) ranks exact name, prefix (ignoring
+  case), capitals (`STW` for `SourceTabWidget`, `camelCaseMatch`), then substring. In tests on Xvfb, `HOME` set to
+  a test directory hides DUB's packages (no dependencies listed): set `DUB_HOME=~/.dub` too.
 - `d/dsyntax.d`: `SimpleDSyntaxSupport : SyntaxSupport`. Token highlighting, bracket matching, smart indent, comment toggling. Uses `ddc.lexer.tokenizer`.
 - `d/dparser.d`: libdparse-based module parser. Compiled only with `version(USE_LIBDPARSE)`, which is off by default.
 - `d/dmdtrace.d`: parser for DMD `trace.log` (profiler), run as a background operation.

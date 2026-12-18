@@ -20,6 +20,8 @@ import dcd.common.messages;
 import dsymbol.modulecache;
 public import dlangide.tools.d.dcdreferences : ReferenceTarget, SymbolReference;
 import dlangide.tools.d.dcdreferences;
+public import dlangide.tools.d.typeindex : TypeDeclaration;
+import dlangide.tools.d.typeindex;
 
 enum DCDResult : int {
     SUCCESS,
@@ -172,6 +174,9 @@ class DCDInterface : Thread {
     /// searches taken from the queue while another search let waiting tasks run: they run after it, in queue order
     /// (DCD thread only)
     private DCDTask[] _deferredTasks;
+    /// the types of each file read by Open Type, by `fileKey`, kept while the file's size and time stay (DCD thread
+    /// only, #750)
+    private CachedTypes[string] _typeCache;
 
     this() {
         super(&threadFunc);
@@ -257,12 +262,12 @@ class DCDInterface : Thread {
     }
 
     /// runs the tasks waiting in the queue (completion, Go to Definition, doc comments), called by a long task between
-    /// its steps in the DCD thread, so they don't wait for the end of a search (#747); other searches are deferred
-    /// until the running one ends
+    /// its steps in the DCD thread, so they don't wait for the end of a search (#747); other long tasks (searches,
+    /// Open Type's list, #750) are deferred until the running one ends
     protected void runWaitingTasks() {
         DCDTask task;
         while (_queue.tryGet(task)) {
-            if (cast(FindReferencesTask)task)
+            if (cast(FindReferencesTask)task || cast(CollectTypesTask)task)
                 _deferredTasks ~= task;
             else if (task && !task.cancelled)
                 task.execute();
@@ -548,6 +553,166 @@ class DCDInterface : Thread {
         _queue.put(task);
         return task;
     }
+
+    /// Open Type's list (#750): the types declared in the files, then in the D files under the import paths
+    class CollectTypesTask : DCDTask {
+        protected string[] _files;
+        protected CollectTypesCallbacks _callbacks;
+
+        this(CustomEventTarget guiExecutor, string[] importPaths, string[] files, CollectTypesCallbacks callbacks) {
+            super(guiExecutor, importPaths, null, null, 0);
+            _files = files;
+            _callbacks = callbacks;
+        }
+
+        override void performRequest() {
+            import std.datetime : MonoTime, msecs;
+            string[] files = _files.dup;
+            bool[string] seen;
+            foreach (f; files)
+                seen[fileKey(f)] = true;
+            foreach (dir; _importPaths) {
+                runWaitingTasks();
+                if (cancelled)
+                    return;
+                foreach (f; sourceFilesUnder(dir)) {
+                    string fn = normalizedFileName(f);
+                    string key = fileKey(fn);
+                    if (key !in seen) {
+                        seen[key] = true;
+                        files ~= fn;
+                    }
+                }
+            }
+            TypeDeclaration[] pending;
+            MonoTime lastPost = MonoTime.currTime;
+            foreach (i, fileName; files) {
+                runWaitingTasks();
+                if (cancelled)
+                    return;
+                pending ~= typesOfFile(fileName);
+                if (MonoTime.currTime - lastPost > 200.msecs || i + 1 == files.length) {
+                    postProgress(pending, i + 1, files.length);
+                    pending = null;
+                    lastPost = MonoTime.currTime;
+                }
+            }
+            if (!files.length)
+                postProgress(null, 0, 0);
+        }
+
+        /// the types of a file, from the cache while the file's size and time are as they were
+        protected TypeDeclaration[] typesOfFile(string fileName) {
+            import std.file : DirEntry, read;
+            string key = fileKey(fileName);
+            try {
+                auto entry = DirEntry(fileName);
+                ulong size = entry.size;
+                auto time = entry.timeLastModified;
+                if (auto cached = key in _typeCache)
+                    if (cached.size == size && cached.time == time)
+                        return cached.types;
+                TypeDeclaration[] types = collectTypes(fileName, withoutByteOrderMark(cast(string)read(fileName)));
+                _typeCache[key] = CachedTypes(size, time, types);
+                return types;
+            } catch (Exception e) {
+                // swallowed: a file that can't be read is left out, the others are listed
+                Log.w("DCD open type: skipped ", fileName, ": ", e.msg);
+                _typeCache.remove(key);
+                return null;
+            }
+        }
+
+        protected void postProgress(TypeDeclaration[] types, size_t done, size_t total) {
+            if (_callbacks.onProgress)
+                postToUiThread(() => _callbacks.onProgress(types, done, total));
+        }
+
+        override void postResults() {
+            if (_callbacks.onFinished)
+                _callbacks.onFinished();
+        }
+    }
+
+    /// collects Open Type's list (#750): the types declared in `files` (the workspace's D files, listed first), then
+    /// in the D files under `importPaths`; the callbacks are called in the UI thread, never after the task is
+    /// cancelled
+    DCDTask listTypes(CustomEventTarget guiExecutor, string[] importPaths, string[] files,
+            CollectTypesCallbacks callbacks) {
+        CollectTypesTask task = new CollectTypesTask(guiExecutor, importPaths, files, callbacks);
+        _queue.put(task);
+        return task;
+    }
+}
+
+/// a file's types in `DCDInterface`'s cache, with the size and time the file had
+private struct CachedTypes {
+    import std.datetime : SysTime;
+    ulong size;
+    SysTime time;
+    TypeDeclaration[] types;
+}
+
+/// the `.d` and `.di` files under a directory, sorted; directories starting with "." (.dub, .git) and links to
+/// directories (they can form cycles) are left out
+string[] sourceFilesUnder(string dir) {
+    import std.file : dirEntries, SpanMode, FileException;
+    import std.path : baseName, extension;
+    import std.algorithm : sort, startsWith;
+    string[] res;
+    string[] dirs;
+    try {
+        foreach (entry; dirEntries(dir, SpanMode.shallow, false)) {
+            string name = entry.name.baseName;
+            if (entry.isDir) {
+                if (!name.startsWith(".") && !entry.isSymlink)
+                    dirs ~= entry.name;
+            } else if (entry.name.extension == ".d" || entry.name.extension == ".di") {
+                res ~= entry.name;
+            }
+        }
+    } catch (FileException e) {
+        // swallowed: an import path that doesn't exist or can't be read adds no files
+        Log.d("DCD open type: can't list ", dir, ": ", e.msg);
+    }
+    res.sort();
+    dirs.sort();
+    foreach (d; dirs)
+        res ~= sourceFilesUnder(d);
+    return res;
+}
+
+unittest {
+    import std.file : mkdirRecurse, rmdirRecurse, write, tempDir, exists;
+    import std.path : buildPath, baseName;
+    import std.process : thisProcessID;
+    import std.conv : to;
+    string root = buildPath(tempDir, "dlangide-typeindex-" ~ thisProcessID.to!string);
+    if (root.exists)
+        rmdirRecurse(root);
+    scope (exit)
+        rmdirRecurse(root);
+    mkdirRecurse(buildPath(root, "pkg", "sub"));
+    mkdirRecurse(buildPath(root, ".dub", "packages"));
+    write(buildPath(root, "b.d"), "");
+    write(buildPath(root, "a.di"), "");
+    write(buildPath(root, "notes.txt"), "");
+    write(buildPath(root, "pkg", "c.d"), "");
+    write(buildPath(root, "pkg", "sub", "d.d"), "");
+    write(buildPath(root, ".dub", "packages", "e.d"), "");
+    string[] names;
+    foreach (f; sourceFilesUnder(root))
+        names ~= f[root.length + 1 .. $];
+    assert(names == ["a.di", "b.d", buildPath("pkg", "c.d"), buildPath("pkg", "sub", "d.d")]);
+    assert(sourceFilesUnder(buildPath(root, "missing")) is null);
+}
+
+/// the callbacks of `DCDInterface.listTypes`, called in the UI thread
+struct CollectTypesCallbacks {
+    /// types found (maybe none), and the progress: `done` of `total` files read; `done == total` at the end
+    void delegate(TypeDeclaration[] types, size_t done, size_t total) onProgress;
+    /// the list is complete (not called if the task was cancelled)
+    void delegate() onFinished;
 }
 
 /// the callbacks of `DCDInterface.findReferences`, called in the UI thread in this order
