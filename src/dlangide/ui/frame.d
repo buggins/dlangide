@@ -915,6 +915,127 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         return true;
     }
 
+    /// the first editor of a D source file with unsaved changes, or null
+    protected DSourceEdit unsavedDSourceEditor() {
+        foreach (ed; allOpenedEditors())
+            if (ed.isDSourceFile && ed.content.modified)
+                return ed;
+        return null;
+    }
+
+    /**
+    Find References (#747): the uses of the symbol at the caret of the current editor in the workspace, in the
+    References tab. DCD reads the files from disk: D files with unsaved changes are saved first, after asking.
+    */
+    void findReferences() {
+        DSourceEdit ed = currentEditor;
+        if (!ed || !ed.isDSourceFile)
+            return;
+        if (!unsavedDSourceEditor()) {
+            startFindReferences(ed);
+            return;
+        }
+        string tabId = ed.id;
+        window.showMessageBox(UIString.fromId("FIND_REFERENCES"c), UIString.fromId("MSG_SAVE_BEFORE_FIND_REFERENCES"c),
+            [ACTION_SAVE_ALL, ACTION_CANCEL], 0, delegate(const Action result) {
+                if (result.id != StandardAction.SaveAll)
+                    return true;
+                // stops at a failed save or a file changed on disk (its question is shown): then no search
+                saveAllDocuments();
+                auto editor = cast(DSourceEdit)_tabs.tabBody(tabId);
+                if (editor && !unsavedDSourceEditor())
+                    startFindReferences(editor);
+                return true;
+            });
+    }
+
+    /// starts the search of `findReferences` in the DCD thread: the D files and import paths of all projects
+    protected void startFindReferences(DSourceEdit ed) {
+        import dlangide.ui.referencespanel;
+        import dlangide.tools.d.dcdreferences : normalizedFileName, fileKey;
+        // the task maps the caret onto the file as saved: the editor reacts to a change on disk first (reloads its
+        // text or shows its message, as set in the options); then no search: the text isn't the file's, or the
+        // caret's line and column now point into the reloaded text, maybe at another symbol. No check when the
+        // editors ignore changes: the text can't be reloaded then, so the search runs on the file as it is
+        FileChangeKind kind = ed.checkExternalChange();
+        if (kind != FileChangeKind.unchanged) {
+            bool reloaded = ed.content.checkExternalChange() == FileChangeKind.unchanged;
+            referencesPanel().showMessage(UIString.fromId(reloaded ? "REFERENCES_FILE_RELOADED"c
+                : "REFERENCES_FILE_CHANGED"c).value);
+            return;
+        }
+        string[] files;
+        bool[string] seenFiles;
+        string[] importPaths;
+        bool[string] seenPaths;
+        void addPaths(string[] paths) {
+            foreach (p; paths)
+                if (p !in seenPaths) {
+                    seenPaths[p] = true;
+                    importPaths ~= p;
+                }
+        }
+        void addFile(string fileName) {
+            string fn = normalizedFileName(fileName);
+            string key = fileKey(fn);
+            if (key !in seenFiles) {
+                seenFiles[key] = true;
+                files ~= fn;
+            }
+        }
+        void addSourceFiles(ProjectItem item) {
+            if (item.isFolder) {
+                for (int i = 0; i < item.childCount; i++)
+                    addSourceFiles(item.child(i));
+            } else if (item.filename.endsWith(".d") || item.filename.endsWith(".di")) {
+                addFile(item.filename);
+            }
+        }
+        // DCD's module cache is shared: it keeps import paths in the order they were first added (the workspace's
+        // warm-up adds them all), so a module found in two paths resolves to the same copy for every project
+        addPaths(ed.importPaths(settings));
+        addFile(ed.filename);
+        if (currentWorkspace) {
+            foreach (project; currentWorkspace.projects) {
+                addPaths(project.importPaths(settings));
+                addSourceFiles(project.items);
+            }
+        }
+        ReferencesWidget panel = referencesPanel();
+        FindReferencesCallbacks callbacks = panel.newSearch();
+        // the task reads the saved file: the caret's line and column, not an offset in the editor's text
+        panel.searchStarted(dcdInterface.findReferences(window, importPaths, ed.filename, ed.caretPos.line,
+                ed.caretPos.pos, files, callbacks));
+    }
+
+    /// the References tab, created and selected (#747)
+    protected auto referencesPanel() {
+        import dlangide.ui.referencespanel;
+        _logPanel.ensureLogVisible();
+        TabWidget tabs = _logPanel.getTabs;
+        ReferencesWidget panel = cast(ReferencesWidget)tabs.tabBody("references");
+        if (!panel) {
+            panel = new ReferencesWidget("references");
+            panel.openReference = &openReference;
+            tabs.addTab(panel, UIString.fromId("OUTPUT_TAB_REFERENCES"c), null, true);
+        }
+        tabs.selectTab("references");
+        return panel;
+    }
+
+    /// opens a file at a reference of the References tab (line and column 0-based)
+    protected void openReference(string fileName, int line, int column) {
+        if (currentEditor) // the tab stays when all editors are closed
+            caretHistory.pushNewPosition();
+        if (!openSourceFile(fileName))
+            return;
+        if (currentEditor.parent)
+            currentEditor.parent.layout(currentEditor.parent.pos);
+        currentEditor.setCaretPos(line, column, true, true);
+        currentEditor.setFocus();
+        caretHistory.pushNewPosition();
+    }
+
     /// returns first unsaved document
     protected DSourceEdit hasUnsavedEdits() {
         for (int i = _tabs.tabCount - 1; i >= 0; i--) {
@@ -1597,6 +1718,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                         caretHistory.pushNewPosition();
                         currentEditor.editorTool.goToDefinition(currentEditor(), currentEditor.caretPos);
                     }
+                    return true;
+                case IDEActions.FindReferences:
+                    findReferences();
                     return true;
                 case IDEActions.GotoLine:
                     // Go to line without editor is meaningless command
@@ -2785,7 +2909,7 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem) {
     viewItem.addCheck(ACTION_VIEW_TOGGLE_TAB_POSITIONS);
 
     MenuItem navItem = new MenuItem(new Action(21, "MENU_NAVIGATE"));
-    navItem.add(ACTION_GO_TO_DEFINITION, ACTION_GET_COMPLETIONS, ACTION_GET_DOC_COMMENTS, 
+    navItem.add(ACTION_GO_TO_DEFINITION, ACTION_FIND_REFERENCES, ACTION_GET_COMPLETIONS, ACTION_GET_DOC_COMMENTS, 
         ACTION_GET_PAREN_COMPLETION, ACTION_EDITOR_GOTO_PREVIOUS_BOOKMARK, 
         ACTION_EDITOR_GOTO_NEXT_BOOKMARK, ACTION_GO_TO_LINE, ACTION_GO_TO_PREV_POSITION, ACTION_GO_TO_NEXT_POSITION);
 
