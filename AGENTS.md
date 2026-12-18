@@ -99,7 +99,12 @@ Dependencies (`dub.json`):
   2026-11-24. For the next dlangui release, raise the range in those four places once code.dlang.org lists it.
   A local `dub.selections.json` (gitignored) can point dlangui to `{"path": "../dlangui"}`, so the IDE builds against
   the dlangui checkout (the path selection wins over the version range); CI fetches the release from code.dlang.org.
-- `dcd ~>0.19.4` (selected 0.19.4). This brings in `dsymbol`, `libdparse` 0.25.1, `msgpack-d` and `emsi_containers`.
+- `dcd` from git: DCD master 49dfb2b (0.19.4 + dlang-community/DCD#874 and DCD#877, base classes resolved in import
+  cycles, DCD#876; #748), until a DCD release has it; then back to a version range (`~>0.19.4` before). This brings in
+  `dsymbol`, `libdparse` 0.25.1, `msgpack-d` and `emsi_containers`. An existing `dub.selections.json` that selects
+  `"dcd": "0.19.4"` wins without a warning: run `dub upgrade` once (the selection then names the repository and commit).
+  dub needs `git` on the PATH to fetch it (#748). Don't tag a DlangIDE release with this pin: `dub run dlangide`
+  would then need git too; wait for a DCD release, or say in README that git is needed.
 - Version identifiers:
   - `EmbedStandardResources` (all platforms)
   - `freetype` configuration (#519): `USE_FREETYPE` on Windows. Until #519 it was set for every Windows build, but FreeType never loaded (dlangui #825, fixed by dlangui PR #826), so Windows always used Win32 GDI fonts.
