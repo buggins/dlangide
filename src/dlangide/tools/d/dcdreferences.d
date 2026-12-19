@@ -36,6 +36,9 @@ struct ReferenceTarget {
     string fileName;
     /// byte offset of the declaration in that file
     size_t offset;
+    /// the name with its class, struct and function scopes (`Widget.measure`), as the task found it in the
+    /// declaration's file; empty if the declaration is not a function
+    string qualifiedName;
 }
 
 /// a use of the target symbol, or an identifier with its name that resolves to nothing (`resolved` false)
@@ -52,6 +55,13 @@ struct SymbolReference {
     /// the innermost function, constructor, destructor or unittest containing it, with its class and struct names
     /// (`Widget.measure`); empty at module or class scope
     string enclosingFunction;
+    /// the declaration of that function, to search its own callers (call tree, #757): its name and the byte offset
+    /// of the name in this file; `callerOffset` is `size_t.max` if it has no callers to search (a constructor, a
+    /// destructor, a unittest) or there is no enclosing function
+    string callerName;
+    size_t callerOffset = size_t.max;
+    /// true if the identifier is the name of a declaration (the target itself, an overload of it): no use
+    bool isDeclaration;
     /// false for an identifier with the name that resolves to no declaration (an unresolved candidate)
     bool resolved;
 }
@@ -183,7 +193,15 @@ SymbolReference[] findReferencesInText(ref ModuleCache cache, string fileName, s
         r.offset = t.index;
         lines.position(t.index, r.line, r.column);
         r.lineText = lines.lineText(r.line);
-        r.enclosingFunction = functions.enclosing(t.index);
+        if (const(FunctionRanges.Range)* f = functions.enclosingRange(t.index)) {
+            r.enclosingFunction = f.name;
+            if (f.followable) {
+                r.callerName = f.simpleName;
+                r.callerOffset = f.nameOffset;
+            }
+        }
+        r.isDeclaration = (t.index == target.offset && sameFile(fileName, target.fileName))
+            || functions.isDeclarationName(t.index);
         r.resolved = resolved;
         res ~= r;
     }
@@ -275,9 +293,14 @@ struct LineIndex {
 
 /// the functions of a module with the token ranges of their bodies: the enclosing function of a reference
 struct FunctionRanges {
-    private static struct Range {
+    /// a function body: the function's name with its scopes, its own name and the offset of that name, and whether
+    /// its callers can be searched by that name (not for constructors, destructors, unittests)
+    static struct Range {
         string name;
         size_t start, end;
+        string simpleName;
+        size_t nameOffset = size_t.max;
+        bool followable;
     }
     private Range[] _ranges;
     /// whole declarations of functions and of types, with the offset of their name (size_t.max if none)
@@ -286,6 +309,9 @@ struct FunctionRanges {
         bool isFunction;
     }
     private Declaration[] _declarations;
+    /// the offsets of the names of all declarations of functions and types (also without a token range: libdparse
+    /// gives none to a function without a body)
+    private size_t[] _names;
 
     /// parses the tokens (syntax errors are ignored: their functions are left out)
     static FunctionRanges collect(const(Token)[] tokens, string fileName) {
@@ -297,6 +323,7 @@ struct FunctionRanges {
         FunctionRanges res;
         res._ranges = collector.ranges;
         res._declarations = collector.declarations;
+        res._names = collector.names;
         return res;
     }
 
@@ -318,15 +345,35 @@ struct FunctionRanges {
 
     /// the innermost function containing the byte offset; null if none
     string enclosing(size_t offset) const {
-        string res;
+        const(Range)* r = enclosingRange(offset);
+        return r ? r.name : null;
+    }
+
+    /// the body range of the innermost function containing the byte offset; null if none
+    const(Range)* enclosingRange(size_t offset) const {
+        const(Range)* res;
         size_t best = size_t.max;
         foreach (ref r; _ranges) {
             if (offset >= r.start && offset < r.end && r.end - r.start < best) {
                 best = r.end - r.start;
-                res = r.name;
+                res = &r;
             }
         }
         return res;
+    }
+
+    /// true if the byte offset is the name of a declaration: a function (also without a body), a type, an enum
+    bool isDeclarationName(size_t offset) const {
+        return _names.canFind(offset);
+    }
+
+    /// the name with its scopes (`Widget.measure`) of the function whose name is at the byte offset (also without
+    /// a body: libdparse gives it one, the `;`); null if none, and for constructors, destructors and unittests
+    string functionNameAt(size_t nameOffset) const {
+        foreach (ref r; _ranges)
+            if (r.nameOffset == nameOffset && r.followable)
+                return r.name;
+        return null;
     }
 
     private static void ignoreParserMessage(string fileName, size_t line, size_t column, string message,
@@ -337,27 +384,36 @@ struct FunctionRanges {
         alias visit = ASTVisitor.visit;
         Range[] ranges;
         Declaration[] declarations;
+        size_t[] names;
         string[] scopes;
 
         private void declaration(const(Token)[] tokens, size_t nameOffset, bool isFunction = true) {
+            if (nameOffset != size_t.max)
+                names ~= nameOffset;
             if (tokens.length)
                 declarations ~= Declaration(tokens[0].index, tokens[$ - 1].index + tokens[$ - 1].text.length + 1,
                         nameOffset, isFunction);
         }
+        // an anonymous struct, union or enum has an empty name token
+        private static size_t nameOffset(const Token name) {
+            return name.text.length ? name.index : size_t.max;
+        }
         private void type(T)(const T d) {
-            declaration(d.tokens, d.name.index, false);
+            declaration(d.tokens, nameOffset(d.name), false);
             nested(d.name.text, d);
         }
 
-        private void add(string name, const(Token)[] bodyTokens) {
+        private void add(string name, const(Token)[] bodyTokens, size_t nameOffset = size_t.max) {
             if (!bodyTokens.length)
                 return;
             ranges ~= Range((scopes ~ name).join("."), bodyTokens[0].index,
-                    bodyTokens[$ - 1].index + bodyTokens[$ - 1].text.length + 1);
+                    bodyTokens[$ - 1].index + bodyTokens[$ - 1].text.length + 1,
+                    // token texts belong to the lexer's string cache, freed after the search of the file
+                    name.idup, nameOffset, nameOffset != size_t.max);
         }
-        private void addBody(string name, const FunctionBody functionBody) {
+        private void addBody(string name, const FunctionBody functionBody, size_t nameOffset = size_t.max) {
             if (functionBody)
-                add(name, functionBody.tokens);
+                add(name, functionBody.tokens, nameOffset);
         }
         private void nested(T)(string name, const T node) {
             scopes ~= name;
@@ -367,7 +423,7 @@ struct FunctionRanges {
 
         override void visit(const FunctionDeclaration d) {
             declaration(d.tokens, d.name.index);
-            addBody(d.name.text, d.functionBody);
+            addBody(d.name.text, d.functionBody, d.name.index);
             nested(d.name.text, d);
         }
         override void visit(const Constructor d) {
@@ -402,7 +458,7 @@ struct FunctionRanges {
             type(d);
         }
         override void visit(const EnumDeclaration d) {
-            declaration(d.tokens, d.name.index, false);
+            declaration(d.tokens, nameOffset(d.name), false);
             d.accept(this);
         }
     }
@@ -477,6 +533,10 @@ unittest {
     assert(inBase[0].line == 2 && inBase[0].column == 9 && inBase[0].resolved);
     assert(inBase[0].lineText == "void foo() {}" && inBase[0].enclosingFunction == "", inBase[0].enclosingFunction);
     assert(inBase[2].line == 4 && inBase[2].enclosingFunction == "Base.bar");
+    // the call tree's data (#757): declaration names (the target, its overload), and the caller of a use
+    assert(inBase[0].isDeclaration && inBase[1].isDeclaration && !inBase[2].isDeclaration);
+    assert(inBase[0].callerOffset == size_t.max && inBase[0].callerName is null);
+    assert(inBase[2].callerName == "bar" && inBase[2].callerOffset == indexOf(baseText, "bar()"));
 
     SymbolReference[] inUse = findReferencesInText(cache, useFile, useText, target);
     // d.foo(), d.foo(1), and unknown.foo() unresolved; Other.foo is another declaration
@@ -485,6 +545,37 @@ unittest {
     assert(inUse[0].lineText == "d.foo();" && inUse[0].enclosingFunction == "run");
     assert(inUse[1].line == 7 && inUse[1].resolved);
     assert(inUse[2].line == 10 && !inUse[2].resolved && inUse[2].lineText == "unknown.foo();");
+    assert(inUse[0].callerName == "run" && inUse[0].callerOffset == indexOf(useText, "run()"));
+    assert(!inUse[0].isDeclaration && inUse[2].callerName == "run");
+    {
+        // the qualified name of a function by the offset of its name; constructors, destructors and unittests
+        // have no callers to search
+        string ctorText = "struct S {\n"
+            ~ "    this(int a) { f(); }\n"
+            ~ "    ~this() { f(); }\n"
+            ~ "    void m() { void inner() { f(); } }\n"
+            ~ "    void decl();\n"
+            ~ "}\n"
+            ~ "unittest { f(); }\n";
+        auto stringCache = StringCache(StringCache.defaultBucketCount);
+        FunctionRanges ranges = FunctionRanges.collect(lexSource(ctorText, stringCache), "s.d");
+        assert(ranges.functionNameAt(indexOf(ctorText, "m()")) == "S.m");
+        assert(ranges.functionNameAt(indexOf(ctorText, "inner")) == "S.m.inner");
+        assert(ranges.functionNameAt(indexOf(ctorText, "S {")) is null); // a struct
+        assert(ranges.functionNameAt(indexOf(ctorText, "decl")) == "S.decl"); // no body (as in an interface)
+        assert(ranges.isDeclarationName(indexOf(ctorText, "decl")), "decl");
+        assert(ranges.isDeclarationName(indexOf(ctorText, "m()")), "m");
+        assert(!ranges.isDeclarationName(indexOf(ctorText, "f(); }\n    ~")));
+        // the calls of f in the constructor, the destructor and the unittest
+        foreach (call; [indexOf(ctorText, "a) { f") + 5, indexOf(ctorText, "~this() { f") + 10,
+                indexOf(ctorText, "unittest { f") + 11]) {
+            assert(ctorText[call] == 'f');
+            const(FunctionRanges.Range)* r = ranges.enclosingRange(call);
+            assert(r && !r.followable && r.nameOffset == size_t.max, r ? r.name : "none");
+        }
+        const(FunctionRanges.Range)* inner = ranges.enclosingRange(indexOf(ctorText, "f(); } }"));
+        assert(inner.followable && inner.simpleName == "inner" && inner.nameOffset == indexOf(ctorText, "inner"));
+    }
 
     // UFCS: 3.twice
     ReferenceTarget twice;

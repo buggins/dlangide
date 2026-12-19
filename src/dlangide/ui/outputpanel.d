@@ -337,8 +337,9 @@ class OutputPanel : DockWindow {
 
     void onTabClose(string tabId) {
         Log.d("OutputPanel onTabClose ", tabId);
-        // the Breakpoints tab (#78), the References tab (#747: its destructor cancels a running search)
-        if (tabId == "search" || tabId == "breakpoints" || tabId == "references") {
+        // the Breakpoints tab (#78), the References tab (#747) and the Call Tree tab (#757; their destructors cancel
+        // running searches)
+        if (tabId == "search" || tabId == "breakpoints" || tabId == "references" || tabId == "calltree") {
             _tabs.removeTab(tabId);
         }
     }

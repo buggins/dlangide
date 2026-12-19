@@ -264,8 +264,8 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         MenuItem res = new MenuItem(null);
         res.add(ACTION_EDIT_COPY, ACTION_EDIT_PASTE, ACTION_EDIT_CUT, ACTION_EDIT_UNDO,
                 ACTION_EDIT_REDO, ACTION_EDIT_INDENT, ACTION_EDIT_UNINDENT, ACTION_EDIT_TOGGLE_LINE_COMMENT,
-                ACTION_GET_COMPLETIONS, ACTION_GO_TO_DEFINITION, ACTION_FIND_REFERENCES, ACTION_DEBUG_TOGGLE_BREAKPOINT,
-                ACTION_DEBUG_RUN_TO_CURSOR, ACTION_DEBUG_ADD_WATCH);
+                ACTION_GET_COMPLETIONS, ACTION_GO_TO_DEFINITION, ACTION_FIND_REFERENCES, ACTION_CALL_TREE,
+                ACTION_DEBUG_TOGGLE_BREAKPOINT, ACTION_DEBUG_RUN_TO_CURSOR, ACTION_DEBUG_ADD_WATCH);
         return res;
     }
 
@@ -742,6 +742,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         switch (a.id) {
             case IDEActions.GoToDefinition:
             case IDEActions.FindReferences:
+            case IDEActions.CallTree:
             case IDEActions.GetCompletionSuggestions:
             case IDEActions.GetDocComments:
             case IDEActions.GetParenCompletion:
@@ -1540,7 +1541,7 @@ unittest {
     alias enabled = DSourceEdit.sourceActionEnabled;
     auto on = new Breakpoint(), off = new Breakpoint();
     off.enabled = false;
-    foreach (id; [IDEActions.GoToDefinition, IDEActions.FindReferences, IDEActions.GetCompletionSuggestions, IDEActions.GetDocComments,
+    foreach (id; [IDEActions.GoToDefinition, IDEActions.FindReferences, IDEActions.CallTree, IDEActions.GetCompletionSuggestions, IDEActions.GetDocComments,
             IDEActions.GetParenCompletion, IDEActions.DebugToggleBreakpoint, IDEActions.DebugAddWatch]) {
         assert(enabled(id, true, null) && enabled(id, true, on) && enabled(id, true, off));
         assert(!enabled(id, false, null));

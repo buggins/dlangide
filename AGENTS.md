@@ -202,6 +202,7 @@ Other modules:
 | `terminal.d` | `TerminalWidget` + `TerminalDevice` (pty-based VT emulation for program/debuggee I/O, posix) |
 | `searchPanel.d` | `SearchWidget`: find in files |
 | `referencespanel.d` | `ReferencesWidget`: the References tab of Find References (#747): status line, Stop, `TreeGridWidget` (file > line, code, enclosing function; unresolved candidates in their own group) |
+| `calltreepanel.d` | `CallTreeWidget`: the Call Tree tab (#757, Navigate menu and editor context menu, Ctrl+Alt+H): the callers of the symbol at the caret, one row per function (lines of its calls, code of the first), `TreeGridWidget` with lazy children (a row's callers are searched when it is first expanded); recursive calls, constructors, destructors, unittests and uses outside functions are leaves; Enter and a double click open the call (`CallTreeGrid`), also on rows with children |
 | `opentype.d` | `OpenTypeDialog`: Open Type (#750, Navigate menu, Ctrl+Shift+T): a filter and a `TreeGridWidget` of the matching types (kind icon, name, module, file:line; at most 500 rows), the types opened in this run while the filter is empty |
 | `debuggerui.d` | `DebuggerUIHandler`: links the debugger callbacks to the UI (current line, stack, locals, breakpoints) |
 | `stackpanel.d`, `watchpanel.d` | Debugger stack (`StringGridWidget`) and variables (`TreeGridWidget`: Locals, Autos, Watch; values set by cell editing, `-var-assign`, #651; full values of compound children read only for the rows in view, #641) |
@@ -296,7 +297,8 @@ It runs in the internal terminal on posix, or in an external terminal (`terminal
 - `d/dcdinterface.d`: `DCDInterface : Thread`.
   - Runs DCD **in-process**: `dcd.server.autocomplete`, `dsymbol.modulecache`.
   - Requests are tasks on a queue: `ModuleCacheWarmupTask`, `GetCompletionsTask`, `GoToDefinitionTask`, `DocCommentsTask`,
-    `FindReferencesTask` (#747), `CollectTypesTask` (Open Type's list, #750).
+    `FindReferencesTask` (#747; also from a known declaration, `findReferencesTo`: the call tree's callers),
+    `CollectTypesTask` (Open Type's list, #750).
   - Results are posted back to the UI thread (`FindReferencesTask` also while it runs, through `postToUiThread`: per
     file with references, progress at most every 200 ms; nothing after `cancel()`).
   - One thread for all tasks: `FindReferencesTask` and `CollectTypesTask` call `runWaitingTasks()` between files, so
@@ -313,6 +315,11 @@ It runs in the internal terminal on posix, or in an external terminal (`terminal
   reads UTF-8 only). Declarations whose innermost scope is a function are searched in their own file only.
   Limits from DCD: overloads count as one symbol, overrides are separate, `foreach` variables with inferred types and
   string mixins are not resolved (listed as unresolved candidates).
+  For the call tree (#757) each reference also has its caller (`callerName`, `callerOffset`: the enclosing
+  function's name and its offset, the declaration DCD gives for it; none for constructors, destructors and
+  unittests) and `isDeclaration` (the name of a declaration: the target, its overloads); a caller's callers are the
+  references to that declaration. A row expanded later reads the files as they are then: run Call Tree again after
+  editing.
 - `d/typeindex.d`: Open Type (#750): `collectTypes` lists the classes, interfaces, structs, unions, named enums,
   templates (also eponymous `enum`/`alias` templates), mixin templates and aliases of a file, parsed with libdparse
   (not DCD's module cache: lines come straight from the tokens, no semantic step); declarations inside functions,

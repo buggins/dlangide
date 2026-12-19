@@ -453,12 +453,24 @@ class DCDInterface : Thread {
         protected string[] _files;
         protected int _line;
         protected int _column;
+        /// the declaration to search, if given (call tree, #757); else the one at `_line` and `_column` of `_filename`
+        protected ReferenceTarget _givenTarget;
+        protected bool _hasTarget;
 
         this(CustomEventTarget guiExecutor, string[] importPaths, in string filename, int line, int column,
                 string[] files, FindReferencesCallbacks callbacks) {
             super(guiExecutor, importPaths, filename, null, 0);
             _line = line;
             _column = column;
+            _files = files;
+            _callbacks = callbacks;
+        }
+
+        this(CustomEventTarget guiExecutor, string[] importPaths, ReferenceTarget target, string[] files,
+                FindReferencesCallbacks callbacks) {
+            super(guiExecutor, importPaths, target.fileName, null, 0);
+            _givenTarget = target;
+            _hasTarget = true;
             _files = files;
             _callbacks = callbacks;
         }
@@ -475,13 +487,19 @@ class DCDInterface : Thread {
                 // the file as saved, like all the files searched and the module cache: the editor's text can have
                 // other line ends (CRLF files) and no byte order mark, so its offsets differ
                 string text = withoutByteOrderMark(cast(string)read(_filename));
-                size_t offset = LineIndex(text).offsetOf(_line, _column);
-                found = findReferenceTarget(*cache, _importPaths, _filename, text, offset, target);
+                if (_hasTarget) {
+                    target = _givenTarget;
+                    found = true;
+                } else {
+                    size_t offset = LineIndex(text).offsetOf(_line, _column);
+                    found = findReferenceTarget(*cache, _importPaths, _filename, text, offset, target);
+                }
                 if (found) {
                     string declarationText = sameFile(target.fileName, normalizedFileName(_filename)) ? text
                         : withoutByteOrderMark(cast(string)read(target.fileName));
                     declarationLine = lineOfOffset(target, declarationText);
                     local = isLocalDeclaration(declarationText, target.fileName, target.offset);
+                    target.qualifiedName = qualifiedNameOf(declarationText, target);
                 }
             } catch (Exception e) {
                 // swallowed: a file that can't be read, or a declaration DCD fails on, is reported as not found
@@ -518,6 +536,13 @@ class DCDInterface : Thread {
             }
         }
 
+        /// the name of the declaration with its scopes if it is a function, else null
+        protected static string qualifiedNameOf(string text, const ref ReferenceTarget target) {
+            import dparse.lexer : StringCache;
+            auto stringCache = StringCache(StringCache.defaultBucketCount);
+            return FunctionRanges.collect(lexSource(text, stringCache), target.fileName).functionNameAt(target.offset);
+        }
+
         /// the line (0-based) of the declaration in `text`, its file's text; -1 if it is outside
         protected static int lineOfOffset(const ref ReferenceTarget target, string text) {
             if (target.offset > text.length)
@@ -550,6 +575,15 @@ class DCDInterface : Thread {
             string[] files, FindReferencesCallbacks callbacks) {
         FindReferencesTask task = new FindReferencesTask(guiExecutor, importPaths, filename, line, column, files,
                 callbacks);
+        _queue.put(task);
+        return task;
+    }
+
+    /// find the references to a known declaration in `files` (the call tree's callers, #757); as `findReferences`,
+    /// the target's file is read from disk
+    DCDTask findReferencesTo(CustomEventTarget guiExecutor, string[] importPaths, ReferenceTarget target,
+            string[] files, FindReferencesCallbacks callbacks) {
+        FindReferencesTask task = new FindReferencesTask(guiExecutor, importPaths, target, files, callbacks);
         _queue.put(task);
         return task;
     }

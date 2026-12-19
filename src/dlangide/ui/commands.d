@@ -111,6 +111,7 @@ enum IDEActions : int {
     DebugShowVariableInMemory,
     FindReferences,
     OpenType,
+    CallTree,
 }
 
 __gshared static this() {
@@ -247,6 +248,7 @@ const Action ACTION_GO_TO_DEFINITION = (new Action(IDEActions.GoToDefinition,  "
 const Action ACTION_FIND_REFERENCES = (new Action(IDEActions.FindReferences, "FIND_REFERENCES"c, ""c, KeyCode.F12, KeyFlag.Shift)).disableByDefault();
 /// a type of the workspace by name (#750); Ctrl+Shift+T as in Eclipse
 const Action ACTION_OPEN_TYPE = (new Action(IDEActions.OpenType, "OPEN_TYPE"c, ""c, KeyCode.KEY_T, KeyFlag.Control | KeyFlag.Shift)).disableByDefault();
+const Action ACTION_CALL_TREE = (new Action(IDEActions.CallTree, "CALL_TREE"c, ""c, KeyCode.KEY_H, KeyFlag.Control | KeyFlag.Alt)).disableByDefault();
 const Action ACTION_GET_COMPLETIONS = (new Action(IDEActions.GetCompletionSuggestions,  "SHOW_COMPLETIONS"c, ""c, KeyCode.KEY_G, KeyFlag.Control|KeyFlag.Shift)).addAccelerator(KeyCode.SPACE, KeyFlag.Control).disableByDefault();
 const Action ACTION_GET_PAREN_COMPLETION = (new Action(IDEActions.GetParenCompletion,  "SHOW_PAREN_COMPLETION"c, ""c, KeyCode.SPACE, KeyFlag.Control|KeyFlag.Shift)).disableByDefault();
 const Action ACTION_GO_TO_LINE = (new Action(IDEActions.GotoLine,  "GO_TO_LINE"c, ""c, KeyCode.KEY_L,  KeyFlag.Control|KeyFlag.Option)).disableByDefault();
@@ -282,6 +284,7 @@ const Action[] STD_IDE_ACTIONS = [
     ACTION_GET_DOC_COMMENTS,
     ACTION_GO_TO_DEFINITION,
     ACTION_FIND_REFERENCES,
+    ACTION_CALL_TREE,
     ACTION_OPEN_TYPE,
     ACTION_GET_COMPLETIONS,
     ACTION_GET_PAREN_COMPLETION,
