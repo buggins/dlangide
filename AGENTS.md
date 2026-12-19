@@ -203,6 +203,7 @@ Other modules:
 | `searchPanel.d` | `SearchWidget`: find in files |
 | `referencespanel.d` | `ReferencesWidget`: the References tab of Find References (#747): status line, Stop, `TreeGridWidget` (file > line, code, enclosing function; unresolved candidates in their own group) |
 | `calltreepanel.d` | `CallTreeWidget`: the Call Tree tab (#757, Navigate menu and editor context menu, Ctrl+Alt+H): the callers of the symbol at the caret, one row per function (lines of its calls, code of the first), `TreeGridWidget` with lazy children (a row's callers are searched when it is first expanded); recursive calls, constructors, destructors, unittests and uses outside functions are leaves; Enter and a double click open the call (`CallTreeGrid`), also on rows with children |
+| `rename.d` | `SymbolRename`: Rename Symbol (#759, Navigate menu and editor context menu, F2): after the new name (an input box) and the References tab's search, checks that the declaration is in a workspace project's file and is the name's own identifier, asks (counts, unresolved ones, a warning if the new name is already used in a changed file), checks every occurrence again, then edits open editors (one undo step each, then saved) and rewrites the other files (`writeFileSafely`); renames resolved references and the declaration's own name |
 | `opentype.d` | `OpenTypeDialog`: Open Type (#750, Navigate menu, Ctrl+Shift+T): a filter and a `TreeGridWidget` of the matching types (kind icon, name, module, file:line; at most 500 rows), the types opened in this run while the filter is empty |
 | `debuggerui.d` | `DebuggerUIHandler`: links the debugger callbacks to the UI (current line, stack, locals, breakpoints) |
 | `stackpanel.d`, `watchpanel.d` | Debugger stack (`StringGridWidget`) and variables (`TreeGridWidget`: Locals, Autos, Watch; values set by cell editing, `-var-assign`, #651; full values of compound children read only for the rows in view, #641) |
@@ -320,6 +321,12 @@ It runs in the internal terminal on posix, or in an external terminal (`terminal
   unittests) and `isDeclaration` (the name of a declaration: the target, its overloads); a caller's callers are the
   references to that declaration. A row expanded later reads the files as they are then: run Call Tree again after
   editing.
+- `d/renamesymbol.d`: Rename Symbol's edits (#759) as pure functions: `isIdentifierName` (the new name lexes to one
+  identifier token), `renameInText` (a file's bytes: offsets after a UTF-8 byte order mark, which stays, as do line
+  ends), `renameInLines` (an editor's lines, columns in code points: one replacement from the first to the last
+  changed line), `renamedPosition` (the caret after it), `hasIdentifier` (the conflict warning). Each occurrence must
+  still hold the old name as a whole identifier, else nothing is renamed. The DCD limits of Find References apply:
+  overloads are renamed together, unresolved candidates, comments, strings and token strings are not renamed.
 - `d/typeindex.d`: Open Type (#750): `collectTypes` lists the classes, interfaces, structs, unions, named enums,
   templates (also eponymous `enum`/`alias` templates), mixin templates and aliases of a file, parsed with libdparse
   (not DCD's module cache: lines come straight from the tokens, no semantic step); declarations inside functions,
