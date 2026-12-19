@@ -60,7 +60,7 @@ class WorkspacePanel : DockWindow {
         _caption.text = UIString.fromId("PANEL_WORKSPACE_EXPLORER"c);
         // "Link with Editor" toggle left of the Close button, as in Eclipse
         _linkWithEditorButton = new ImageCheckButton("LINK_WITH_EDITOR", "link-with-editor");
-        _linkWithEditorButton.tooltipText = "HINT_LINK_WITH_EDITOR";
+        _linkWithEditorButton.tooltipText = UIString.fromId("HINT_LINK_WITH_EDITOR"c);
         _linkWithEditorButton.checked = true;
         _linkWithEditorButton.click = delegate(Widget source) {
             if (onLinkWithEditorChange)

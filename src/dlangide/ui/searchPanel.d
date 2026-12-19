@@ -239,13 +239,13 @@ class SearchWidget : VerticalLayout {
         _layout.addChild(_searchScope);
 
         _cbCaseSensitive = new ImageCheckButton("cbCaseSensitive", "find_case_sensitive");
-        _cbCaseSensitive.tooltipText = "EDIT_FIND_CASE_SENSITIVE";
+        _cbCaseSensitive.tooltipText = UIString.fromId("EDIT_FIND_CASE_SENSITIVE"c);
         _cbCaseSensitive.styleId = "TOOLBAR_BUTTON";
         _cbCaseSensitive.checked = true;
         _layout.addChild(_cbCaseSensitive);
 
         _cbWholeWords = new ImageCheckButton("cbWholeWords", "find_whole_words");
-        _cbWholeWords.tooltipText = "EDIT_FIND_WHOLE_WORDS";
+        _cbWholeWords.tooltipText = UIString.fromId("EDIT_FIND_WHOLE_WORDS"c);
         _cbWholeWords.styleId = "TOOLBAR_BUTTON";
         _layout.addChild(_cbWholeWords);
 
