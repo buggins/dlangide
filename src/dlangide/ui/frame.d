@@ -928,15 +928,29 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     References tab. DCD reads the files from disk: D files with unsaved changes are saved first, after asking.
     */
     void findReferences() {
+        searchFromCaret(false);
+    }
+
+    /**
+    Call Tree (#757): the callers of the symbol at the caret of the current editor in the workspace, in the Call
+    Tree tab; the callers of a caller are searched when its row is expanded. Saves first, as Find References.
+    */
+    void showCallTree() {
+        searchFromCaret(true);
+    }
+
+    /// Find References or Call Tree, after saving the modified D files (asked)
+    protected void searchFromCaret(bool callTree) {
         DSourceEdit ed = currentEditor;
         if (!ed || !ed.isDSourceFile)
             return;
         if (!unsavedDSourceEditor()) {
-            startFindReferences(ed);
+            startFindReferences(ed, callTree);
             return;
         }
         string tabId = ed.id;
-        window.showMessageBox(UIString.fromId("FIND_REFERENCES"c), UIString.fromId("MSG_SAVE_BEFORE_FIND_REFERENCES"c),
+        window.showMessageBox(UIString.fromId(callTree ? "CALL_TREE"c : "FIND_REFERENCES"c),
+            UIString.fromId(callTree ? "MSG_SAVE_BEFORE_CALL_TREE"c : "MSG_SAVE_BEFORE_FIND_REFERENCES"c),
             [ACTION_SAVE_ALL, ACTION_CANCEL], 0, delegate(const Action result) {
                 if (result.id != StandardAction.SaveAll)
                     return true;
@@ -944,14 +958,16 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 saveAllDocuments();
                 auto editor = cast(DSourceEdit)_tabs.tabBody(tabId);
                 if (editor && !unsavedDSourceEditor())
-                    startFindReferences(editor);
+                    startFindReferences(editor, callTree);
                 return true;
             });
     }
 
-    /// starts the search of `findReferences` in the DCD thread: the D files and import paths of all projects
-    protected void startFindReferences(DSourceEdit ed) {
+    /// starts the search of `findReferences` (or of `showCallTree`) in the DCD thread: the D files and import paths
+    /// of all projects
+    protected void startFindReferences(DSourceEdit ed, bool callTree) {
         import dlangide.ui.referencespanel;
+        import dlangide.ui.calltreepanel;
         // the task maps the caret onto the file as saved: the editor reacts to a change on disk first (reloads its
         // text or shows its message, as set in the options); then no search: the text isn't the file's, or the
         // caret's line and column now point into the reloaded text, maybe at another symbol. No check when the
@@ -959,13 +975,28 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         FileChangeKind kind = ed.checkExternalChange();
         if (kind != FileChangeKind.unchanged) {
             bool reloaded = ed.content.checkExternalChange() == FileChangeKind.unchanged;
-            referencesPanel().showMessage(UIString.fromId(reloaded ? "REFERENCES_FILE_RELOADED"c
-                : "REFERENCES_FILE_CHANGED"c).value);
+            dstring message = UIString.fromId(reloaded ? "REFERENCES_FILE_RELOADED"c
+                : "REFERENCES_FILE_CHANGED"c).value;
+            if (callTree)
+                callTreePanel().showMessage(message);
+            else
+                referencesPanel().showMessage(message);
             return;
         }
         string[] files;
         string[] importPaths;
         workspaceSourceFiles(ed, files, importPaths);
+        if (callTree) {
+            CallTreeWidget tree = callTreePanel();
+            FindReferencesCallbacks treeCallbacks = tree.newSearch();
+            // a row's callers: in the files of this search, read when the row is expanded
+            tree.searchCallers = delegate(ReferenceTarget target, FindReferencesCallbacks callbacks) {
+                return dcdInterface.findReferencesTo(window, importPaths, target, files, callbacks);
+            };
+            tree.searchStarted(dcdInterface.findReferences(window, importPaths, ed.filename, ed.caretPos.line,
+                    ed.caretPos.pos, files, treeCallbacks));
+            return;
+        }
         ReferencesWidget panel = referencesPanel();
         FindReferencesCallbacks callbacks = panel.newSearch();
         // the task reads the saved file: the caret's line and column, not an offset in the editor's text
@@ -1047,6 +1078,21 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             tabs.addTab(panel, UIString.fromId("OUTPUT_TAB_REFERENCES"c), null, true);
         }
         tabs.selectTab("references");
+        return panel;
+    }
+
+    /// the Call Tree tab, created and selected (#757)
+    protected auto callTreePanel() {
+        import dlangide.ui.calltreepanel;
+        _logPanel.ensureLogVisible();
+        TabWidget tabs = _logPanel.getTabs;
+        CallTreeWidget panel = cast(CallTreeWidget)tabs.tabBody("calltree");
+        if (!panel) {
+            panel = new CallTreeWidget("calltree");
+            panel.openReference = &openReference;
+            tabs.addTab(panel, UIString.fromId("OUTPUT_TAB_CALL_TREE"c), null, true);
+        }
+        tabs.selectTab("calltree");
         return panel;
     }
 
@@ -1749,6 +1795,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     return true;
                 case IDEActions.FindReferences:
                     findReferences();
+                    return true;
+                case IDEActions.CallTree:
+                    showCallTree();
                     return true;
                 case IDEActions.OpenType:
                     showOpenType();
@@ -2940,7 +2989,7 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem) {
     viewItem.addCheck(ACTION_VIEW_TOGGLE_TAB_POSITIONS);
 
     MenuItem navItem = new MenuItem(new Action(21, "MENU_NAVIGATE"));
-    navItem.add(ACTION_GO_TO_DEFINITION, ACTION_FIND_REFERENCES, ACTION_OPEN_TYPE, ACTION_GET_COMPLETIONS, ACTION_GET_DOC_COMMENTS, 
+    navItem.add(ACTION_GO_TO_DEFINITION, ACTION_FIND_REFERENCES, ACTION_CALL_TREE, ACTION_OPEN_TYPE, ACTION_GET_COMPLETIONS, ACTION_GET_DOC_COMMENTS, 
         ACTION_GET_PAREN_COMPLETION, ACTION_EDITOR_GOTO_PREVIOUS_BOOKMARK, 
         ACTION_EDITOR_GOTO_NEXT_BOOKMARK, ACTION_GO_TO_LINE, ACTION_GO_TO_PREV_POSITION, ACTION_GO_TO_NEXT_POSITION);
 
