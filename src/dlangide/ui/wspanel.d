@@ -193,7 +193,7 @@ class WorkspacePanel : DockWindow {
                 ACTION_PROJECT_FOLDER_OPEN_ITEM,
                 ACTION_PROJECT_REVEAL_IN_EXPLORER,
                 ACTION_PROJECT_FOLDER_REMOVE_ITEM,
-                //ACTION_PROJECT_FOLDER_RENAME_ITEM
+                ACTION_PROJECT_FOLDER_RENAME_ITEM // files only (#761); folders (packages): #289
                 );
         return res;
     }

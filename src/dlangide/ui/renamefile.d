@@ -1,0 +1,399 @@
+/**
+    Workspace Explorer's Rename for files (#761): one rename, from the scan of the workspace's D files to the
+    question, the checks and the changes. A D module's declaration and imports follow its new name; the edits are
+    computed by `dlangide.tools.d.renamemodule`.
+*/
+module dlangide.ui.renamefile;
+
+import std.path : baseName, dirName, extension, stripExtension;
+import std.utf : toUTF32, toUTF8;
+
+import dlangui.core.events : Action;
+import dlangui.core.i18n : UIString;
+import dlangui.core.stdaction;
+import dlangui.platforms.common.platform : Window;
+
+import dlangide.tools.d.dcdreferences : fileKey, normalizedFileName, sameFile, withoutByteOrderMark;
+import dlangide.tools.d.renamemodule;
+import dlangide.ui.dsourceedit : DSourceEdit;
+import dlangide.ui.messages : trMsg;
+
+/// the Rename button of the question
+const Action ACTION_RENAME_FILE_OK = new Action(StandardAction.Yes, "RENAME_BUTTON"c);
+
+/// true for the extensions of D modules
+bool isDModuleExtension(string ext) {
+    return ext == ".d" || ext == ".di";
+}
+
+/**
+    The module names of a rename of the D file `oldPath` to `newPath`: `oldModule` from the file's declaration
+    (`declared`, null if it has none) or its path under one of `sourcePaths`; `newModule` the same package with the
+    new base name. Both null if the file is no module (another extension, outside the source folders, a package's
+    `package.d`). `newModule` alone is null if the new name is no module name (another extension, not an
+    identifier): then the file can be renamed only if nothing imports it.
+*/
+void moduleNames(string oldPath, string newPath, string declared, const(string)[] sourcePaths,
+        out string oldModule, out string newModule) {
+    import std.algorithm : canFind;
+    import std.array : join, split;
+    if (!isDModuleExtension(oldPath.extension) || oldPath.baseName.stripExtension == "package")
+        return;
+    string implicit;
+    foreach (p; sourcePaths)
+        if ((implicit = implicitModuleName(p, oldPath)) !is null)
+            break;
+    if (implicit is null)
+        return; // not under a source folder: no module name to follow
+    // a declared name that doesn't end with the file's name (`module myproject.entry;` in app.d): the module's name
+    // doesn't come from the file, the rename doesn't change it
+    if (declared.length && declared.split(".")[$ - 1] != oldPath.baseName.stripExtension)
+        return;
+    oldModule = declared.length ? declared : implicit;
+    string base = newPath.baseName.stripExtension;
+    if (!isDModuleExtension(newPath.extension) || base.canFind('.') || !isModuleName(base))
+        return;
+    string[] parts = oldModule.split(".");
+    newModule = (parts[0 .. $ - 1] ~ base).join(".");
+}
+
+/// true if the project file (`dub.json`, `dub.sdl`) text mentions the file at `relativePath` (from the project's
+/// folder), with either separator
+bool mentionsFile(string projectFileText, string relativePath) {
+    import std.algorithm : canFind;
+    import std.array : replace;
+    string forward = relativePath.replace("\\", "/");
+    return projectFileText.canFind(forward) || projectFileText.canFind(forward.replace("/", "\\\\"))
+        || projectFileText.canFind(forward.replace("/", "\\"));
+}
+
+/**
+    One rename of a project file. `start` either renames a plain file at once, or scans the workspace's D files for
+    the module's declaration and imports and asks first. Nothing is changed when a check fails.
+*/
+class FileRename {
+    protected Window _window;
+    protected string _oldPath;
+    protected string _newPath;
+    protected string _oldModule;
+    protected string _newModule;
+
+    /// the editor of an open file, or null
+    DSourceEdit delegate(string fileName) editorOf;
+    /// the file was renamed (and its editor, if any, saved under the new name): the IDE follows (tab, project tree,
+    /// breakpoints and bookmarks)
+    void delegate(string oldPath, string newPath, DSourceEdit editor) fileRenamed;
+
+    /// a file to change: its text as scanned (as read, with a byte order mark; an editor's text) and the edits
+    protected static struct FileChange {
+        string fileName;
+        DSourceEdit editor;
+        string text;
+        TextEdit[] edits;
+    }
+    protected FileChange[] _changes;
+    protected FileChange _own;
+    protected bool _hasOwn;
+
+    this(Window window, string oldPath, string newPath) {
+        _window = window;
+        _oldPath = normalizedFileName(oldPath);
+        _newPath = normalizedFileName(newPath);
+    }
+
+    protected void showError(dstring message) {
+        _window.showMessageBox(UIString.fromId("RENAME_FILE_TITLE"c), UIString.fromRaw(message));
+    }
+
+    protected dstring oldBase() { return toUTF32(_oldPath.baseName); }
+    protected dstring newBase() { return toUTF32(_newPath.baseName); }
+
+    /// the text of a file as it is now: its editor's, or read from disk (with a byte order mark); throws if it can't
+    /// be read
+    protected string currentText(string fileName, DSourceEdit ed) {
+        import std.file : read;
+        return ed ? toUTF8(ed.content.text) : cast(string)read(fileName);
+    }
+
+    /**
+        Renames the file: a plain file at once; a module after scanning `workspaceFiles` (the D files of the
+        workspace's projects) and asking. `projectFile` and its folder are for the warning about the project file
+        naming the old file.
+    */
+    void start(const(string)[] sourcePaths, string projectFile, const(string)[] workspaceFiles) {
+        DSourceEdit ownEditor = editorOf(_oldPath);
+        string ownText;
+        try {
+            ownText = currentText(_oldPath, ownEditor);
+        } catch (Exception e) {
+            // swallowed: reported, nothing is renamed
+            showError(trMsg("RENAME_FILE_FAILED", "name", oldBase(), "error", e.msg));
+            return;
+        }
+        string declared = isDModuleExtension(_oldPath.extension)
+            ? declaredModuleName(ownEditor ? ownText : withoutByteOrderMark(ownText)) : null;
+        moduleNames(_oldPath, _newPath, declared, sourcePaths, _oldModule, _newModule);
+        if (_oldModule is null) {
+            renameFiles(); // no module: the file alone
+            return;
+        }
+        // the module's own declaration (with the new name) and the imports in the other files
+        size_t notChanged, skipped;
+        string skippedFile;
+        string targetModule = _newModule.length ? _newModule : _oldModule; // edits counted, applied only if named
+        void scan(string fileName, DSourceEdit ed, string text, bool own) {
+            ModuleEdits found = moduleRenameEdits(ed ? text : withoutByteOrderMark(text), _oldModule, targetModule,
+                    own, true);
+            notChanged += found.notChanged;
+            if (!found.edits.length)
+                return;
+            FileChange c = FileChange(fileName, ed, text, found.edits);
+            if (own) {
+                _own = c;
+                _hasOwn = true;
+            } else {
+                _changes ~= c;
+            }
+        }
+        scan(_oldPath, ownEditor, ownText, true);
+        foreach (f; workspaceFiles) {
+            if (sameFile(normalizedFileName(f), _oldPath))
+                continue;
+            DSourceEdit ed = editorOf(f);
+            string text;
+            try {
+                text = currentText(f, ed);
+            } catch (Exception e) {
+                // swallowed: counted, its imports are not changed (the question says so)
+                skipped++;
+                skippedFile = f.baseName;
+                continue;
+            }
+            scan(f, ed, text, false);
+        }
+        if (_newModule is null) {
+            // another extension, or no identifier: the module's name can't follow
+            if (_changes.length) {
+                showError(trMsg("RENAME_FILE_NOT_MODULE", "name", newBase(), "module", _oldModule,
+                        "files", _changes.length));
+                return;
+            }
+            _hasOwn = false; // its declaration stays
+            renameFiles();
+            return;
+        }
+        size_t edits = _hasOwn ? _own.edits.length : 0;
+        foreach (c; _changes)
+            edits += c.edits.length;
+        dstring message = trMsg("RENAME_FILE_QUESTION", "name", oldBase(), "newName", newBase(),
+                "module", _oldModule, "newModule", _newModule, "count", edits, "files", _changes.length);
+        import std.algorithm : canFind;
+        if (!_oldModule.canFind('.') && _changes.length) // only where other files import it
+            message ~= "\n\n"d ~ trMsg("RENAME_FILE_NO_PACKAGE", "module", _oldModule);
+        if (notChanged)
+            message ~= "\n\n"d ~ trMsg("RENAME_FILE_NOT_CHANGED", "module", _oldModule, "count", notChanged);
+        if (skipped)
+            message ~= "\n\n"d ~ trMsg("RENAME_FILE_SKIPPED", "count", skipped, "file", skippedFile);
+        if (projectFileMentions(projectFile))
+            message ~= "\n\n"d ~ trMsg("RENAME_FILE_PROJECT_FILE", "file", toUTF32(projectFile.baseName),
+                    "name", oldBase());
+        _window.showMessageBox(UIString.fromId("RENAME_FILE_TITLE"c), UIString.fromRaw(message),
+                [ACTION_RENAME_FILE_OK, ACTION_CANCEL], 0, delegate(const Action result) {
+                    if (result.id == ACTION_RENAME_FILE_OK.id)
+                        renameFiles();
+                    return true;
+                });
+    }
+
+    /// true if the project file names the old file (e.g. as `mainSourceFile`): it is not changed
+    protected bool projectFileMentions(string projectFile) {
+        import std.file : readText;
+        import std.path : relativePath;
+        if (!projectFile.length)
+            return false;
+        try {
+            return mentionsFile(readText(projectFile), relativePath(_oldPath, projectFile.dirName));
+        } catch (Exception e) {
+            // swallowed: no project file to read, no warning
+            return false;
+        }
+    }
+
+    /// true if the file is as it was scanned: an editor without unsaved edits or changes on disk, a file with the
+    /// same bytes
+    protected bool unchanged(ref FileChange c) {
+        import dlangui.core.filewatch : FileChangeKind;
+        try {
+            if (c.editor) {
+                if (c.editor.content.modified || c.editor.checkExternalChange() != FileChangeKind.unchanged
+                        || c.editor.content.checkExternalChange() != FileChangeKind.unchanged)
+                    return false;
+            }
+            return currentText(c.fileName, c.editor) == c.text;
+        } catch (Exception e) {
+            // swallowed: a file that can't be read now counts as changed (the message names it)
+            return false;
+        }
+    }
+
+    /// the new text of a file (with its byte order mark if it had one), or false if an edit doesn't apply
+    protected static bool newText(const ref FileChange c, out string result) {
+        string text = c.editor ? c.text : withoutByteOrderMark(c.text);
+        string bom = c.text[0 .. c.text.length - text.length];
+        string edited;
+        if (!applyTextEdits(text, c.edits, edited))
+            return false;
+        result = bom ~ edited;
+        return true;
+    }
+
+    /// checks every file, renames the file, then changes the others
+    protected void renameFiles() {
+        import std.file : exists;
+        import dlangui.core.filewatch : FileChangeKind;
+        if (exists(_newPath)) { // created since the name was checked
+            showError(trMsg("RENAME_FILE_EXISTS", "name", newBase()));
+            return;
+        }
+        DSourceEdit ownEditor = editorOf(_oldPath);
+        if (ownEditor) {
+            if (ownEditor.content.modified) {
+                showError(trMsg("RENAME_UNSAVED", "file", oldBase()));
+                return;
+            }
+            // its text is saved under the new name: it must be the file's, also when the editors ignore changes
+            // on disk (the editor's check then always says unchanged)
+            if (ownEditor.checkExternalChange() != FileChangeKind.unchanged
+                    || ownEditor.content.checkExternalChange() != FileChangeKind.unchanged) {
+                showError(trMsg("RENAME_FILE_CHANGED", "file", oldBase()));
+                return;
+            }
+        }
+        foreach (c; (_hasOwn ? [_own] : null) ~ _changes)
+            if (!unchanged(c)) {
+                showError(trMsg("RENAME_FILE_CHANGED", "file", toUTF32(c.fileName.baseName)));
+                return;
+            }
+        if (!renameOwnFile(ownEditor))
+            return;
+        if (fileRenamed)
+            fileRenamed(_oldPath, _newPath, ownEditor);
+        size_t done;
+        foreach (ref c; _changes) {
+            if (c.editor ? !applyToEditor(c) || !c.editor.save() : !writeChange(c)) {
+                // a failed save of an editor shows its own message; a failed edit (checked above) doesn't
+                if (!c.editor || !c.editor.content.modified)
+                    showError(trMsg("RENAME_WRITE_FAILED", "file", toUTF32(c.fileName.baseName), "done", done,
+                            "files", _changes.length));
+                return;
+            }
+            done++;
+        }
+    }
+
+    /// renames the file itself, with its own declaration changed; returns false (reported) with nothing changed
+    protected bool renameOwnFile(DSourceEdit ownEditor) {
+        import std.file : remove, rename;
+        if (ownEditor) {
+            // saved under the new name first, then the old file removed: a failed save leaves all as it was
+            if (_hasOwn && !applyToEditor(_own)) {
+                showError(trMsg("RENAME_FILE_CHANGED", "file", oldBase()));
+                return false;
+            }
+            if (!ownEditor.save(_newPath)) { // shows its own message; the editor keeps the old file
+                if (_hasOwn)
+                    ownEditor.content.undo(this);
+                return false;
+            }
+            try {
+                remove(_oldPath);
+            } catch (Exception e) {
+                // swallowed: reported; the file and its editor have the new name, the old file is left
+                showError(trMsg("RENAME_FILE_OLD_KEPT", "name", oldBase(), "newName", newBase(), "error", e.msg));
+            }
+            return true;
+        }
+        try {
+            rename(_oldPath, _newPath);
+        } catch (Exception e) {
+            // swallowed: reported, nothing was changed
+            showError(trMsg("RENAME_FILE_FAILED", "name", oldBase(), "error", e.msg));
+            return false;
+        }
+        if (!_hasOwn)
+            return true;
+        FileChange moved = _own;
+        moved.fileName = _newPath;
+        if (writeChange(moved))
+            return true;
+        // the declaration couldn't be written: back to the old name
+        try {
+            rename(_newPath, _oldPath);
+            showError(trMsg("RENAME_FILE_WRITE_FAILED", "name", newBase()));
+        } catch (Exception e) {
+            // swallowed: reported; the file keeps the new name with the old declaration
+            showError(trMsg("RENAME_FILE_FAILED", "name", newBase(), "error", e.msg));
+        }
+        return false;
+    }
+
+    /// the edits of an editor as one change of its lines (one undo step); the caret stays where it is
+    protected bool applyToEditor(ref FileChange c) {
+        import std.array : split;
+        import dlangui.core.editable : EditAction, EditOperation, TextPosition, TextRange;
+        string edited;
+        int first, last;
+        if (!newText(c, edited) || !editedLines(c.text, c.edits, first, last))
+            return false;
+        // the edits are within lines: the line count stays
+        dstring[] lines = toUTF32(edited).split("\n"d)[first .. last + 1];
+        auto range = TextRange(TextPosition(first, 0),
+                TextPosition(last, cast(int)c.editor.content.line(last).length));
+        TextPosition caret = c.editor.caretPos;
+        if (!c.editor.content.performOperation(new EditOperation(EditAction.Replace, range, lines), this))
+            return false;
+        c.editor.setCaretPos(caret.line, caret.pos, false);
+        return true;
+    }
+
+    /// writes the edited text of a file that isn't open
+    protected static bool writeChange(const ref FileChange c) {
+        import dlangui.core.files : writeFileSafely;
+        import dlangui.core.filewatch : FileState;
+        string edited;
+        if (!newText(c, edited))
+            return false;
+        FileState written;
+        return writeFileSafely(c.fileName, cast(const(ubyte)[])edited, written);
+    }
+}
+
+unittest {
+    import std.path : buildPath;
+    string src = buildPath("/p", "source");
+    string oldModule, newModule;
+    moduleNames(buildPath(src, "pkg", "util.d"), buildPath(src, "pkg", "tools.d"), null, [src], oldModule, newModule);
+    assert(oldModule == "pkg.util" && newModule == "pkg.tools");
+    // the declared name wins (a file not where its name says)
+    moduleNames(buildPath(src, "util.d"), buildPath(src, "tools.di"), "lib.util", [src], oldModule, newModule);
+    assert(oldModule == "lib.util" && newModule == "lib.tools");
+    // a declared name unrelated to the file's: a plain rename
+    moduleNames(buildPath(src, "app.d"), buildPath(src, "main.d"), "myproject.entry", [src], oldModule, newModule);
+    assert(oldModule is null && newModule is null);
+    // no module name for the new file: another extension, no identifier, dots
+    foreach (name; ["util.txt", "my-util.d", "int.d", "a.b.d"]) {
+        moduleNames(buildPath(src, "util.d"), buildPath(src, name), null, [src], oldModule, newModule);
+        assert(oldModule == "util" && newModule is null, name);
+    }
+    // no module: another extension, outside the source folders, package.d
+    foreach (path; [buildPath(src, "notes.txt"), buildPath("/p", "tools", "gen.d"),
+            buildPath(src, "pkg", "package.d")]) {
+        moduleNames(path, buildPath(path.dirName, "x.d"), null, [src], oldModule, newModule);
+        assert(oldModule is null && newModule is null, path);
+    }
+    assert(mentionsFile(`{"mainSourceFile": "source/app.d"}`, buildPath("source", "app.d")));
+    assert(mentionsFile(`{"mainSourceFile": "source\\app.d"}`, "source/app.d"));
+    assert(mentionsFile(`mainSourceFile "source\app.d"`, "source/app.d"));
+    assert(!mentionsFile(`{"mainSourceFile": "source/app2.d"}`, "source/app.d"));
+    assert(!mentionsFile(`{"name": "x"}`, "source/app.d"));
+}

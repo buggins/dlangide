@@ -1689,21 +1689,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                                 return; // the error is shown; the tab keeps the old file
                             if (oldfilename == filename)
                                 return;
-                            ed.checkExternalChange(); // hides a message about the old file
-                            renameTab(oldfilename, filename);
-                            ed.id = filename;
-                            ed.setSyntaxSupport();
-                            if( filename.endsWith(".d") || filename.endsWith(".di") )
-                                ed.editorTool = new DEditorTool(this);
-                            else
-                                ed.editorTool = new DefaultEditorTool(this);
-                            //openSourceFile(filename);
-                            updateTreeGraph();
-                            ProjectSourceFile file = _wsPanel.findSourceFileItem(filename, false);
-                            if (file) {
-                                ed.projectSourceFile = file;
-                            } else
-                                ed.projectSourceFile = null;
+                            editorFileChanged(ed, filename);
                             _settings.setRecentPath(dlg.path, "FILE_OPEN_PATH");
                         }
                     };
@@ -1998,6 +1984,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 case IDEActions.ProjectFolderRemoveItem:
                     removeProjectItem(a.objectParam);
                     return true;
+                case IDEActions.ProjectFolderRenameItem:
+                    renameProjectItem(a.objectParam);
+                    return true;
                 case IDEActions.ProjectFolderRefresh:
                     refreshProjectItem(a.objectParam);
                     return true;
@@ -2207,6 +2196,107 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             project.refresh();
             updateTreeGraph();
         }
+    }
+
+    /// the editor `ed` has the file `filename` now (Save As; a renamed file, #761): its tab, syntax support, editor
+    /// tool and project item follow, and the project tree is updated
+    protected void editorFileChanged(DSourceEdit ed, string filename) {
+        ed.checkExternalChange(); // hides a message about the old file
+        renameTab(ed.id, filename);
+        ed.id = filename;
+        ed.setSyntaxSupport();
+        if (filename.endsWith(".d") || filename.endsWith(".di"))
+            ed.editorTool = new DEditorTool(this);
+        else
+            ed.editorTool = new DefaultEditorTool(this);
+        updateTreeGraph();
+        ed.projectSourceFile = _wsPanel.findSourceFileItem(filename, false); // null if it is in no project
+    }
+
+    /**
+    Workspace Explorer's Rename for a file (#761): asks for the new name; a D module's declaration and its imports in
+    the workspace's D files follow (asked first, after saving the modified files).
+    */
+    void renameProjectItem(const Object obj) {
+        import std.file : exists;
+        import std.string : strip;
+        import dlangide.tools.d.dcdreferences : normalizedFileName;
+        import dlangide.tools.d.renamemodule : isFileName;
+        auto srcfile = cast(ProjectSourceFile)obj;
+        // not a library's file (F2 reaches every item of the tree; the context menu isn't shown for them)
+        if (!currentWorkspace || !srcfile || !srcfile.project || srcfile.readOnly)
+            return;
+        string oldPath = srcfile.filename;
+        dstring oldName = toUTF32(oldPath.baseName);
+        void error(dstring message) {
+            window.showMessageBox(UIString.fromId("RENAME_FILE_TITLE"c), UIString.fromRaw(message));
+        }
+        window.showInputBox(UIString.fromId("RENAME_FILE_TITLE"c),
+            UIString.fromRaw(trMsg("RENAME_FILE_NEW_NAME", "name", oldName)), oldName, delegate(dstring text) {
+                dstring newName = text.strip;
+                if (newName == oldName)
+                    return;
+                if (!isFileName(std.utf.toUTF8(newName))) {
+                    error(trMsg("RENAME_FILE_INVALID_NAME", "name", newName));
+                    return;
+                }
+                // a name differing only in letter case is the same file where the file system ignores case
+                string newPath = buildPath(oldPath.dirName, std.utf.toUTF8(newName));
+                if (exists(newPath)) {
+                    error(trMsg("RENAME_FILE_EXISTS", "name", newName));
+                    return;
+                }
+                bool needsSave = unsavedDSourceEditor() !is null;
+                if (DSourceEdit own = editorOfFile(normalizedFileName(oldPath)))
+                    needsSave = needsSave || own.content.modified;
+                if (!needsSave) {
+                    startFileRename(srcfile, newPath);
+                    return;
+                }
+                window.showMessageBox(UIString.fromId("RENAME_FILE_TITLE"c),
+                    UIString.fromId("MSG_SAVE_BEFORE_RENAME_FILE"c), [ACTION_SAVE_ALL, ACTION_CANCEL], 0, delegate(const Action result) {
+                        if (result.id != StandardAction.SaveAll)
+                            return true;
+                        // stops at a failed save or a file changed on disk (its question is shown): then no rename
+                        saveAllDocuments();
+                        DSourceEdit own = editorOfFile(normalizedFileName(oldPath));
+                        if (!unsavedDSourceEditor() && !(own && own.content.modified))
+                            startFileRename(srcfile, newPath);
+                        return true;
+                    });
+            });
+    }
+
+    /// renames `srcfile` to `newPath` (see renameProjectItem): the D files of the workspace's projects are scanned
+    /// for the imports of its module
+    protected void startFileRename(ProjectSourceFile srcfile, string newPath) {
+        import dlangide.ui.renamefile : FileRename;
+        Project project = srcfile.project;
+        string[] files;
+        string[] unused;
+        workspaceSourceFiles(null, files, unused);
+        auto rename = new FileRename(window, srcfile.filename, newPath);
+        rename.editorOf = delegate(string fileName) { return editorOfFile(fileName); };
+        rename.fileRenamed = delegate(string oldPath, string renamedPath, DSourceEdit ed) {
+            // marks of the old file, before its project item is gone
+            ProjectSourceFile oldItem = _wsPanel.findSourceFileItem(oldPath, false);
+            Breakpoint[] breakpoints = currentWorkspace.getFileBreakpoints(oldPath, oldItem);
+            EditorBookmark[] bookmarks = currentWorkspace.getFileBookmarks(oldPath, oldItem);
+            project.refresh();
+            if (ed)
+                editorFileChanged(ed, renamedPath); // also updates the tree
+            else
+                updateTreeGraph();
+            ProjectSourceFile newItem = _wsPanel.findSourceFileItem(renamedPath, false);
+            currentWorkspace.setFileBreakpoints(renamedPath, newItem, breakpoints);
+            currentWorkspace.setFileBookmarks(renamedPath, newItem, bookmarks);
+            if (_debugHandler)
+                _debugHandler.onBreakpointListUpdated(currentWorkspace.getBreakpoints());
+            updateBreakpointsPanel();
+            if (newItem)
+                _wsPanel.selectItem(newItem);
+        };
+        rename.start(project.sourcePaths, project.filename, files);
     }
 
     void removeProjectItem(const Object obj) {
