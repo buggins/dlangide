@@ -203,6 +203,13 @@ class ReferencesWidget : VerticalLayout {
         _status.text = message;
     }
 
+    /// replaces the status line, keeping the results: Rename Symbol's result, with the unresolved ones still to see
+    /// (#759)
+    void showResult(dstring text) {
+        if (!_searching)
+            _status.text = text;
+    }
+
     /// the task of the search `newSearch` prepared: Stop cancels it
     void searchStarted(DCDTask task) {
         _task = task;

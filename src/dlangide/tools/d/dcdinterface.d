@@ -524,8 +524,10 @@ class DCDInterface : Thread {
                     string text = withoutByteOrderMark(cast(string)read(fileName));
                     pending ~= findReferencesInText(*cache, fileName, text, target);
                 } catch (Exception e) {
-                    // swallowed: a file that can't be read or parsed is skipped, the others are searched
+                    // swallowed: a file that can't be read or parsed is skipped, the others are searched; the
+                    // callbacks hear of it (a rename must not claim it changed every use)
                     Log.w("DCD find references: skipped ", fileName, ": ", e.msg);
+                    postSkipped(fileName);
                 }
                 // references at once; progress only now and then
                 if (pending.length || MonoTime.currTime - lastPost > 200.msecs || i + 1 == _files.length) {
@@ -560,6 +562,10 @@ class DCDInterface : Thread {
         protected void postProgress(SymbolReference[] references, size_t done, size_t total) {
             if (_callbacks.onProgress)
                 postToUiThread(() => _callbacks.onProgress(references, done, total));
+        }
+        protected void postSkipped(string fileName) {
+            if (_callbacks.onSkipped)
+                postToUiThread(() => _callbacks.onSkipped(fileName));
         }
 
         override void postResults() {
@@ -756,6 +762,8 @@ struct FindReferencesCallbacks {
     void delegate(bool found, ReferenceTarget target, int declarationLine) onTarget;
     /// references found (maybe none), and the progress: `done` of `total` files searched
     void delegate(SymbolReference[] references, size_t done, size_t total) onProgress;
+    /// a file that could not be read or parsed, left out of the search (Rename Symbol, #759); optional
+    void delegate(string fileName) onSkipped;
     /// the search ended (not called if it was cancelled)
     void delegate() onFinished;
 }

@@ -928,7 +928,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     References tab. DCD reads the files from disk: D files with unsaved changes are saved first, after asking.
     */
     void findReferences() {
-        searchFromCaret(false);
+        searchFromCaret(SearchKind.references);
     }
 
     /**
@@ -936,21 +936,72 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     Tree tab; the callers of a caller are searched when its row is expanded. Saves first, as Find References.
     */
     void showCallTree() {
-        searchFromCaret(true);
+        searchFromCaret(SearchKind.callTree);
     }
 
-    /// Find References or Call Tree, after saving the modified D files (asked)
-    protected void searchFromCaret(bool callTree) {
+    /**
+    Rename Symbol (#759): asks for the new name of the symbol at the caret, searches its references as Find
+    References does (in the References tab), then asks before renaming them in the files of the workspace's
+    projects. Saves first, as Find References.
+    */
+    void renameSymbol() {
+        import dlangide.tools.d.renamesymbol : isIdentifierName;
+        import std.string : strip;
         DSourceEdit ed = currentEditor;
         if (!ed || !ed.isDSourceFile)
             return;
+        dstring oldName = ed.identifierAtCaret();
+        string tabId = ed.id;
+        window.showInputBox(UIString.fromId("RENAME_SYMBOL_TITLE"c),
+            UIString.fromRaw(trMsg("RENAME_NEW_NAME", "name", oldName)), oldName, delegate(dstring text) {
+                string newName = std.utf.toUTF8(text.strip);
+                if (newName == std.utf.toUTF8(oldName))
+                    return;
+                if (!isIdentifierName(newName)) {
+                    window.showMessageBox(UIString.fromId("RENAME_SYMBOL_TITLE"c),
+                        UIString.fromRaw(trMsg("RENAME_INVALID_NAME", "name", newName)));
+                    return;
+                }
+                // the input box is gone: the editor may be too
+                if (auto editor = cast(DSourceEdit)_tabs.tabBody(tabId))
+                    searchFromCaret(SearchKind.rename, editor, newName);
+            });
+    }
+
+    /// what `searchFromCaret` starts
+    protected enum SearchKind { references, callTree, rename }
+
+    /// Find References, Call Tree or Rename Symbol from the caret of the current editor
+    protected void searchFromCaret(SearchKind kind) {
+        DSourceEdit ed = currentEditor;
+        if (ed && ed.isDSourceFile)
+            searchFromCaret(kind, ed, null);
+    }
+
+    /// Find References, Call Tree or Rename Symbol (to `newName`) from the caret of `ed`, after saving the modified D
+    /// files (asked)
+    protected void searchFromCaret(SearchKind kind, DSourceEdit ed, string newName) {
         if (!unsavedDSourceEditor()) {
-            startFindReferences(ed, callTree);
+            startFindReferences(ed, kind, newName);
             return;
         }
         string tabId = ed.id;
-        window.showMessageBox(UIString.fromId(callTree ? "CALL_TREE"c : "FIND_REFERENCES"c),
-            UIString.fromId(callTree ? "MSG_SAVE_BEFORE_CALL_TREE"c : "MSG_SAVE_BEFORE_FIND_REFERENCES"c),
+        string titleId, messageId;
+        final switch (kind) {
+            case SearchKind.references:
+                titleId = "FIND_REFERENCES";
+                messageId = "MSG_SAVE_BEFORE_FIND_REFERENCES";
+                break;
+            case SearchKind.callTree:
+                titleId = "CALL_TREE";
+                messageId = "MSG_SAVE_BEFORE_CALL_TREE";
+                break;
+            case SearchKind.rename:
+                titleId = "RENAME_SYMBOL_TITLE";
+                messageId = "MSG_SAVE_BEFORE_RENAME";
+                break;
+        }
+        window.showMessageBox(UIString.fromId(titleId), UIString.fromId(messageId),
             [ACTION_SAVE_ALL, ACTION_CANCEL], 0, delegate(const Action result) {
                 if (result.id != StandardAction.SaveAll)
                     return true;
@@ -958,16 +1009,18 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 saveAllDocuments();
                 auto editor = cast(DSourceEdit)_tabs.tabBody(tabId);
                 if (editor && !unsavedDSourceEditor())
-                    startFindReferences(editor, callTree);
+                    startFindReferences(editor, kind, newName);
                 return true;
             });
     }
 
-    /// starts the search of `findReferences` (or of `showCallTree`) in the DCD thread: the D files and import paths
-    /// of all projects
-    protected void startFindReferences(DSourceEdit ed, bool callTree) {
+    /// starts the search of `findReferences` (or of `showCallTree`, or of `renameSymbol` with `newName`) in the DCD
+    /// thread: the D files and import paths of all projects
+    protected void startFindReferences(DSourceEdit ed, SearchKind search, string newName) {
         import dlangide.ui.referencespanel;
         import dlangide.ui.calltreepanel;
+        import dlangide.ui.rename : SymbolRename;
+        bool callTree = search == SearchKind.callTree;
         // the task maps the caret onto the file as saved: the editor reacts to a change on disk first (reloads its
         // text or shows its message, as set in the options); then no search: the text isn't the file's, or the
         // caret's line and column now point into the reloaded text, maybe at another symbol. No check when the
@@ -999,6 +1052,20 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         }
         ReferencesWidget panel = referencesPanel();
         FindReferencesCallbacks callbacks = panel.newSearch();
+        if (search == SearchKind.rename) {
+            // only the files of the workspace's projects are written, not `ed`'s file if it is outside them
+            string[] workspaceFiles;
+            string[] unused;
+            workspaceSourceFiles(null, workspaceFiles, unused);
+            auto rename = new SymbolRename(window, newName, workspaceFiles);
+            rename.editorOf = delegate(string fileName) { return editorOfFile(fileName); };
+            rename.showResult = delegate(dstring text) {
+                // the tab may be closed by now (`panel` destroyed): then the result goes nowhere
+                if (_logPanel.getTabs.tabBody("references") is panel)
+                    panel.showResult(text);
+            };
+            callbacks = rename.callbacks(callbacks);
+        }
         // the task reads the saved file: the caret's line and column, not an offset in the editor's text
         panel.searchStarted(dcdInterface.findReferences(window, importPaths, ed.filename, ed.caretPos.line,
                 ed.caretPos.pos, files, callbacks));
@@ -1064,6 +1131,15 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             window.executeInUiThread(delegate() { openReference(type.fileName, type.line, type.column); });
         };
         dlg.show();
+    }
+
+    /// the editor of an open D file (any letter case where the file system ignores it), or null
+    protected DSourceEdit editorOfFile(string fileName) {
+        import dlangide.tools.d.dcdreferences : normalizedFileName, sameFile;
+        foreach (ed; allOpenedEditors())
+            if (ed.filename.length && sameFile(normalizedFileName(ed.filename), fileName))
+                return ed;
+        return null;
     }
 
     /// the References tab, created and selected (#747)
@@ -1798,6 +1874,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     return true;
                 case IDEActions.CallTree:
                     showCallTree();
+                    return true;
+                case IDEActions.RenameSymbol:
+                    renameSymbol();
                     return true;
                 case IDEActions.OpenType:
                     showOpenType();
@@ -2989,7 +3068,8 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem) {
     viewItem.addCheck(ACTION_VIEW_TOGGLE_TAB_POSITIONS);
 
     MenuItem navItem = new MenuItem(new Action(21, "MENU_NAVIGATE"));
-    navItem.add(ACTION_GO_TO_DEFINITION, ACTION_FIND_REFERENCES, ACTION_CALL_TREE, ACTION_OPEN_TYPE, ACTION_GET_COMPLETIONS, ACTION_GET_DOC_COMMENTS, 
+    navItem.add(ACTION_GO_TO_DEFINITION, ACTION_FIND_REFERENCES, ACTION_CALL_TREE, ACTION_RENAME_SYMBOL,
+        ACTION_OPEN_TYPE, ACTION_GET_COMPLETIONS, ACTION_GET_DOC_COMMENTS,
         ACTION_GET_PAREN_COMPLETION, ACTION_EDITOR_GOTO_PREVIOUS_BOOKMARK, 
         ACTION_EDITOR_GOTO_NEXT_BOOKMARK, ACTION_GO_TO_LINE, ACTION_GO_TO_PREV_POSITION, ACTION_GO_TO_NEXT_POSITION);
 
