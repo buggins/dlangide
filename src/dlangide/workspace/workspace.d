@@ -554,8 +554,10 @@ class Workspace : WorkspaceItem {
             return false;
         }
         _settings.load(filename ~ WORKSPACE_SETTINGS_EXTENSION);
-        _name = toUTF32(_workspaceFile.setting["name"].str);
-        _description = toUTF32(_workspaceFile.setting["description"].str);
+        // missing keys (a hand-written file) are null settings: a missing name fails below as an empty one, the
+        // description is optional (#764)
+        _name = toUTF32(_workspaceFile.setting.getString("name"));
+        _description = toUTF32(_workspaceFile.setting.getString("description"));
         Log.d("workspace name: ", _name);
         Log.d("workspace description: ", _description);
         if (_name.empty()) {
@@ -563,17 +565,20 @@ class Workspace : WorkspaceItem {
             return false;
         }
         auto originalStartupProjectName = _settings.startupProjectName;
-        Setting projects = _workspaceFile.setting.objectByPath("projects", true);
-        foreach(string key, Setting value; projects) {
-            string path = value.str;
-            Log.d("project: ", key, " path:", path);
-            if (!isAbsolute(path))
-                path = buildNormalizedPath(_dir, path); //, "dub.json"
-            if (findProjectInWorkspace(path))
-                continue;
-            Project project = new Project(this, path);
-            _projects ~= project;
-            project.load();
+        // no projects: none (an empty object can't be iterated with dlangui 0.30's Setting: it has no map yet)
+        Setting projects = _workspaceFile.setting.objectByPath("projects");
+        if (projects && projects.isObject && projects.length) {
+            foreach(string key, Setting value; projects) {
+                string path = value.str;
+                Log.d("project: ", key, " path:", path);
+                if (!isAbsolute(path))
+                    path = buildNormalizedPath(_dir, path); //, "dub.json"
+                if (findProjectInWorkspace(path))
+                    continue;
+                Project project = new Project(this, path);
+                _projects ~= project;
+                project.load();
+            }
         }
         _settings.startupProjectName = originalStartupProjectName;
         fillStartupProject();
@@ -591,6 +596,33 @@ class Workspace : WorkspaceItem {
 
 /// global workspace
 __gshared Workspace currentWorkspace;
+
+/// a hand-written workspace file (#764): without a description or projects (also an empty object) it loads;
+/// without a name, or not an object, it fails without a crash
+unittest {
+    import std.process : thisProcessID;
+    string dir = buildPath(tempDir, "dlangide-wsload-test-" ~ to!string(thisProcessID));
+    mkdirRecurse(buildPath(dir, "first", "source"));
+    scope(exit) if (exists(dir)) rmdirRecurse(dir);
+    std.file.write(buildPath(dir, "first", "dub.json"), `{"name": "first"}`);
+    std.file.write(buildPath(dir, "first", "source", "app.d"), "void main() {}\n");
+    string fn = buildPath(dir, "test" ~ WORKSPACE_EXTENSION);
+    std.file.write(fn, `{"name": "test", "projects": {"first": "first/dub.json"}}`);
+    auto ws = new Workspace(null);
+    assert(ws.load(fn));
+    assert(ws.name == "test" && ws.description.length == 0 && ws.projects.length == 1);
+    // saving an empty description writes null
+    foreach (text; [`{"name": "test", "description": null}`, `{"name": "test", "projects": {}}`]) {
+        std.file.write(fn, text);
+        ws = new Workspace(null);
+        assert(ws.load(fn));
+        assert(ws.projects.length == 0);
+    }
+    foreach (text; [`{"description": "no name", "projects": {"first": "first/dub.json"}}`, `["test"]`]) {
+        std.file.write(fn, text);
+        assert(!new Workspace(null).load(fn));
+    }
+}
 
 /// source files with the same relative path in two projects are found by their full path (#340)
 unittest {
