@@ -197,7 +197,7 @@ Other modules:
 |---|---|
 | `commands.d` | `enum IDEActions` + `Action` constants (`ACTION_FILE_OPEN_WORKSPACE`, …). Shortcuts are customizable through AppFrame's `shortcuts.json`. |
 | `dsourceedit.d` | `DSourceEdit : SourceEdit`: D editor with breakpoints, bookmarks, completion popup (`CompletionPopupMenu`), tooltip docs |
-| `wspanel.d` | `WorkspacePanel : DockWindow`: project tree (`TreeWidget`) |
+| `wspanel.d` | `WorkspacePanel : DockWindow`: project tree (`TreeWidget`); expanded nodes (projects, folders, library groups) are saved in the workspace settings by file name or group id and restored after each reload (#762); `selectItem` expands the collapsed ancestors (`expandAncestors`) and saves their state |
 | `outputpanel.d` | `OutputPanel : DockWindow`: tabs with `CompilerLogWidget` (clickable errors), search results, and on posix only (`ENABLE_INTERNAL_TERMINAL`) the internal terminal |
 | `terminal.d` | `TerminalWidget` + `TerminalDevice` (pty-based VT emulation for program/debuggee I/O, posix) |
 | `searchPanel.d` | `SearchWidget`: find in files |

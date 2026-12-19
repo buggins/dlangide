@@ -79,8 +79,9 @@ class WorkspacePanel : DockWindow {
             if (!item && fillLibraryGroupOf(projectItem.filename))
                 item = _tree.findItemById(projectItem.filename); // a library file (#633)
             if (item) {
-                if (item.parent && !item.parent.isFullyExpanded)
-                    _tree.items.toggleExpand(item.parent);
+                // expandedChange is sent only for toggles: the expanded ancestors' states are saved here
+                foreach (expanded; expandAncestors(item))
+                    onTreeExpandedStateChange(_tree.items, expanded);
                 _tree.makeItemVisible(item);
                 _tree.selectItem(item);
                 return true;
@@ -90,6 +91,45 @@ class WorkspacePanel : DockWindow {
             return true;
         }
         return false;
+    }
+
+    /// expands every collapsed ancestor of an item, so that it is shown; an expanded one stays expanded (a toggle of
+    /// the parent collapsed it when only a grandparent was collapsed, #762); returns the items it expanded
+    static TreeItem[] expandAncestors(TreeItem item) {
+        TreeItem[] collapsed;
+        for (TreeItem p = item.parent; p; p = p.parent)
+            if (!p.expanded)
+                collapsed ~= p;
+        if (item.parent)
+            item.parent.expand(); // expands its parents too
+        TreeItem[] expanded;
+        foreach (p; collapsed)
+            if (p.expanded) // a lazy item that couldn't be filled stays collapsed
+                expanded ~= p;
+        return expanded;
+    }
+
+    unittest {
+        auto items = new TreeItems();
+        scope(exit) destroy(items);
+        TreeItem project = items.newChild("project", "project"d);
+        TreeItem source = project.newChild("source", "source"d);
+        TreeItem pkg = source.newChild("pkg", "pkg"d);
+        TreeItem file = pkg.newChild("file", "file.d"d);
+        // a project collapsed above expanded folders (after a reload): only the project is expanded
+        source.expand();
+        pkg.expand();
+        project.collapse();
+        assert(!file.isVisible);
+        assert(expandAncestors(file) == [project]);
+        assert(file.isVisible && pkg.expanded && source.expanded);
+        // all shown: nothing changes
+        assert(expandAncestors(file).length == 0 && file.isVisible);
+        // several collapsed levels
+        project.collapse();
+        source.collapse();
+        assert(expandAncestors(file) == [source, project]);
+        assert(file.isVisible);
     }
 
     void onTreeItemSelected(TreeItems source, TreeItem selectedItem, bool activated) {
@@ -618,8 +658,11 @@ class WorkspacePanel : DockWindow {
     void onTreeExpandedStateChange(TreeItems source, TreeItem item) {
         bool expanded = item.expanded;
         ProjectItem prjItem = cast(ProjectItem)item.objectParam;
+        // a project node's is the project: saved by its file name, as reloadItems restores it (#762)
+        Project project = cast(Project)item.objectParam;
         // library group nodes have no project item: their state is saved by id (#279)
-        string fn = prjItem ? prjItem.filename : (item.intParam == ProjectItemType.LibraryGroup ? item.id : null);
+        string fn = prjItem ? prjItem.filename : project ? project.filename
+            : (item.intParam == ProjectItemType.LibraryGroup ? item.id : null);
         if (fn) {
             debug Log.d("onTreeExpandedStateChange expanded=", expanded, " fn=", fn);
             saveItemState(fn, expanded);
