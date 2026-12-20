@@ -14,7 +14,7 @@
     "versions": ["EmbedStandardResources", "ForceLogs"],
 
     "dependencies": {
-        "dlangui": "~>0.30.1"
+        "dlangui": "~>0.31.0"
     },
 
     "configurations": [

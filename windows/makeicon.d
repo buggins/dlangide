@@ -1,7 +1,7 @@
 #!/usr/bin/env dub
 /+ dub.sdl:
     name "makeicon"
-    dependency "dlangui" version="~>0.30.1"
+    dependency "dlangui" version="~>0.31.0"
     subConfiguration "dlangui" "minimal"
 +/
 /**
