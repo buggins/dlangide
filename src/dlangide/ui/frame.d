@@ -3000,7 +3000,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             if (_projectConfigurationCombo) {
                 _projectConfigurationCombo.enabled = true;
                 _projectConfigurationCombo.itemClick.clear();
-                dstring[] items = currentWorkspace.startupProject.configurationNames;
+                dstring[] items = projectConfigurationComboItems(currentWorkspace.startupProject.configurationNames);
                 _projectConfigurationCombo.items = items;
                 _projectConfigurationCombo.selectedItemIndex = currentWorkspace.startupProject.projectConfigurationIndex;
                 _projectConfigurationCombo.itemClick = delegate(Widget source, int index) {
@@ -3282,6 +3282,18 @@ package void fillRecentWorkspacesMenu(MenuItem item, string[] filenames) {
         a.stringParam = fn;
         item.add(new MenuItem(a));
     }
+}
+
+/// items of the toolbar's project configuration combo box: the project's configuration names, or "default" when it
+/// has none (a project whose file failed to load, or `"configurations": []`), as the menu and `projectConfiguration`;
+/// selecting index 0 of an empty list threw (#769)
+package dstring[] projectConfigurationComboItems(dstring[] names) {
+    return names.length ? names : [ProjectConfiguration.DEFAULT_NAME.to!dstring];
+}
+
+unittest {
+    assert(projectConfigurationComboItems(null) == [ProjectConfiguration.DEFAULT_NAME.to!dstring]);
+    assert(projectConfigurationComboItems(["application"d, "library"d]) == ["application"d, "library"d]);
 }
 
 /// replaces the items of the Build > Project configuration submenu `item` with radio items for the startup project's
