@@ -1348,10 +1348,21 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     private MenuItem _projectConfigurationMenuItem;
+    /// File > Open recent (#119)
+    private MenuItem _recentWorkspacesMenuItem;
     /// create main menu
     override protected MainMenu createMainMenu() {
-        mainMenuItems = createMainMenuItems(_projectConfigurationMenuItem);
+        mainMenuItems = createMainMenuItems(_projectConfigurationMenuItem, _recentWorkspacesMenuItem);
+        updateRecentWorkspacesMenu();
         return new MainMenu(mainMenuItems);
+    }
+
+    /// fills File > Open recent from the settings: at start, when a workspace is opened and after a click on one of
+    /// its items (#119). Not each time the menu opens: listing the recent workspaces checks that each file exists, on
+    /// the UI thread, which can take long for a path on a network share that can't be reached.
+    private void updateRecentWorkspacesMenu() {
+        if (_recentWorkspacesMenuItem)
+            fillRecentWorkspacesMenu(_recentWorkspacesMenuItem, _settings.recentWorkspaces);
     }
 
     /// override it
@@ -1431,6 +1442,13 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     a.state = ACTION_STATE_ENABLED;
                 else
                     a.state = ACTION_STATE_DISABLE;
+                return true;
+            case IDEActions.FileOpenRecent:
+                // as Open workspace (#119); the submenu itself (no stringParam) only while it has items: dlangui opens
+                // only an item with subitems as a submenu
+                a.state = !_currentBackgroundOperation && (a.stringParam.length
+                    || (_recentWorkspacesMenuItem && _recentWorkspacesMenuItem.subitemCount > 0))
+                    ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
                 return true;
             case IDEActions.FileNew:
                 a.state = (currentWorkspace && currentWorkspace.startupProject) ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
@@ -1818,6 +1836,14 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     _settings.showStatusbar = !_settings.showStatusbar;
                     _settings.save();
                     applySettings(_settings);
+                    return true;
+                case IDEActions.FileOpenRecent:
+                    // a workspace of File > Open recent (#119); the submenu itself opens no file. Filled again
+                    // afterwards: a file deleted since the list was filled is left out once it fails to open.
+                    if (a.stringParam.length) {
+                        openFileOrWorkspace(a.stringParam);
+                        updateRecentWorkspacesMenu();
+                    }
                     return true;
                 case IDEActions.FileOpenWorkspace:
                     // Already specified workspace
@@ -2627,6 +2653,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 hideHomeScreen();
                 // Write workspace to recent workspaces list
                 _settings.updateRecentWorkspace(filename);
+                updateRecentWorkspacesMenu();
                 restoreListOfOpenedFiles();
             });
     }
@@ -2851,6 +2878,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         if (ws) {
             _wsPanel.activate();
             _settings.updateRecentWorkspace(ws.filename);
+            updateRecentWorkspacesMenu();
             _settings.setRecentPath(ws.dir, "FILE_OPEN_WORKSPACE_PATH");
             if (ws.startupProject) {
                 warmUpImportPaths(ws.startupProject);
@@ -3126,14 +3154,18 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 }
 
 /// the items of the main menu; `projectConfigurationItem` is the Project configuration submenu, filled when a
-/// project is loaded (a function, so the unittest checks the menus' access keys, #630)
-package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem) {
+/// project is loaded (a function, so the unittest checks the menus' access keys, #630); `recentWorkspacesItem` is
+/// File > Open recent, filled by `fillRecentWorkspacesMenu` (#119)
+package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out MenuItem recentWorkspacesItem) {
     MenuItem mainMenuItems = new MenuItem();
     MenuItem fileItem = new MenuItem(new Action(1, "MENU_FILE"));
     MenuItem fileNewItem = new MenuItem(new Action(1, "MENU_FILE_NEW"));
     fileNewItem.add(ACTION_FILE_NEW_SOURCE_FILE, ACTION_FILE_NEW_WORKSPACE, ACTION_FILE_NEW_PROJECT);
     fileItem.add(fileNewItem);
-    fileItem.add(ACTION_FILE_OPEN_WORKSPACE, ACTION_FILE_OPEN, 
+    fileItem.add(ACTION_FILE_OPEN_WORKSPACE);
+    recentWorkspacesItem = new MenuItem(ACTION_FILE_OPEN_RECENT);
+    fileItem.add(recentWorkspacesItem);
+    fileItem.add(ACTION_FILE_OPEN,
         ACTION_FILE_SAVE, ACTION_FILE_SAVE_AS, ACTION_FILE_SAVE_ALL, ACTION_FILE_WORKSPACE_CLOSE, ACTION_FILE_EXIT);
 
     MenuItem editItem = new MenuItem(new Action(2, "MENU_EDIT"));
@@ -3230,6 +3262,28 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem) {
     return mainMenuItems;
 }
 
+/// the most workspaces File > Open recent lists (#119)
+enum MAX_RECENT_WORKSPACE_MENU_ITEMS = 10;
+
+/// replaces the items of the File > Open recent submenu `item` with the workspace files `filenames`, most recent first,
+/// at most `MAX_RECENT_WORKSPACE_MENU_ITEMS`: "1 name (folder)" with the access keys 1 to 9, then 0 (#119). A '&' in
+/// the name or folder is shown as U+FF06 (fullwidth ampersand): dlangui hides every '&' in a menu label, with no escape.
+package void fillRecentWorkspacesMenu(MenuItem item, string[] filenames) {
+    import std.algorithm : min;
+    import std.array : replace;
+    dstring shown(string s) {
+        return toUTF32(s).replace("&"d, "\uFF06"d);
+    }
+    item.clear();
+    foreach (i, fn; filenames[0 .. min($, MAX_RECENT_WORKSPACE_MENU_ITEMS)]) {
+        Action a = ACTION_FILE_OPEN_RECENT.clone;
+        dstring key = i < 9 ? "&"d ~ to!dstring(i + 1) : "1&0"d;
+        a.label = key ~ " " ~ shown(stripExtension(baseName(fn))) ~ " (" ~ shown(dirName(fn)) ~ ")";
+        a.stringParam = fn;
+        item.add(new MenuItem(a));
+    }
+}
+
 /// replaces the items of the Build > Project configuration submenu `item` with radio items for the startup project's
 /// configurations `names`; without any (no startup project), a single "default" item, as in the toolbar's combo box
 /// (disabled by its action's state) (#686)
@@ -3250,7 +3304,8 @@ package void fillProjectConfigurationMenu(MenuItem item, string[] names) {
 unittest {
     import std.conv : to;
     MenuItem configurations;
-    MenuItem menu = createMainMenuItems(configurations);
+    MenuItem recent;
+    MenuItem menu = createMainMenuItems(configurations, recent);
     MenuItem build, buildType;
     foreach (i; 0 .. menu.subitemCount)
         if (menu.subitem(i).action && menu.subitem(i).action.labelValue.id == "MENU_BUILD")
@@ -3278,6 +3333,40 @@ unittest {
     assert(items(configurations) == ["default=default"]);
 }
 
+/// File > Open recent: one item per workspace file, most recent first, at most ten, with the access keys 1 to 9 and
+/// 0; filling again replaces the items (#119)
+unittest {
+    import std.conv : to;
+    import std.path : buildPath;
+    MenuItem configurations, recent;
+    MenuItem menu = createMainMenuItems(configurations, recent);
+    MenuItem file = menu.subitem(0);
+    assert(recent && file.subitem(2) is recent && recent.action.id == IDEActions.FileOpenRecent
+        && recent.action.stringParam.length == 0 && recent.subitemCount == 0);
+    string[] files;
+    foreach (i; 0 .. 12)
+        files ~= buildPath("ws" ~ to!string(i), "work" ~ to!string(i) ~ ".dlangidews");
+    fillRecentWorkspacesMenu(recent, files);
+    assert(recent.isSubmenu && recent.subitemCount == MAX_RECENT_WORKSPACE_MENU_ITEMS);
+    foreach (i; 0 .. recent.subitemCount) {
+        const Action a = recent.subitem(i).action;
+        assert(a.id == IDEActions.FileOpenRecent && a.stringParam == files[i]);
+        assert(a.accelerators.length == 0);
+        assert(recent.subitem(i).getHotkey() == (i < 9 ? '1' + i : '0'), a.label.to!string);
+    }
+    assert(recent.subitem(0).action.label == "&1 work0 (ws0)", recent.subitem(0).action.label.to!string);
+    assert(recent.subitem(9).action.label == "1&0 work9 (ws9)", recent.subitem(9).action.label.to!string);
+    fillRecentWorkspacesMenu(recent, files[5 .. 6]);
+    assert(recent.subitemCount == 1 && recent.subitem(0).action.stringParam == files[5]
+        && recent.subitem(0).action.label == "&1 work5 (ws5)");
+    // a '&' in the name or folder doesn't take the access key and stays visible
+    fillRecentWorkspacesMenu(recent, [buildPath("R&D", "a&b.dlangidews")]);
+    assert(recent.subitem(0).action.label == "&1 a\uFF06b (R\uFF06D)"d, recent.subitem(0).action.label.to!string);
+    assert(recent.subitem(0).getHotkey() == '1');
+    fillRecentWorkspacesMenu(recent, null);
+    assert(recent.subitemCount == 0 && !recent.isSubmenu);
+}
+
 /// within each menu (the main menu, its submenus and the context menus) no two items have the same access letter in
 /// any language: dlangui then selects them in turn and runs none (#630)
 unittest {
@@ -3286,12 +3375,12 @@ unittest {
     import dlangide.ui.breakpointspanel : BreakpointsWidget;
     import std.uni : toUpper;
     import std.conv : to;
-    MenuItem projectConfigurations;
+    MenuItem projectConfigurations, recentWorkspaces;
     MenuItem leftPane = new MenuItem();
     leftPane.add(ACTION_EDITOR_TOGGLE_BOOKMARK); // as dlangui's EditBox makes it
     DSourceEdit.addBreakpointItems(leftPane, 0, null);
     MenuItem[string] menus = [
-        "main menu": createMainMenuItems(projectConfigurations),
+        "main menu": createMainMenuItems(projectConfigurations, recentWorkspaces),
         "workspace context menu": WorkspacePanel.workspacePopupMenuItems(),
         "project context menu": WorkspacePanel.projectPopupMenuItems(),
         "folder context menu": WorkspacePanel.folderPopupMenuItems(),
