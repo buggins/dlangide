@@ -618,6 +618,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             if (file ? editor.load(file) : editor.load(filename)) {
                 Log.d("file ", filename, " is opened ok");
                 _tabs.addTab(editor, toUTF32(baseName(filename)), null, true, filename.toUTF32);
+                forgetClosedFile(filename); // open again: no longer in File > Recently closed files (#331)
                 index = _tabs.tabIndex(filename);
                 TabItem tab = _tabs.tab(filename);
                 tab.objectParam = file;
@@ -824,6 +825,15 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _tabs.focusSelectedTab();
     }
 
+    /// closes a tab without asking, as `closeTab`; an editor's file goes to File > Recently closed files (#331): for
+    /// the user closing a tab, not for tabs closed with the workspace or because their file was deleted
+    protected void closeEditorTab(string tabId) {
+        immutable bool editor = cast(DSourceEdit)_tabs.tabBody(tabId) !is null;
+        closeTab(tabId);
+        if (editor)
+            rememberClosedFiles([tabId]);
+    }
+
     void renameTab(string oldfilename, string newfilename) {
         int index = _tabs.tabIndex(newfilename);
         if (index >= 0) {
@@ -836,6 +846,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         if (oldindex >= 0) {
             _tabs.renameTab(oldindex, newfilename, UIString.fromRaw(newfilename.baseName));
         }
+        forgetClosedFile(newfilename); // open now (Save As, Rename): no longer a recently closed file (#331)
     }
 
     /// close all editor tabs
@@ -1259,17 +1270,17 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                         if (result == StandardAction.Save) {
                             // save and close; keep the tab open if saving fails (the error is shown) or the
                             // editor asks whether to overwrite a file changed on disk
-                            if (saveDocument(d, delegate() { closeTab(tabId); }))
-                                closeTab(tabId);
+                            if (saveDocument(d, delegate() { closeEditorTab(tabId); }))
+                                closeEditorTab(tabId);
                         } else if (result == StandardAction.DiscardChanges) {
                             // close, don't save
-                            closeTab(tabId);
+                            closeEditorTab(tabId);
                         }
                         // else ignore
                         return true;
                     });
             } else {
-                closeTab(tabId);
+                closeEditorTab(tabId);
             }
         }
         requestActionsUpdate();
@@ -1350,11 +1361,73 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     private MenuItem _projectConfigurationMenuItem;
     /// File > Open recent (#119)
     private MenuItem _recentWorkspacesMenuItem;
+    /// File > Recently closed files (#331)
+    private MenuItem _closedFilesMenuItem;
+    /// the recently closed files of the workspace (kept in its .wssettings), or of this session without a workspace,
+    /// the last closed first (#331)
+    private string[] _closedFiles;
     /// create main menu
     override protected MainMenu createMainMenu() {
-        mainMenuItems = createMainMenuItems(_projectConfigurationMenuItem, _recentWorkspacesMenuItem);
+        mainMenuItems = createMainMenuItems(_projectConfigurationMenuItem, _recentWorkspacesMenuItem,
+            _closedFilesMenuItem);
         updateRecentWorkspacesMenu();
+        updateClosedFilesMenu();
         return new MainMenu(mainMenuItems);
+    }
+
+    /// fills File > Recently closed files: at most `closedFilesCount` of the recently closed files, each with its
+    /// project and its path in the project's source folder (#331)
+    private void updateClosedFilesMenu() {
+        import std.algorithm : min;
+        if (!_closedFilesMenuItem)
+            return;
+        ClosedFileItem[] items;
+        foreach (fn; _closedFiles[0 .. min($, _settings.closedFilesCount)]) {
+            ClosedFileItem item = ClosedFileItem(fn);
+            if (ProjectSourceFile file = currentWorkspace ? currentWorkspace.findSourceFile(null, fn) : null) {
+                if (file.project) {
+                    item.projectName = file.project.name;
+                    item.sourcePaths = file.project.sourcePaths;
+                }
+            }
+            items ~= item;
+        }
+        fillClosedFilesMenu(_closedFilesMenuItem, items);
+    }
+
+    /// replaces the recently closed files, also in the workspace's settings (saved with the workspace) (#331)
+    protected void setClosedFiles(string[] files) {
+        _closedFiles = files;
+        if (currentWorkspace)
+            currentWorkspace.closedFiles = files;
+        updateClosedFilesMenu();
+    }
+
+    /// the editors of `filenames` were closed: their files go first in File > Recently closed files (#331)
+    protected void rememberClosedFiles(string[] filenames) {
+        if (filenames.length)
+            setClosedFiles(withClosedFiles(_closedFiles, filenames, _settings.closedFilesCount));
+    }
+
+    /// `filename` was opened: no longer a recently closed file (#331)
+    protected void forgetClosedFile(string filename) {
+        string[] files = withoutClosedFile(_closedFiles, filename);
+        if (files.length != _closedFiles.length)
+            setClosedFiles(files);
+    }
+
+    /// File > Recently closed files and Reopen closed file: opens `filename` again (and so drops it from the list);
+    /// a file deleted since is dropped from the list, with a line in the log (#331); so is a file that can't be opened
+    /// (`openSourceFile` shows the error): it would stay first, and Reopen closed file would fail on it each time
+    protected void reopenClosedFile(string filename) {
+        import std.file : exists, isFile;
+        if (!exists(filename) || !isFile(filename)) {
+            _logPanel.logLine(trMsg("MSG_FILE_NOT_REOPENED", "file", filename));
+            setClosedFiles(withoutClosedFile(_closedFiles, filename));
+            return;
+        }
+        if (!openSourceFile(filename))
+            setClosedFiles(withoutClosedFile(_closedFiles, filename));
     }
 
     /// fills File > Open recent from the settings: at start, when a workspace is opened and after a click on one of
@@ -1442,6 +1515,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     a.state = ACTION_STATE_ENABLED;
                 else
                     a.state = ACTION_STATE_DISABLE;
+                return true;
+            case IDEActions.FileReopenClosed:
+            case IDEActions.FileReopenLastClosed:
+                // the submenu (no stringParam) and Reopen closed file while the submenu has items (#331)
+                a.state = a.stringParam.length || (_closedFilesMenuItem && _closedFilesMenuItem.subitemCount > 0)
+                    ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
                 return true;
             case IDEActions.FileOpenRecent:
                 // as Open workspace (#119); the submenu itself (no stringParam) only while it has items: dlangui opens
@@ -1801,8 +1880,14 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     onTabClose(_tabs.selectedTabId);
                     return true;
                 case IDEActions.WindowCloseAllDocuments:
+                    // their files go to File > Recently closed files in the order of the tab bar, the first tab
+                    // first: reopening them one by one puts them back in that order (#331)
+                    string[] closedFiles;
+                    foreach_reverse (ed; allOpenedEditors())
+                        closedFiles ~= ed.id;
                     askForUnsavedEdits(delegate() {
                             closeAllDocuments();
+                            rememberClosedFiles(closedFiles);
                         });
                     return true;
                 case IDEActions.WindowShowHomeScreen:
@@ -1836,6 +1921,15 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     _settings.showStatusbar = !_settings.showStatusbar;
                     _settings.save();
                     applySettings(_settings);
+                    return true;
+                case IDEActions.FileReopenClosed:
+                    // a file of File > Recently closed files (#331); the submenu itself opens no file
+                    if (a.stringParam.length)
+                        reopenClosedFile(a.stringParam);
+                    return true;
+                case IDEActions.FileReopenLastClosed:
+                    if (_closedFilesMenuItem && _closedFilesMenuItem.subitemCount > 0)
+                        reopenClosedFile(_closedFilesMenuItem.subitem(0).action.stringParam);
                     return true;
                 case IDEActions.FileOpenRecent:
                     // a workspace of File > Open recent (#119); the submenu itself opens no file. Filled again
@@ -2551,6 +2645,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         Platform.instance.uiTheme = settings.uiTheme;
         if (_wsPanel)
             _wsPanel.watchFolders = settings.watchProjectFolders;
+        updateClosedFilesMenu(); // the number of recently closed files may have changed (#331)
         bool needUpdateTheme = false;
         string oldFontFace = currentTheme.fontFace;
         string newFontFace = settings.uiFontFace;
@@ -2867,6 +2962,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         cancelRestart(); // its project is the old workspace's (#728)
         currentWorkspace = ws;
         _wsPanel.workspace = ws;
+        _closedFiles = ws ? ws.closedFiles : null; // File > Recently closed files of this workspace (#331)
+        updateClosedFilesMenu();
         updateBreakpointsPanel();
         requestActionsUpdate();
         // Open main file for project
@@ -3155,8 +3252,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
 /// the items of the main menu; `projectConfigurationItem` is the Project configuration submenu, filled when a
 /// project is loaded (a function, so the unittest checks the menus' access keys, #630); `recentWorkspacesItem` is
-/// File > Open recent, filled by `fillRecentWorkspacesMenu` (#119)
-package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out MenuItem recentWorkspacesItem) {
+/// File > Open recent, filled by `fillRecentWorkspacesMenu` (#119); `closedFilesItem` is File > Recently closed files,
+/// filled by `fillClosedFilesMenu` (#331)
+package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out MenuItem recentWorkspacesItem,
+        out MenuItem closedFilesItem) {
     MenuItem mainMenuItems = new MenuItem();
     MenuItem fileItem = new MenuItem(new Action(1, "MENU_FILE"));
     MenuItem fileNewItem = new MenuItem(new Action(1, "MENU_FILE_NEW"));
@@ -3165,6 +3264,9 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out 
     fileItem.add(ACTION_FILE_OPEN_WORKSPACE);
     recentWorkspacesItem = new MenuItem(ACTION_FILE_OPEN_RECENT);
     fileItem.add(recentWorkspacesItem);
+    closedFilesItem = new MenuItem(ACTION_FILE_REOPEN_CLOSED);
+    fileItem.add(closedFilesItem);
+    fileItem.add(ACTION_FILE_REOPEN_LAST_CLOSED);
     fileItem.add(ACTION_FILE_OPEN,
         ACTION_FILE_SAVE, ACTION_FILE_SAVE_AS, ACTION_FILE_SAVE_ALL, ACTION_FILE_WORKSPACE_CLOSE, ACTION_FILE_EXIT);
 
@@ -3265,21 +3367,96 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out 
 /// the most workspaces File > Open recent lists (#119)
 enum MAX_RECENT_WORKSPACE_MENU_ITEMS = 10;
 
+/// `s` for a menu label: a '&' is shown as U+FF06 (fullwidth ampersand): dlangui hides every '&' in a menu label, with
+/// no escape (#119)
+private dstring menuText(dstring s) {
+    import std.array : replace;
+    return s.replace("&"d, "\uFF06"d);
+}
+
+/// ditto
+private dstring menuText(string s) {
+    return menuText(toUTF32(s));
+}
+
+/// the number of the item at `index` in a numbered menu (Open recent, Recently closed files): "&1" .. "&9" with
+/// the access keys 1 to 9, "1&0" with 0, then without an access key (#119, #331)
+private dstring menuNumber(size_t index) {
+    return index < 9 ? "&"d ~ to!dstring(index + 1) : index == 9 ? "1&0"d : to!dstring(index + 1);
+}
+
 /// replaces the items of the File > Open recent submenu `item` with the workspace files `filenames`, most recent first,
 /// at most `MAX_RECENT_WORKSPACE_MENU_ITEMS`: "1 name (folder)" with the access keys 1 to 9, then 0 (#119). A '&' in
-/// the name or folder is shown as U+FF06 (fullwidth ampersand): dlangui hides every '&' in a menu label, with no escape.
+/// the name or folder stays visible (`menuText`).
 package void fillRecentWorkspacesMenu(MenuItem item, string[] filenames) {
     import std.algorithm : min;
-    import std.array : replace;
-    dstring shown(string s) {
-        return toUTF32(s).replace("&"d, "\uFF06"d);
-    }
     item.clear();
     foreach (i, fn; filenames[0 .. min($, MAX_RECENT_WORKSPACE_MENU_ITEMS)]) {
         Action a = ACTION_FILE_OPEN_RECENT.clone;
-        dstring key = i < 9 ? "&"d ~ to!dstring(i + 1) : "1&0"d;
-        a.label = key ~ " " ~ shown(stripExtension(baseName(fn))) ~ " (" ~ shown(dirName(fn)) ~ ")";
+        a.label = menuNumber(i) ~ " " ~ menuText(stripExtension(baseName(fn))) ~ " (" ~ menuText(dirName(fn)) ~ ")";
         a.stringParam = fn;
+        item.add(new MenuItem(a));
+    }
+}
+
+/// the recently closed files `list` after the files `closed` were closed: these first, in their order, then the older
+/// ones; each file once, at most `max` (#331)
+package string[] withClosedFiles(string[] list, string[] closed, size_t max) {
+    import std.algorithm : any;
+    string[] res;
+    foreach (fn; closed ~ list) {
+        if (res.length >= max)
+            break;
+        if (!res.any!(f => filenameCmp(f, fn) == 0))
+            res ~= fn;
+    }
+    return res;
+}
+
+/// the recently closed files `list` without `filename` (opened again) (#331)
+package string[] withoutClosedFile(string[] list, string filename) {
+    import std.algorithm : filter;
+    import std.array : array;
+    return list.filter!(f => filenameCmp(f, filename) != 0).array;
+}
+
+/// whether `filename` is in the folder `dir` or below it (both absolute)
+private bool isInFolder(string filename, string dir) {
+    import std.algorithm : startsWith;
+    return pathSplitter(buildNormalizedPath(filename)).startsWith!((a, b) => filenameCmp(a, b) == 0)(
+        pathSplitter(buildNormalizedPath(dir)));
+}
+
+/// a file of File > Recently closed files (#331): the project of the file and its source folders, if it is in one
+struct ClosedFileItem {
+    string filename;
+    dstring projectName;
+    string[] sourcePaths;
+}
+
+/// the text of a recently closed file in the menu: its path in the source folder of its project, with '/', and the
+/// project's name: "dlangide/ui/frame.d (dlangide)", so that files of the same name in other packages or projects can
+/// be told apart (#331); a file in none of the source folders: "name (folder)"
+package dstring closedFileMenuText(const ref ClosedFileItem file) {
+    import std.array : replace;
+    string folder;
+    foreach (dir; file.sourcePaths)
+        if (dir.length > folder.length && isInFolder(file.filename, dir))
+            folder = dir;
+    if (!folder.length)
+        return menuText(baseName(file.filename)) ~ " (" ~ menuText(dirName(file.filename)) ~ ")";
+    string path = relativePath(buildNormalizedPath(file.filename), buildNormalizedPath(folder)).replace(dirSeparator, "/");
+    return menuText(path) ~ " (" ~ menuText(file.projectName) ~ ")";
+}
+
+/// replaces the items of the File > Recently closed files submenu `item` with `files`, the last closed first:
+/// "1 path (project)" (`closedFileMenuText`), numbered as File > Open recent (#331)
+package void fillClosedFilesMenu(MenuItem item, ClosedFileItem[] files) {
+    item.clear();
+    foreach (i, ref f; files) {
+        Action a = ACTION_FILE_REOPEN_CLOSED.clone;
+        a.label = menuNumber(i) ~ " " ~ closedFileMenuText(f);
+        a.stringParam = f.filename;
         item.add(new MenuItem(a));
     }
 }
@@ -3317,7 +3494,8 @@ unittest {
     import std.conv : to;
     MenuItem configurations;
     MenuItem recent;
-    MenuItem menu = createMainMenuItems(configurations, recent);
+    MenuItem closed;
+    MenuItem menu = createMainMenuItems(configurations, recent, closed);
     MenuItem build, buildType;
     foreach (i; 0 .. menu.subitemCount)
         if (menu.subitem(i).action && menu.subitem(i).action.labelValue.id == "MENU_BUILD")
@@ -3351,7 +3529,8 @@ unittest {
     import std.conv : to;
     import std.path : buildPath;
     MenuItem configurations, recent;
-    MenuItem menu = createMainMenuItems(configurations, recent);
+    MenuItem closed;
+    MenuItem menu = createMainMenuItems(configurations, recent, closed);
     MenuItem file = menu.subitem(0);
     assert(recent && file.subitem(2) is recent && recent.action.id == IDEActions.FileOpenRecent
         && recent.action.stringParam.length == 0 && recent.subitemCount == 0);
@@ -3379,6 +3558,68 @@ unittest {
     assert(recent.subitemCount == 0 && !recent.isSubmenu);
 }
 
+/// the recently closed files: the closed ones first, each once, at most `max`; a file opened again leaves the list
+/// (#331)
+unittest {
+    assert(withClosedFiles(null, ["a"], 10) == ["a"]);
+    assert(withClosedFiles(["a", "b"], ["c"], 10) == ["c", "a", "b"]);
+    assert(withClosedFiles(["a", "b", "c"], ["b"], 10) == ["b", "a", "c"]); // closed again: moved to the front
+    assert(withClosedFiles(["a", "b", "c"], ["d", "e"], 3) == ["d", "e", "a"]);
+    assert(withClosedFiles(["a"], ["b", "b"], 10) == ["b", "a"]);
+    assert(withClosedFiles(["a", "b"], ["c"], 0) == []);
+    version (Windows)
+        assert(withClosedFiles(["C:\\W\\A.d"], ["c:\\w\\a.d"], 10) == ["c:\\w\\a.d"]);
+    assert(withoutClosedFile(["a", "b", "c"], "b") == ["a", "c"]);
+    assert(withoutClosedFile(["a"], "x") == ["a"]);
+    assert(withoutClosedFile(null, "x") == []);
+}
+
+/// File > Recently closed files: "1 path (project)" with the path in the project's source folder, the deepest one
+/// that has the file; "name (folder)" for files outside them; numbered as Open recent, also past ten items (#331)
+unittest {
+    import std.conv : to;
+    version (Windows)
+        string root = "C:\\";
+    else
+        string root = "/";
+    string ws = buildPath(root, "ws");
+    string src = buildPath(ws, "ide", "src");
+    string file = buildPath(src, "dlangide", "ui", "frame.d");
+    ClosedFileItem item = ClosedFileItem(file, "ide"d, [buildPath(ws, "ide", "views"), src]);
+    assert(closedFileMenuText(item) == "dlangide/ui/frame.d (ide)", closedFileMenuText(item).to!string);
+    item.sourcePaths = [src, buildPath(src, "dlangide")];
+    assert(closedFileMenuText(item) == "ui/frame.d (ide)", closedFileMenuText(item).to!string);
+    item.sourcePaths = [buildPath(ws, "ide", "s")]; // a folder whose name starts the file's folder: not its folder
+    assert(closedFileMenuText(item) == "frame.d (" ~ to!dstring(dirName(file)) ~ ")", closedFileMenuText(item).to!string);
+    ClosedFileItem amp = ClosedFileItem(buildPath(src, "a&b.d"), "R&D"d, [src]);
+    assert(closedFileMenuText(amp) == "a\uFF06b.d (R\uFF06D)"d, closedFileMenuText(amp).to!string);
+
+    MenuItem configurations, recent, closed;
+    MenuItem menu = createMainMenuItems(configurations, recent, closed);
+    MenuItem fileMenu = menu.subitem(0);
+    assert(closed && fileMenu.subitem(3) is closed && closed.action.id == IDEActions.FileReopenClosed
+        && closed.action.stringParam.length == 0 && closed.subitemCount == 0);
+    assert(fileMenu.subitem(4).action.id == IDEActions.FileReopenLastClosed
+        && fileMenu.subitem(4).action.accelerators.length == 0);
+    ClosedFileItem[] items;
+    foreach (i; 0 .. 12)
+        items ~= ClosedFileItem(buildPath(src, "m" ~ to!string(i) ~ ".d"), "ide"d, [src]);
+    fillClosedFilesMenu(closed, items);
+    assert(closed.isSubmenu && closed.subitemCount == 12);
+    foreach (i; 0 .. closed.subitemCount) {
+        const Action a = closed.subitem(i).action;
+        assert(a.id == IDEActions.FileReopenClosed && a.stringParam == items[i].filename);
+        assert(a.accelerators.length == 0);
+    }
+    assert(closed.subitem(0).action.label == "&1 m0.d (ide)", closed.subitem(0).action.label.to!string);
+    assert(closed.subitem(0).getHotkey() == '1');
+    assert(closed.subitem(9).action.label == "1&0 m9.d (ide)" && closed.subitem(9).getHotkey() == '0');
+    assert(closed.subitem(11).action.label == "12 m11.d (ide)", closed.subitem(11).action.label.to!string);
+    assert(closed.subitem(11).getHotkey() == 0);
+    fillClosedFilesMenu(closed, null);
+    assert(closed.subitemCount == 0 && !closed.isSubmenu);
+}
+
 /// within each menu (the main menu, its submenus and the context menus) no two items have the same access letter in
 /// any language: dlangui then selects them in turn and runs none (#630)
 unittest {
@@ -3387,12 +3628,12 @@ unittest {
     import dlangide.ui.breakpointspanel : BreakpointsWidget;
     import std.uni : toUpper;
     import std.conv : to;
-    MenuItem projectConfigurations, recentWorkspaces;
+    MenuItem projectConfigurations, recentWorkspaces, closedFiles;
     MenuItem leftPane = new MenuItem();
     leftPane.add(ACTION_EDITOR_TOGGLE_BOOKMARK); // as dlangui's EditBox makes it
     DSourceEdit.addBreakpointItems(leftPane, 0, null);
     MenuItem[string] menus = [
-        "main menu": createMainMenuItems(projectConfigurations, recentWorkspaces),
+        "main menu": createMainMenuItems(projectConfigurations, recentWorkspaces, closedFiles),
         "workspace context menu": WorkspacePanel.workspacePopupMenuItems(),
         "project context menu": WorkspacePanel.projectPopupMenuItems(),
         "folder context menu": WorkspacePanel.folderPopupMenuItems(),

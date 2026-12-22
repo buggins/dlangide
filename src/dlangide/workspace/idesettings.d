@@ -10,6 +10,11 @@ import std.algorithm : equal;
 const AVAILABLE_THEMES = ["ide_theme_default", "ide_theme_dark"];
 const AVAILABLE_LANGUAGES = ["en", "ru", "es", "cs", "de"];
 
+/// the default and the most recently closed files File > Recently closed files keeps (#331)
+enum DEFAULT_CLOSED_FILES_COUNT = 10;
+/// ditto
+enum MAX_CLOSED_FILES_COUNT = 30;
+
 class IDESettings : SettingsFile {
 
     this(string filename) {
@@ -30,6 +35,7 @@ class IDESettings : SettingsFile {
         ed.setStringDef("externalChanges", "reload");
         ed.setBooleanDef("atomicSave", true);
         _setting.objectByPath("common", true).setBooleanDef("watchProjectFolders", true);
+        _setting.objectByPath("common", true).setIntegerDef("closedFilesCount", DEFAULT_CLOSED_FILES_COUNT);
         Setting ui = uiSettings();
         ui.setStringDef("theme", "ide_theme_default");
         ui.setStringDef("language", "en");
@@ -352,6 +358,12 @@ class IDESettings : SettingsFile {
     /// update the Workspace Explorer when other programs add or delete files in the source folders (#486)
     @property bool watchProjectFolders() {
         return _setting.objectByPath("common", true).getBoolean("watchProjectFolders", true);
+    }
+
+    /// how many recently closed files File > Recently closed files keeps, 0 to 30; 0 turns it off (#331)
+    @property int closedFilesCount() {
+        return limitInt(_setting.objectByPath("common", true).getInteger("closedFilesCount", DEFAULT_CLOSED_FILES_COUNT),
+            0, MAX_CLOSED_FILES_COUNT);
     }
 
     @property bool autoOpenLastProject() {

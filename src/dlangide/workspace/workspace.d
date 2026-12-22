@@ -150,6 +150,16 @@ class Workspace : WorkspaceItem {
         _settings.files(fs);
     }
 
+    /// the recently closed files, the last closed first (#331)
+    @property string[] closedFiles() {
+        return _settings.closedFiles();
+    }
+
+    /// update the recently closed files (#331)
+    @property void closedFiles(string[] files) {
+        _settings.closedFiles(files);
+    }
+
     /// read list of expanded items from settings
     @property string[] expandedItems() {
         return _settings.expandedItems();

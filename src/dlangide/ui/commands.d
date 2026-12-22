@@ -115,6 +115,10 @@ enum IDEActions : int {
     RenameSymbol,
     /// File > Open recent: the submenu (no `stringParam`) and its workspaces (#119)
     FileOpenRecent,
+    /// File > Recently closed files: the submenu (no `stringParam`) and its files (#331)
+    FileReopenClosed,
+    /// File > Reopen closed file: the file closed last (#331)
+    FileReopenLastClosed,
 }
 
 __gshared static this() {
@@ -142,6 +146,10 @@ const Action ACTION_FILE_OPEN = new Action(IDEActions.FileOpen, "MENU_FILE_OPEN"
 const Action ACTION_FILE_OPEN_WORKSPACE = new Action(IDEActions.FileOpenWorkspace, "MENU_FILE_OPEN_WORKSPACE"c, null, KeyCode.KEY_O, KeyFlag.Control | KeyFlag.Shift);
 /// File > Open recent; its items are clones with the workspace file in `stringParam` (#119)
 const Action ACTION_FILE_OPEN_RECENT = new Action(IDEActions.FileOpenRecent, "MENU_FILE_OPEN_RECENT"c);
+/// File > Recently closed files; its items are clones with the file in `stringParam` (#331)
+const Action ACTION_FILE_REOPEN_CLOSED = new Action(IDEActions.FileReopenClosed, "MENU_FILE_REOPEN_CLOSED"c).disableByDefault();
+/// File > Reopen closed file: no shortcut by default, one can be set in shortcuts.json (#331; Ctrl+Shift+T is Open type)
+const Action ACTION_FILE_REOPEN_LAST_CLOSED = new Action(IDEActions.FileReopenLastClosed, "MENU_FILE_REOPEN_LAST_CLOSED"c).disableByDefault();
 const Action ACTION_FILE_SAVE = (new Action(IDEActions.FileSave, "MENU_FILE_SAVE"c, "document-save", KeyCode.KEY_S, KeyFlag.Control)).disableByDefault();
 const Action ACTION_FILE_SAVE_AS = (new Action(IDEActions.FileSaveAs, "MENU_FILE_SAVE_AS"c)).disableByDefault().disableByDefault();
 const Action ACTION_FILE_SAVE_ALL = (new Action(IDEActions.FileSaveAll, "MENU_FILE_SAVE_ALL"c, null, KeyCode.KEY_S, KeyFlag.Control | KeyFlag.Shift)).disableByDefault();
