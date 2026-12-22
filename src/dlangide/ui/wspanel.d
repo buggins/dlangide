@@ -73,6 +73,30 @@ class WorkspacePanel : DockWindow {
             ACTION_PROJECT_FOLDER_REMOVE_ITEM, ACTION_PROJECT_FOLDER_OPEN_ITEM]);
     }
 
+    /// selects the item of the file or folder `path` (normalized), as `selectItem`
+    bool selectPath(string path) {
+        TreeItem item = _tree.findItemById(path);
+        if (!item)
+            return false;
+        foreach (expanded; expandAncestors(item))
+            onTreeExpandedStateChange(_tree.items, expanded);
+        _tree.makeItemVisible(item);
+        _tree.selectItem(item);
+        return true;
+    }
+
+    /// the folder `oldDir` was renamed to `newDir` (#289): the expanded states of it and of its folders go with it
+    void folderMoved(string oldDir, string newDir) {
+        import dlangide.ui.renamefolder : movedPath;
+        if (!_workspace)
+            return;
+        bool[string] states;
+        foreach (path, expanded; _itemStates)
+            states[movedPath(path, oldDir, newDir)] = expanded;
+        _itemStates = states;
+        _workspace.expandedItems = _itemStates.keys;
+    }
+
     bool selectItem(ProjectItem projectItem) {
         if (projectItem) {
             TreeItem item = _tree.findItemById(projectItem.filename);
@@ -219,9 +243,9 @@ class WorkspacePanel : DockWindow {
                 ACTION_FILE_NEW_DIRECTORY,
                 ACTION_PROJECT_FOLDER_REFRESH, ACTION_PROJECT_FOLDER_OPEN_ITEM,
                 ACTION_PROJECT_REVEAL_IN_EXPLORER,
-                ACTION_PROJECT_FOLDER_EXPAND_ALL, ACTION_PROJECT_FOLDER_COLLAPSE_ALL
-                //ACTION_PROJECT_FOLDER_REMOVE_ITEM, 
-                //ACTION_PROJECT_FOLDER_RENAME_ITEM
+                ACTION_PROJECT_FOLDER_EXPAND_ALL, ACTION_PROJECT_FOLDER_COLLAPSE_ALL,
+                //ACTION_PROJECT_FOLDER_REMOVE_ITEM,
+                ACTION_PROJECT_FOLDER_RENAME_ITEM // a package's modules follow (#289)
                 );
         return res;
     }
@@ -233,7 +257,7 @@ class WorkspacePanel : DockWindow {
                 ACTION_PROJECT_FOLDER_OPEN_ITEM,
                 ACTION_PROJECT_REVEAL_IN_EXPLORER,
                 ACTION_PROJECT_FOLDER_REMOVE_ITEM,
-                ACTION_PROJECT_FOLDER_RENAME_ITEM // files only (#761); folders (packages): #289
+                ACTION_PROJECT_FOLDER_RENAME_ITEM // a module's declaration and imports follow (#761)
                 );
         return res;
     }

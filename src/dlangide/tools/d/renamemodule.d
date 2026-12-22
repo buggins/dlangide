@@ -1,6 +1,7 @@
 /**
-    Renaming a module (#761): the edits that follow a D file's rename, found with the lexer (imports are syntax: no
-    DCD needed), as pure functions on texts. The flow is in `dlangide.ui.renamefile`.
+    Renaming a module (#761) or a package (#289): the edits that follow a D file's or a folder's rename, found with the
+    lexer (imports are syntax: no DCD needed), as pure functions on texts. The flows are in `dlangide.ui.renamefile`
+    and `dlangide.ui.renamefolder`.
 */
 module dlangide.tools.d.renamemodule;
 
@@ -116,6 +117,23 @@ private string spanText(string text, const(Token)[] tokens, size_t first, size_t
 */
 ModuleEdits moduleRenameEdits(string text, string oldName, string newName, bool moduleDeclaration,
         bool qualifiedUses) {
+    return renameEdits(text, oldName, newName, moduleDeclaration, qualifiedUses, false);
+}
+
+/**
+    The edits renaming the package `oldName` to `newName` in `text` (#289), as `moduleRenameEdits` for each module in
+    it: the start of the names of its modules (and of the package itself, its `package.d`) in imports, with
+    `moduleDeclarations` in `module` declarations (the files in the package's folder), with `qualifiedUses` in fully
+    qualified uses when the package's name has a parent package.
+*/
+ModuleEdits packageRenameEdits(string text, string oldName, string newName, bool moduleDeclarations,
+        bool qualifiedUses) {
+    return renameEdits(text, oldName, newName, moduleDeclarations, qualifiedUses, true);
+}
+
+/// the edits of `moduleRenameEdits`, or with `prefix` of `packageRenameEdits`: names that start with `oldName`
+private ModuleEdits renameEdits(string text, string oldName, string newName, bool moduleDeclaration,
+        bool qualifiedUses, bool prefix) {
     ModuleEdits res;
     string last = oldName.split(".")[$ - 1];
     if (!text.canFind(last))
@@ -123,6 +141,15 @@ ModuleEdits moduleRenameEdits(string text, string oldName, string newName, bool 
     string[] oldChain = oldName.split(".");
     auto stringCache = StringCache(StringCache.defaultBucketCount);
     const(Token)[] tokens = lexSource(text, stringCache);
+
+    // a module (package) name of the old name: the whole chain, or with `prefix` its start
+    bool matches(const(string)[] chain) {
+        return prefix ? chain.length >= oldChain.length && chain[0 .. oldChain.length] == oldChain : chain == oldChain;
+    }
+    // the tokens of the old name from `first`: its last identifier is token first + 2 * (length - 1)
+    size_t oldNameEnd(size_t first) {
+        return first + 2 * (oldChain.length - 1) + 1;
+    }
 
     void add(size_t first, size_t end) {
         string old = spanText(text, tokens, first, end);
@@ -136,11 +163,12 @@ ModuleEdits moduleRenameEdits(string text, string oldName, string newName, bool 
     size_t i = 0;
     while (i < tokens.length) {
         const(Token)* t = &tokens[i];
-        if (t.type == tok!"module" && moduleDeclaration) {
+        if (t.type == tok!"module") {
+            // the declared name is no qualified use, also where the declaration is not to be changed
             string[] chain;
             size_t end;
-            if (readChain(tokens, i + 1, chain, end) && chain == oldChain)
-                add(i + 1, end);
+            if (readChain(tokens, i + 1, chain, end) && moduleDeclaration && matches(chain))
+                add(i + 1, oldNameEnd(i + 1));
             i = end > i ? end : i + 1;
         } else if (t.type == tok!"import" && !(i + 1 < tokens.length && tokens[i + 1].type == tok!"(")) {
             // import declaration: (alias =)? chain, ... (: bindings)? ;
@@ -152,8 +180,8 @@ ModuleEdits moduleRenameEdits(string text, string oldName, string newName, bool 
                 size_t end;
                 if (!readChain(tokens, i, chain, end))
                     break;
-                if (chain == oldChain)
-                    add(i, end);
+                if (matches(chain))
+                    add(i, oldNameEnd(i));
                 i = end;
                 if (i < tokens.length && tokens[i].type == tok!",") {
                     i++;
@@ -170,8 +198,8 @@ ModuleEdits moduleRenameEdits(string text, string oldName, string newName, bool 
             size_t end;
             readChain(tokens, i, chain, end);
             if (chain.length >= oldChain.length && chain[0 .. oldChain.length] == oldChain) {
-                // the module's part of the chain: its last identifier is token i + 2 * (length - 1)
-                add(i, i + 2 * (oldChain.length - 1) + 1);
+                add(i, oldNameEnd(i)); // the module's (package's) part of the chain
+
             }
             i = end;
         } else {
@@ -293,4 +321,33 @@ unittest {
     e = moduleRenameEdits(single, "util", "tools", true, true);
     assert(!applyTextEdits("module util;\n\nimport util;\n", e.edits, result) && result is null);
     assert(!editedLines(single, null, first, last));
+}
+
+/// a package rename (#289): the start of its modules' names, in imports, declarations and qualified uses
+unittest {
+    import std.algorithm : startsWith;
+    string text = "module a.pkg.mod;\n"
+        ~ "import a.pkg, a.pkg.x, a.pkgs.y, b.a.pkg.z;\n"
+        ~ "import r = a.pkg.sub.deep : pkg;\n"
+        ~ "void f() { a.pkg.x.g(); pkg.x.g(); a.pkgs.y.g(); }\n"
+        ~ "enum s = \"a.pkg.x\";\n";
+    ModuleEdits e = packageRenameEdits(text, "a.pkg", "a.lib", true, true);
+    string result;
+    assert(applyTextEdits(text, e.edits, result));
+    assert(result == "module a.lib.mod;\n"
+        ~ "import a.lib, a.lib.x, a.pkgs.y, b.a.pkg.z;\n"
+        ~ "import r = a.lib.sub.deep : pkg;\n"
+        ~ "void f() { a.lib.x.g(); pkg.x.g(); a.pkgs.y.g(); }\n"
+        ~ "enum s = \"a.pkg.x\";\n", result);
+    assert(e.notChanged == 1);
+    // a file outside the package's folder: its own declaration stays
+    e = packageRenameEdits(text, "a.pkg", "a.lib", false, true);
+    assert(applyTextEdits(text, e.edits, result) && result.startsWith("module a.pkg.mod;\nimport a.lib,"));
+    // a top-level package: imports and declarations, no qualified uses (`pkg.x` could be a variable's field)
+    string top = "module pkg.mod;\nimport pkg.x;\nvoid f() { pkg.x.g(); }\n";
+    e = packageRenameEdits(top, "pkg", "lib", true, true);
+    assert(applyTextEdits(top, e.edits, result)
+        && result == "module lib.mod;\nimport lib.x;\nvoid f() { pkg.x.g(); }\n", result);
+    // the module rename doesn't change the modules of a package with the module's name
+    assert(moduleRenameEdits("import a.pkg.x;", "a.pkg", "a.lib", false, true).edits is null);
 }
