@@ -329,7 +329,8 @@ class HexView : Widget {
     }
 
     override bool onKeyEvent(KeyEvent event) {
-        if (event.action == KeyAction.KeyDown && _hasAddress) {
+        // with Ctrl or Alt the keys are shortcuts: Ctrl+Alt+PageDown/PageUp (next/previous tab, #141), Alt+Left/Right
+        if (event.action == KeyAction.KeyDown && _hasAddress && !(event.flags & (KeyFlag.Control | KeyFlag.Alt))) {
             long page = cast(long)(_visibleRows > 1 ? _visibleRows - 1 : 1) * MEMORY_ROW_BYTES;
             long inRow = cast(long)(_cursor % MEMORY_ROW_BYTES);
             switch (event.keyCode) {
@@ -762,6 +763,10 @@ unittest {
     assert(view.cursorAddress == 0x1fff + 3 * 16);
     view.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.DOWN, 0));
     assert(view.cursorAddress == 0x1fff + 4 * 16 && view.topAddress == 0x2000);
+    // shortcuts with Ctrl or Alt pass: next tab (#141), go to the previous position
+    assert(!view.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.PAGEDOWN, KeyFlag.Control | KeyFlag.Alt)));
+    assert(!view.onKeyEvent(new KeyEvent(KeyAction.KeyDown, KeyCode.LEFT, KeyFlag.Alt)));
+    assert(view.cursorAddress == 0x1fff + 4 * 16);
 
     // a tab opened again: an answer for the closed tab's request isn't taken for one of the new tab's
     auto reopened = new HexView("rows");
