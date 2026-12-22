@@ -115,6 +115,18 @@ enum IDEActions : int {
     RenameSymbol,
     /// File > Open recent: the submenu (no `stringParam`) and its workspaces (#119)
     FileOpenRecent,
+    /// Window > Next tab / Previous tab, Ctrl+1..9 (#141)
+    WindowNextTab,
+    WindowPreviousTab,
+    WindowSelectTab1,
+    WindowSelectTab2,
+    WindowSelectTab3,
+    WindowSelectTab4,
+    WindowSelectTab5,
+    WindowSelectTab6,
+    WindowSelectTab7,
+    WindowSelectTab8,
+    WindowSelectTab9,
     /// File > Recently closed files: the submenu (no `stringParam`) and its files (#331)
     FileReopenClosed,
     /// File > Reopen closed file: the file closed last (#331)
@@ -238,6 +250,19 @@ const Action ACTION_HELP_DONATE = new Action(IDEActions.HelpDonate, "MENU_HELP_D
 const Action ACTION_WINDOW_CLOSE_DOCUMENT = new Action(IDEActions.WindowCloseDocument, "MENU_WINDOW_CLOSE_DOCUMENT"c, null, KeyCode.KEY_W, KeyFlag.Control).disableByDefault();
 /// Close on the "file deleted" bar of an editor; not StandardAction.Close, so the bar stays if closing is cancelled
 const Action ACTION_CLOSE_DELETED_FILE = new Action(IDEActions.WindowCloseDocument, "ACTION_CLOSE"c);
+/// the next and the previous tab in the order of the tab bar, around at the ends (#141); Ctrl+Tab goes by last use.
+/// Tabs that don't fit in the bar are included: selecting one shows it in the bar.
+/// Not Ctrl+PageDown/PageUp: editors use them (top and bottom of the page)
+const Action ACTION_WINDOW_NEXT_TAB = new Action(IDEActions.WindowNextTab, "MENU_WINDOW_NEXT_TAB"c, null, KeyCode.PAGEDOWN, KeyFlag.Control | KeyFlag.Alt).disableByDefault();
+const Action ACTION_WINDOW_PREVIOUS_TAB = new Action(IDEActions.WindowPreviousTab, "MENU_WINDOW_PREVIOUS_TAB"c, null, KeyCode.PAGEUP, KeyFlag.Control | KeyFlag.Alt).disableByDefault();
+/// Ctrl+1..8: the tab at that place in the tab bar, Ctrl+9: the last one, as in web browsers (#141). Not in the menu:
+/// the frame's accelerator map
+const Action[] ACTION_WINDOW_SELECT_TABS = () {
+    Action[] res;
+    foreach (i; 0 .. 9)
+        res ~= new Action(IDEActions.WindowSelectTab1 + i, KeyCode.KEY_1 + i, KeyFlag.Control).disableByDefault();
+    return res;
+}();
 const Action ACTION_WINDOW_CLOSE_ALL_DOCUMENTS = new Action(IDEActions.WindowCloseAllDocuments, "MENU_WINDOW_CLOSE_ALL_DOCUMENTS"c).disableByDefault();
 const Action ACTION_WINDOW_SHOW_HOME_SCREEN = new Action(IDEActions.WindowShowHomeScreen, "MENU_WINDOW_SHOW_HOME_SCREEN"c);
 const Action ACTION_WINDOW_SHOW_WORKSPACE_EXPLORER = new Action(IDEActions.WindowShowWorkspaceExplorer, "MENU_WINDOW_SHOW_WORKSPACE_EXPLORER"c).disableByDefault();
@@ -297,6 +322,7 @@ const Action[] STD_IDE_ACTIONS = [
     ACTION_DEBUG_SHOW_DISASSEMBLY,
     ACTION_DEBUG_SHOW_MEMORY,
     ACTION_WINDOW_CLOSE_DOCUMENT, ACTION_WINDOW_CLOSE_ALL_DOCUMENTS, ACTION_HELP_ABOUT,
+    ACTION_WINDOW_NEXT_TAB, ACTION_WINDOW_PREVIOUS_TAB,
     ACTION_GET_DOC_COMMENTS,
     ACTION_GO_TO_DEFINITION,
     ACTION_FIND_REFERENCES,
@@ -309,7 +335,7 @@ const Action[] STD_IDE_ACTIONS = [
     ACTION_GO_TO_PREV_POSITION,
     ACTION_GO_TO_NEXT_POSITION,
     ACTION_FIND_TEXT,
-];
+] ~ ACTION_WINDOW_SELECT_TABS;
 
 /// a default shortcut that was changed (#731): `shortcuts.json` saved with it still has it
 private struct RetiredShortcut {
