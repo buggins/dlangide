@@ -75,6 +75,18 @@ class WorkspaceSettings : SettingsFile {
         obj.strArray = items;
     }
 
+    /// the recently closed files, the last closed first (File > Recently closed files, #331)
+    @property string[] closedFiles() {
+        Setting obj = _setting.settingByPath("closedFiles", SettingType.ARRAY);
+        return obj.strArray;
+    }
+
+    /// update the recently closed files (#331)
+    @property void closedFiles(string[] files) {
+        Setting obj = _setting.settingByPath("closedFiles", SettingType.ARRAY);
+        obj.strArray = files;
+    }
+
     /// the debugger's watch expressions (#650)
     @property string[] watchExpressions() {
         Setting obj = _setting.settingByPath("watchExpressions", SettingType.ARRAY);
