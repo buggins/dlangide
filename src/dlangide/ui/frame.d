@@ -2377,23 +2377,42 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /**
     Workspace Explorer's Rename for a file (#761): asks for the new name; a D module's declaration and its imports in
-    the workspace's D files follow (asked first, after saving the modified files).
+    the workspace's D files follow (asked first, after saving the modified files). For a folder (#289), a package:
+    the names of its modules follow in the same way.
     */
     void renameProjectItem(const Object obj) {
         import std.file : exists;
         import std.string : strip;
         import dlangide.tools.d.dcdreferences : normalizedFileName;
         import dlangide.tools.d.renamemodule : isFileName;
+        import dlangide.ui.renamefolder : isInFolder;
         auto srcfile = cast(ProjectSourceFile)obj;
-        // not a library's file (F2 reaches every item of the tree; the context menu isn't shown for them)
-        if (!currentWorkspace || !srcfile || !srcfile.project || srcfile.readOnly)
+        auto folder = cast(ProjectFolder)obj;
+        ProjectItem item = srcfile ? srcfile : folder;
+        // not a library's file or folder (F2 reaches every item of the tree; the context menu isn't shown for them)
+        if (!currentWorkspace || !item || !item.project || item.readOnly)
             return;
-        string oldPath = srcfile.filename;
+        string oldPath = item.filename;
         dstring oldName = toUTF32(oldPath.baseName);
+        string title = folder ? "RENAME_FOLDER_TITLE" : "RENAME_FILE_TITLE";
         void error(dstring message) {
-            window.showMessageBox(UIString.fromId("RENAME_FILE_TITLE"c), UIString.fromRaw(message));
+            window.showMessageBox(UIString.fromId(title), UIString.fromRaw(message));
         }
-        window.showInputBox(UIString.fromId("RENAME_FILE_TITLE"c),
+        // an editor with unsaved changes of the file, or of a file in the folder
+        bool ownUnsaved() {
+            foreach (ed; allOpenedEditors())
+                if (ed.content.modified && ed.filename.length
+                        && isInFolder(normalizedFileName(ed.filename), normalizedFileName(oldPath)))
+                    return true;
+            return false;
+        }
+        void startRename(string newPath) {
+            if (folder)
+                startFolderRename(folder, newPath);
+            else
+                startFileRename(srcfile, newPath);
+        }
+        window.showInputBox(UIString.fromId(title),
             UIString.fromRaw(trMsg("RENAME_FILE_NEW_NAME", "name", oldName)), oldName, delegate(dstring text) {
                 dstring newName = text.strip;
                 if (newName == oldName)
@@ -2408,22 +2427,18 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     error(trMsg("RENAME_FILE_EXISTS", "name", newName));
                     return;
                 }
-                bool needsSave = unsavedDSourceEditor() !is null;
-                if (DSourceEdit own = editorOfFile(normalizedFileName(oldPath)))
-                    needsSave = needsSave || own.content.modified;
-                if (!needsSave) {
-                    startFileRename(srcfile, newPath);
+                if (!unsavedDSourceEditor() && !ownUnsaved()) {
+                    startRename(newPath);
                     return;
                 }
-                window.showMessageBox(UIString.fromId("RENAME_FILE_TITLE"c),
+                window.showMessageBox(UIString.fromId(title),
                     UIString.fromId("MSG_SAVE_BEFORE_RENAME_FILE"c), [ACTION_SAVE_ALL, ACTION_CANCEL], 0, delegate(const Action result) {
                         if (result.id != StandardAction.SaveAll)
                             return true;
                         // stops at a failed save or a file changed on disk (its question is shown): then no rename
                         saveAllDocuments();
-                        DSourceEdit own = editorOfFile(normalizedFileName(oldPath));
-                        if (!unsavedDSourceEditor() && !(own && own.content.modified))
-                            startFileRename(srcfile, newPath);
+                        if (!unsavedDSourceEditor() && !ownUnsaved())
+                            startRename(newPath);
                         return true;
                     });
             });
@@ -2459,6 +2474,75 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 _wsPanel.selectItem(newItem);
         };
         rename.start(project.sourcePaths, project.filename, files);
+    }
+
+    /// renames the folder `folder` to `newPath` (see renameProjectItem, #289): a package's modules follow; open
+    /// editors, breakpoints, bookmarks, the explorer's expanded folders and the recently closed files take the new
+    /// paths
+    protected void startFolderRename(ProjectFolder folder, string newPath) {
+        import std.algorithm : canFind, map;
+        import std.array : array;
+        import dlangide.tools.d.dcdreferences : normalizedFileName, sameFile;
+        import dlangide.ui.renamefolder : FolderRename, isInFolder, movedPath;
+        Project project = folder.project;
+        string[] files;
+        string[] unused;
+        workspaceSourceFiles(null, files, unused);
+        string[] allSourcePaths;
+        string[] projectFiles;
+        foreach (p; currentWorkspace.projects) {
+            allSourcePaths ~= p.sourcePaths;
+            projectFiles ~= p.filename;
+        }
+        auto rename = new FolderRename(window, folder.filename, newPath);
+        rename.editorOf = delegate(string fileName) { return editorOfFile(fileName); };
+        rename.editorsIn = delegate(string dir) {
+            DSourceEdit[] res;
+            foreach (ed; allOpenedEditors())
+                if (ed.filename.length && isInFolder(normalizedFileName(ed.filename), dir))
+                    res ~= ed;
+            return res;
+        };
+        rename.folderRenamed = delegate(string oldDir, string newDir, DSourceEdit[] editors) {
+            // the marks of the files in the folder, before their project items are gone
+            string[] marked;
+            void addMarked(string fileName) {
+                string fn = normalizedFileName(fileName);
+                if (fn.length && isInFolder(fn, oldDir) && !marked.canFind!((a, b) => sameFile(a, b))(fn))
+                    marked ~= fn;
+            }
+            foreach (bp; currentWorkspace.getBreakpoints())
+                addMarked(bp.fullFilePath);
+            foreach (bm; currentWorkspace.getBookmarks())
+                addMarked(bm.fullFilePath);
+            Breakpoint[][] breakpoints;
+            EditorBookmark[][] bookmarks;
+            foreach (fn; marked) {
+                ProjectSourceFile oldItem = _wsPanel.findSourceFileItem(fn, false);
+                breakpoints ~= currentWorkspace.getFileBreakpoints(fn, oldItem);
+                bookmarks ~= currentWorkspace.getFileBookmarks(fn, oldItem);
+            }
+            _wsPanel.folderMoved(oldDir, newDir); // its expanded folders stay expanded
+            // every project showing the folder (projects can share a source folder)
+            foreach (p; currentWorkspace.projects)
+                if (p is project || p.sourcePaths.canFind!(sp => isInFolder(oldDir, normalizedFileName(sp))))
+                    p.refresh();
+            foreach (ed; editors)
+                editorFileChanged(ed, movedPath(normalizedFileName(ed.id), oldDir, newDir));
+            updateTreeGraph();
+            foreach (i, fn; marked) {
+                string moved = movedPath(fn, oldDir, newDir);
+                ProjectSourceFile newItem = _wsPanel.findSourceFileItem(moved, false);
+                currentWorkspace.setFileBreakpoints(moved, newItem, breakpoints[i]);
+                currentWorkspace.setFileBookmarks(moved, newItem, bookmarks[i]);
+            }
+            if (_debugHandler)
+                _debugHandler.onBreakpointListUpdated(currentWorkspace.getBreakpoints());
+            updateBreakpointsPanel();
+            setClosedFiles(_closedFiles.map!(f => movedPath(normalizedFileName(f), oldDir, newDir)).array);
+            _wsPanel.selectPath(newDir);
+        };
+        rename.startFolder(project.sourcePaths, allSourcePaths, projectFiles, files);
     }
 
     void removeProjectItem(const Object obj) {
