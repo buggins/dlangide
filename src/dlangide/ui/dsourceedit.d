@@ -908,6 +908,15 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         return line[start .. end].dup;
     }
 
+    /// closes the doc comments / call tips popup and the completion popup, and drops a pending completion request:
+    /// the editor is hidden (another tab selected, #141); neither popup would follow it
+    void closePopups() {
+        closeDocsPopup();
+        cancelCompletionTimer();
+        if (_completionPopup)
+            closeCompletionPopup(_completionPopupMenu);
+    }
+
     void closeCompletionPopup(CompletionPopupMenu completion) {
         if (!_completionPopup || _completionPopupMenu !is completion)
             return;

@@ -802,7 +802,19 @@ class TerminalWidget : WidgetGroup, OnScrollHandler {
         }
     }
 
+    /// keys the terminal leaves to the frame: Ctrl+Alt+PageDown/PageUp (next/previous tab, #141), and Cmd+Alt with
+    /// them (dlangui adds a Cmd variant of Ctrl shortcuts on macOS); the terminal doesn't encode these modifiers, the
+    /// program got a plain PageDown/PageUp
+    static bool isFrameKey(uint keyCode, uint flags) {
+        immutable uint mods = flags & KeyFlag.MainFlags;
+        return (keyCode == KeyCode.PAGEUP || keyCode == KeyCode.PAGEDOWN)
+            && (mods == (KeyFlag.Control | KeyFlag.Alt) || mods == (KeyFlag.Menu | KeyFlag.Alt));
+    }
+
     override bool onKeyEvent(KeyEvent event) {
+        if ((event.action == KeyAction.KeyDown || event.action == KeyAction.KeyUp)
+                && isFrameKey(event.keyCode, event.flags))
+            return super.onKeyEvent(event);
         // Ctrl+letter goes to the program as a control character (Ctrl+C interrupts it, Ctrl+D ends its input)
         // instead of reaching the frame's actions (Copy, Undo, ...) (#539)
         if ((event.action == KeyAction.KeyDown || event.action == KeyAction.KeyUp)
@@ -1515,4 +1527,17 @@ unittest {
     assert(TerminalWidget.controlCharFor(KeyCode.KEY_BRACKETCLOSE) == 0x1D);
     assert(TerminalWidget.controlCharFor(KeyCode.KEY_0) == 0);
     assert(TerminalWidget.controlCharFor(KeyCode.RETURN) == 0);
+}
+
+/// keys left to the frame (#141)
+unittest {
+    assert(TerminalWidget.isFrameKey(KeyCode.PAGEDOWN, KeyFlag.Control | KeyFlag.Alt));
+    assert(TerminalWidget.isFrameKey(KeyCode.PAGEUP, KeyFlag.Control | KeyFlag.Alt | KeyFlag.LControl));
+    assert(!TerminalWidget.isFrameKey(KeyCode.PAGEDOWN, 0));
+    assert(!TerminalWidget.isFrameKey(KeyCode.PAGEDOWN, KeyFlag.Control));
+    assert(!TerminalWidget.isFrameKey(KeyCode.PAGEUP, KeyFlag.Alt));
+    assert(!TerminalWidget.isFrameKey(KeyCode.PAGEDOWN, KeyFlag.Control | KeyFlag.Alt | KeyFlag.Shift));
+    assert(!TerminalWidget.isFrameKey(KeyCode.HOME, KeyFlag.Control | KeyFlag.Alt));
+    assert(TerminalWidget.isFrameKey(KeyCode.PAGEDOWN, KeyFlag.Menu | KeyFlag.Alt)); // Cmd+Alt on macOS
+    assert(!TerminalWidget.isFrameKey(KeyCode.PAGEDOWN, KeyFlag.Menu));
 }

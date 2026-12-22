@@ -778,6 +778,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     void onTabChanged(string newActiveTabId, string previousTabId) {
+        // the popups of the editor left behind would stay over the new tab (Ctrl+Tab, Ctrl+1..9, #141)
+        if (DSourceEdit previous = cast(DSourceEdit)_tabs.tabBody(previousTabId))
+            previous.closePopups();
         int index = _tabs.tabIndex(newActiveTabId);
         if (index >= 0) {
             TabItem tab = _tabs.tab(index);
@@ -794,6 +797,28 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             //window.windowCaption(frameWindowCaptionSuffix);
         }
         requestActionsUpdate();
+    }
+
+    /// the ids of all tabs in the order of the tab bar, including those that don't fit and are only in its "more" menu
+    /// (between the shown ones, where they were opened); with `shownOnly`, only the tabs shown (#141)
+    protected string[] tabBarIds(bool shownOnly) {
+        string[] ids;
+        TabControl control = _tabs.tabControl;
+        foreach (i; 0 .. control.childCount) {
+            auto item = cast(TabItemWidget)control.child(i); // the first child is the "more" button
+            if (item && (!shownOnly || item.visibility == Visibility.Visible))
+                ids ~= item.tabItem.id;
+        }
+        return ids;
+    }
+
+    /// selects the tab `id` and focuses its content; nothing for null. `onTabChanged` focuses only editors of project
+    /// files: the focus would stay in the editor just hidden, e.g. going to a file from outside the projects
+    protected void selectTabById(string id) {
+        if (!id.length)
+            return;
+        _tabs.selectTab(id, true);
+        _tabs.focusSelectedTab();
     }
 
     // returns DSourceEdit from currently active tab (if it's editor), null if current tab is not editor or no tabs open
@@ -1382,6 +1407,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             Log.d("Saving default shortcuts");
             saveShortcutsSettings(actions);
         }
+        // not in the main menu, so here: after the saved shortcuts are applied, the map is keyed by them (#141)
+        acceleratorMap.add(ACTION_WINDOW_SELECT_TABS);
     }
 
     private ToolBarComboBox _cbBuildConfiguration;
@@ -1545,6 +1572,13 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 return true;
             case IDEActions.CloseWorkspace:
                 a.state = (currentWorkspace !is null && !_currentBackgroundOperation) ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
+                return true;
+            case IDEActions.WindowNextTab:
+            case IDEActions.WindowPreviousTab:
+                a.state = _tabs.tabCount > 1 ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
+                return true;
+            case IDEActions.WindowSelectTab1: .. case IDEActions.WindowSelectTab9:
+                a.state = _tabs.tabCount > 0 ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
                 return true;
             case IDEActions.WindowCloseDocument:
             case IDEActions.WindowCloseAllDocuments:
@@ -1804,6 +1838,14 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     askForUnsavedEdits(delegate() {
                             closeAllDocuments();
                         });
+                    return true;
+                case IDEActions.WindowNextTab:
+                case IDEActions.WindowPreviousTab:
+                    selectTabById(adjacentTabId(tabBarIds(false), _tabs.selectedTabId,
+                        a.id == IDEActions.WindowNextTab ? 1 : -1));
+                    return true;
+                case IDEActions.WindowSelectTab1: .. case IDEActions.WindowSelectTab9:
+                    selectTabById(tabIdAtPlace(tabBarIds(true), a.id - IDEActions.WindowSelectTab1 + 1));
                     return true;
                 case IDEActions.WindowShowHomeScreen:
                     showHomeScreen();
@@ -3243,6 +3285,8 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out 
 
     MenuItem windowItem = new MenuItem(new Action(3, "MENU_WINDOW"c));
     //windowItem.add(new Action(30, "MENU_WINDOW_PREFERENCES"));
+    windowItem.add(ACTION_WINDOW_NEXT_TAB, ACTION_WINDOW_PREVIOUS_TAB);
+    windowItem.addSeparator();
     windowItem.add(ACTION_WINDOW_CLOSE_DOCUMENT, ACTION_WINDOW_CLOSE_ALL_DOCUMENTS);
 
     MenuItem helpItem = new MenuItem(new Action(4, "MENU_HELP"c));
@@ -3282,6 +3326,44 @@ package void fillRecentWorkspacesMenu(MenuItem item, string[] filenames) {
         a.stringParam = fn;
         item.add(new MenuItem(a));
     }
+}
+
+/// the tab after (`direction` 1) or before (-1) the tab `selectedId` in `ids` (the tab bar's order), around at the
+/// ends; the first one if `selectedId` is not there; null without tabs (#141)
+package string adjacentTabId(string[] ids, string selectedId, int direction) {
+    import std.algorithm : countUntil;
+    if (!ids.length)
+        return null;
+    ptrdiff_t index = ids.countUntil(selectedId);
+    if (index < 0)
+        return ids[0];
+    return ids[(index + direction + ids.length) % ids.length];
+}
+
+/// the tab at `place` 1..8 in `ids` (the tab bar's order) or null if there are fewer tabs; place 9: the last one, as
+/// in web browsers (#141)
+package string tabIdAtPlace(string[] ids, int place) {
+    if (!ids.length || place < 1)
+        return null;
+    if (place >= 9)
+        return ids[$ - 1];
+    return place <= ids.length ? ids[place - 1] : null;
+}
+
+unittest {
+    string[] ids = ["a", "b", "c"];
+    assert(adjacentTabId(ids, "a", 1) == "b");
+    assert(adjacentTabId(ids, "c", 1) == "a");
+    assert(adjacentTabId(ids, "a", -1) == "c");
+    assert(adjacentTabId(ids, "b", -1) == "a");
+    assert(adjacentTabId(ids, "x", 1) == "a");
+    assert(adjacentTabId(["a"], "a", 1) == "a");
+    assert(adjacentTabId(null, "a", 1) is null);
+    assert(tabIdAtPlace(ids, 1) == "a");
+    assert(tabIdAtPlace(ids, 3) == "c");
+    assert(tabIdAtPlace(ids, 4) is null);
+    assert(tabIdAtPlace(ids, 9) == "c");
+    assert(tabIdAtPlace(null, 9) is null);
 }
 
 /// items of the toolbar's project configuration combo box: the project's configuration names, or "default" when it
