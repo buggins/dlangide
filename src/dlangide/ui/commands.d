@@ -131,6 +131,10 @@ enum IDEActions : int {
     FileReopenClosed,
     /// File > Reopen closed file: the file closed last (#331)
     FileReopenLastClosed,
+    /// Navigate > Quick outline: the current file's declarations in a popup (#128)
+    QuickOutline,
+    /// View > Outline: the Outline panel (#266)
+    WindowShowOutline,
 }
 
 __gshared static this() {
@@ -268,6 +272,8 @@ const Action ACTION_WINDOW_SHOW_HOME_SCREEN = new Action(IDEActions.WindowShowHo
 const Action ACTION_WINDOW_SHOW_WORKSPACE_EXPLORER = new Action(IDEActions.WindowShowWorkspaceExplorer, "MENU_WINDOW_SHOW_WORKSPACE_EXPLORER"c).disableByDefault();
 const Action ACTION_WINDOW_SHOW_LOG_WINDOW = new Action(IDEActions.WindowShowLogWindow, "MENU_WINDOW_SHOW_LOG_WINDOW"c);
 const Action ACTION_WINDOW_SHOW_BREAKPOINTS = new Action(IDEActions.WindowShowBreakpoints, "MENU_WINDOW_SHOW_BREAKPOINTS"c).disableByDefault();
+/// the Outline panel of the current D file (#266)
+const Action ACTION_WINDOW_SHOW_OUTLINE = new Action(IDEActions.WindowShowOutline, "MENU_WINDOW_SHOW_OUTLINE"c);
 // the Breakpoints panel's context menu (#78)
 const Action ACTION_BREAKPOINT_GO_TO = new Action(IDEActions.BreakpointGoTo, "MENU_BREAKPOINT_GO_TO"c);
 const Action ACTION_BREAKPOINT_ENABLE = new Action(IDEActions.BreakpointEnable, "MENU_BREAKPOINT_ENABLE"c);
@@ -287,6 +293,8 @@ const Action ACTION_GO_TO_DEFINITION = (new Action(IDEActions.GoToDefinition,  "
 const Action ACTION_FIND_REFERENCES = (new Action(IDEActions.FindReferences, "FIND_REFERENCES"c, ""c, KeyCode.F12, KeyFlag.Shift)).disableByDefault();
 /// a type of the workspace by name (#750); Ctrl+Shift+T as in Eclipse
 const Action ACTION_OPEN_TYPE = (new Action(IDEActions.OpenType, "OPEN_TYPE"c, ""c, KeyCode.KEY_T, KeyFlag.Control | KeyFlag.Shift)).disableByDefault();
+/// the declarations of the current D file in a popup, filtered as you type (#128); next to the F12 navigation keys
+const Action ACTION_QUICK_OUTLINE = (new Action(IDEActions.QuickOutline, "QUICK_OUTLINE"c, ""c, KeyCode.F12, KeyFlag.Control | KeyFlag.Shift)).disableByDefault();
 const Action ACTION_CALL_TREE = (new Action(IDEActions.CallTree, "CALL_TREE"c, ""c, KeyCode.KEY_H, KeyFlag.Control | KeyFlag.Alt)).disableByDefault();
 /// rename the symbol at the cursor and its references in the workspace (#759); F2 as in VS Code
 const Action ACTION_RENAME_SYMBOL = (new Action(IDEActions.RenameSymbol, "RENAME_SYMBOL"c, ""c, KeyCode.F2, 0)).disableByDefault();
@@ -329,6 +337,7 @@ const Action[] STD_IDE_ACTIONS = [
     ACTION_CALL_TREE,
     ACTION_RENAME_SYMBOL,
     ACTION_OPEN_TYPE,
+    ACTION_QUICK_OUTLINE,
     ACTION_GET_COMPLETIONS,
     ACTION_GET_PAREN_COMPLETION,
     ACTION_GO_TO_LINE,

@@ -22,6 +22,7 @@ public import dlangide.tools.d.dcdreferences : ReferenceTarget, SymbolReference;
 import dlangide.tools.d.dcdreferences;
 public import dlangide.tools.d.typeindex : TypeDeclaration;
 import dlangide.tools.d.typeindex;
+import dlangide.tools.d.outline : OutlineSymbol, collectOutlineSafely;
 
 enum DCDResult : int {
     SUCCESS,
@@ -680,6 +681,32 @@ class DCDInterface : Thread {
     DCDTask listTypes(CustomEventTarget guiExecutor, string[] importPaths, string[] files,
             CollectTypesCallbacks callbacks) {
         CollectTypesTask task = new CollectTypesTask(guiExecutor, importPaths, files, callbacks);
+        _queue.put(task);
+        return task;
+    }
+
+    /// the outline of a file (#128, #266): `content` (its text in the editor) parsed in the DCD thread; `callback` is
+    /// called in the UI thread, never after the task is cancelled
+    DCDTask outline(CustomEventTarget guiExecutor, string fileName, string content,
+            void delegate(OutlineSymbol[] symbols) callback) {
+        static class OutlineTask : DCDTask {
+            protected void delegate(OutlineSymbol[] symbols) _callback;
+            protected OutlineSymbol[] _symbols;
+            this(CustomEventTarget guiExecutor, string fileName, string content,
+                    void delegate(OutlineSymbol[] symbols) callback) {
+                super(guiExecutor, null, fileName, content, 0);
+                _callback = callback;
+            }
+            override void createRequest() {} // no DCD request: the file is parsed alone
+            override void performRequest() {
+                _symbols = collectOutlineSafely(_filename, _content);
+            }
+            override void postResults() {
+                if (_callback)
+                    _callback(_symbols);
+            }
+        }
+        auto task = new OutlineTask(guiExecutor, fileName, content, callback);
         _queue.put(task);
         return task;
     }
