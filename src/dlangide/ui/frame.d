@@ -22,6 +22,8 @@ import dlangide.ui.disassemblyview;
 import dlangide.ui.memoryview;
 import dlangide.ui.breakpointspanel;
 import dlangide.ui.wspanel;
+import dlangide.ui.outlinepanel;
+import dlangide.tools.d.outline : OutlineSymbol, collectOutlineSafely;
 import dlangide.ui.outputpanel;
 import dlangide.ui.newfile;
 import dlangide.ui.newfolder;
@@ -300,6 +302,11 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     override bool onTimer(ulong timerId) {
+        if (timerId == _outlineTimer) {
+            _outlineTimer = 0;
+            updateOutline();
+            return false;
+        }
         if (timerId == _restartTimer) {
             if (tryStartRestart())
                 return true;
@@ -617,6 +624,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             Log.d("trying to open source file ", filename);
             if (file ? editor.load(file) : editor.load(filename)) {
                 Log.d("file ", filename, " is opened ok");
+                // the first tab is selected inside addTab(), before the editor is in the tab host: its tabChanged
+                // finds no editor, and selectTab() below does nothing (#266)
+                immutable bool selectedByAdd = _tabs.tabControl.selectedTabId is null;
                 _tabs.addTab(editor, toUTF32(baseName(filename)), null, true, filename.toUTF32);
                 forgetClosedFile(filename); // open again: no longer in File > Recently closed files (#331)
                 index = _tabs.tabIndex(filename);
@@ -647,6 +657,15 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     editor.editorTool = new DefaultEditorTool(this);
                 _tabs.layout(_tabs.pos);
                 editor.editorStateChange = _statusLine;
+                // the Outline panel follows the editor's text and caret (#266)
+                editor.editorStateChange.connect(delegate(Widget source, ref EditorStateInfo info) {
+                    onEditorCaretMoved(editor);
+                });
+                editor.contentChange.connect(delegate(EditableContent content) {
+                    onEditorContentChanged(editor);
+                });
+                if (selectedByAdd)
+                    updateOutline();
             } else {
                 Log.d("file ", filename, " cannot be opened");
                 destroy(editor);
@@ -768,6 +787,120 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     enum LINK_WITH_EDITOR = "workspaceLinkWithEditor";
 
     /// "Link with Editor" switched on or off in the Workspace Explorer title bar
+    /// the Outline panel is shown (uiState; hidden by default)
+    enum OUTLINE_VISIBLE = "outlineVisible";
+    /// its "Sort by name" toggle (uiState)
+    enum OUTLINE_SORT_BY_NAME = "outlineSortByName";
+    /// the outline is collected again this long after the last edit (ms)
+    enum OUTLINE_UPDATE_DELAY = 500;
+
+    protected OutlinePanel _outlinePanel;
+    /// the outline being collected (DCD thread)
+    protected DCDTask _outlineTask;
+    protected ulong _outlineTimer;
+    /// the editor whose outline is shown
+    protected DSourceEdit _outlineEditor;
+    /// the item chosen in the panel while its outline was out of date (after an edit): the caret goes to its symbol in
+    /// the new outline
+    protected string _outlineJumpKey;
+    protected bool _outlineJumpFocus;
+
+    /// collects the outline of the current editor's D file for the Outline panel, if it is shown; no outline for
+    /// other tabs
+    protected void updateOutline() {
+        if (_outlineTimer) {
+            cancelTimer(_outlineTimer);
+            _outlineTimer = 0;
+        }
+        if (_outlineTask) {
+            _outlineTask.cancel();
+            _outlineTask = null;
+        }
+        if (_outlinePanel.visibility != Visibility.Visible)
+            return;
+        DSourceEdit ed = currentEditor;
+        if (ed && !ed.isDSourceFile)
+            ed = null; // no outline for other files, also for a D file saved under another extension
+        if (ed !is _outlineEditor) {
+            // another editor (or none): its outline follows; the old one's is not shown meanwhile
+            _outlineEditor = null;
+            _outlineJumpKey = null;
+            _outlinePanel.clear();
+        }
+        if (!ed)
+            return;
+        string fileName = ed.filename;
+        _outlineTask = dcdInterface.outline(window, fileName, std.utf.toUTF8(ed.text), delegate(OutlineSymbol[] symbols) {
+            _outlineTask = null;
+            if (currentEditor !is ed)
+                return; // another tab since: its own update follows
+            _outlineEditor = ed;
+            _outlinePanel.setOutline(fileName, symbols);
+            _outlinePanel.selectAt(ed.caretPos.line, ed.caretPos.pos);
+            if (_outlineJumpKey.length) {
+                string key = _outlineJumpKey;
+                _outlineJumpKey = null;
+                if (const(OutlineSymbol)* s = _outlinePanel.symbolOf(key))
+                    gotoOutlineSymbol(ed, s.withoutChildren, _outlineJumpFocus);
+            }
+        });
+    }
+
+    /// the tab of `ed` was removed: the Outline panel must not keep showing its outline when no tab change followed
+    /// (the last tab closed); after a tab change it shows the new tab's already
+    protected void outlineEditorRemoved(DSourceEdit ed) {
+        if (ed && ed is _outlineEditor)
+            updateOutline();
+    }
+
+    /// an edit in an editor: its outline is collected again when the typing pauses
+    protected void onEditorContentChanged(DSourceEdit ed) {
+        if (ed !is currentEditor || _outlinePanel.visibility != Visibility.Visible)
+            return;
+        if (_outlineTimer)
+            cancelTimer(_outlineTimer);
+        _outlineTimer = setTimer(OUTLINE_UPDATE_DELAY);
+    }
+
+    /// the caret moved in an editor: the Outline panel selects the declaration at it
+    protected void onEditorCaretMoved(DSourceEdit ed) {
+        if (_outlineTimer || _outlineTask)
+            return; // the positions are from before the last edit: the new outline selects the caret's symbol
+        if (ed is _outlineEditor && ed is currentEditor && _outlinePanel.visibility == Visibility.Visible)
+            _outlinePanel.selectAt(ed.caretPos.line, ed.caretPos.pos);
+    }
+
+    /// moves the current editor's caret to a declaration of its outline (Outline panel, Quick Outline); with `focus`
+    /// (Quick Outline, Enter or a double click in the panel) the editor gets the focus and the jump goes into the
+    /// caret history (Go to previous position), not while the panel's selection only follows clicks and arrow keys
+    protected void gotoOutlineSymbol(DSourceEdit ed, OutlineSymbol symbol, bool focus) {
+        if (!ed || ed !is currentEditor)
+            return;
+        if (focus)
+            caretHistory.pushNewPosition();
+        ed.setCaretPos(symbol.line, symbol.column, true, true);
+        if (focus) {
+            ed.setFocus();
+            caretHistory.pushNewPosition();
+        }
+    }
+
+    /// Quick Outline (#128): the declarations of the current D file in a popup; the chosen one gets the caret
+    void showQuickOutline() {
+        import dlangide.ui.quickoutline : QuickOutlineDialog;
+        DSourceEdit ed = currentEditor;
+        if (!ed || !ed.isDSourceFile)
+            return;
+        // parsed here: the popup needs the outline at once (a large file takes some tens of ms)
+        OutlineSymbol[] symbols = collectOutlineSafely(ed.filename, std.utf.toUTF8(ed.text));
+        auto dlg = new QuickOutlineDialog(window, symbols, ed.caretPos.line, ed.caretPos.pos);
+        dlg.gotoSymbol = delegate(OutlineSymbol symbol) {
+            // after the popup is gone: the editor gets the focus
+            window.executeInUiThread(delegate() { gotoOutlineSymbol(ed, symbol, true); });
+        };
+        dlg.show();
+    }
+
     protected void onLinkWithEditorChange(bool linked) {
         _settings.uiState.setBoolean(LINK_WITH_EDITOR, linked);
         // switched on: select the file of the active editor, as Eclipse does
@@ -797,6 +930,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         } else {
             //window.windowCaption(frameWindowCaptionSuffix);
         }
+        updateOutline();
         requestActionsUpdate();
     }
 
@@ -840,12 +974,14 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     /// close tab w/o confirmation
     void closeTab(string tabId) {
         // changes not saved are discarded: breakpoints and bookmarks go back to their lines in the file (#708)
-        if (DSourceEdit ed = cast(DSourceEdit)_tabs.tabBody(tabId))
-            ed.discardMarkChanges();
+        DSourceEdit closed = cast(DSourceEdit)_tabs.tabBody(tabId);
+        if (closed)
+            closed.discardMarkChanges();
         _wsPanel.setFileMark(tabId, FileMark.Unsaved, false); // closed, changes saved or discarded
         if (_wsPanel.linkWithEditor)
             _wsPanel.selectItem(null);
         _tabs.removeTab(tabId);
+        outlineEditorRemoved(closed);
         _statusLine.hideEditorState();
         _tabs.focusSelectedTab();
     }
@@ -863,9 +999,11 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         int index = _tabs.tabIndex(newfilename);
         if (index >= 0) {
             // file is already opened in tab - close it
-            if (DSourceEdit ed = cast(DSourceEdit)_tabs.tabBody(newfilename))
-                ed.discardMarkChanges(); // as in closeTab (#708)
+            DSourceEdit replaced = cast(DSourceEdit)_tabs.tabBody(newfilename);
+            if (replaced)
+                replaced.discardMarkChanges(); // as in closeTab (#708)
             _tabs.removeTab(newfilename);
+            outlineEditorRemoved(replaced);
         }
         int oldindex = _tabs.tabIndex(oldfilename);
         if (oldindex >= 0) {
@@ -1314,6 +1452,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     /// create app body widget
     override protected Widget createBody() {
         _dockHost = new DockHost();
+        _dockHost.layoutPriority = DEVELOP_DOCK_LAYOUT;
         // workspace and output panels start at 25% of the window width/height (default 20%)
         _dockHost.setInitialSpace(DockAlignment.Left, 25);
         _dockHost.setInitialSpace(DockAlignment.Bottom, 25);
@@ -1345,6 +1484,36 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _wsPanel.dockAlignment = DockAlignment.Left;
         _dockHost.addDockedWindow(_wsPanel);
         _wsPanel.visibility = Visibility.Gone;
+
+        // the Outline panel (#266), right of the editors
+        _outlinePanel = new OutlinePanel("outline");
+        _outlinePanel.dockAlignment = DockAlignment.Right;
+        _outlinePanel.sortByName = _settings.uiState.getBoolean(OUTLINE_SORT_BY_NAME, false);
+        _outlinePanel.onSortChange = delegate(bool sorted) {
+            _settings.uiState.setBoolean(OUTLINE_SORT_BY_NAME, sorted);
+        };
+        _outlinePanel.onVisibilityChange = delegate(bool visible) {
+            _settings.uiState.setBoolean(OUTLINE_VISIBLE, visible);
+            updateOutline();
+            // the hidden panel's tree must not keep the focus: the keys would go nowhere
+            Widget focused = window ? window.focusedWidget : null;
+            if (!visible && focused && (focused is _outlinePanel || _outlinePanel.isChild(focused)))
+                _tabs.focusSelectedTab();
+        };
+        _outlinePanel.gotoSymbol = delegate(string key, OutlineSymbol symbol, bool focus) {
+            if (_outlineTimer || _outlineTask) {
+                // the positions are from before the last edit: the jump waits for the new outline, collected now
+                _outlineJumpKey = key;
+                _outlineJumpFocus = focus;
+                if (_outlineTimer)
+                    updateOutline();
+                return;
+            }
+            gotoOutlineSymbol(_outlineEditor, symbol, focus);
+        };
+        _dockHost.addDockedWindow(_outlinePanel);
+        if (!_settings.uiState.getBoolean(OUTLINE_VISIBLE, false))
+            _outlinePanel.visibility = Visibility.Gone;
 
         _logPanel = new OutputPanel("output");
         _logPanel.compilerLogIssueClickHandler = &onCompilerLogIssueClick;
@@ -1644,6 +1813,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 // the editor's expression at the caret (#650)
                 a.state = currentWorkspace && currentEditor && currentEditor.isDSourceFile
                     ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
+                return true;
+            case IDEActions.QuickOutline:
+                a.state = currentEditor && currentEditor.isDSourceFile ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
                 return true;
             case IDEActions.FindInFiles:
             case IDEActions.OpenType:
@@ -2026,6 +2198,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 case IDEActions.RenameSymbol:
                     renameSymbol();
                     return true;
+                case IDEActions.QuickOutline:
+                    showQuickOutline();
+                    return true;
+                case IDEActions.WindowShowOutline:
+                    _outlinePanel.activate(); // shown: its outline is collected (onVisibilityChange)
+                    return true;
                 case IDEActions.OpenType:
                     showOpenType();
                     return true;
@@ -2373,6 +2551,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             ed.editorTool = new DefaultEditorTool(this);
         updateTreeGraph();
         ed.projectSourceFile = _wsPanel.findSourceFileItem(filename, false); // null if it is in no project
+        if (ed is currentEditor)
+            updateOutline(); // the outline of the new file name, or none for another extension (#266)
     }
 
     /**
@@ -3275,20 +3455,31 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     enum DOCK_LEFT_PERCENT = "dockLeftPercent";
     /// ditto
     enum DOCK_BOTTOM_PERCENT = "dockBottomPercent";
+    /// ditto: the Outline panel (#266)
+    enum DOCK_RIGHT_PERCENT = "dockRightPercent";
+
+    /// the dock host's layout order while not debugging: the log panel spans under the editors and the Outline panel;
+    /// laid out before the right dock area, its width isn't added to the Outline panel's (the window would need room
+    /// for both, #266)
+    enum DockAlignment[4] DEVELOP_DOCK_LAYOUT = [DockAlignment.Top, DockAlignment.Left, DockAlignment.Bottom,
+        DockAlignment.Right];
 
     /// restore sizes of docked panels saved by saveDockSizes(); called from createBody(), before the window is shown
     protected void restoreDockSizes() {
         Setting state = _settings.uiState;
         int left = cast(int)state.getInteger(DOCK_LEFT_PERCENT, 0);
         int bottom = cast(int)state.getInteger(DOCK_BOTTOM_PERCENT, 0);
+        int right = cast(int)state.getInteger(DOCK_RIGHT_PERCENT, 0);
         // DockHost clamps the value to its allowed range
         if (left > 0)
             _dockHost.setInitialSpace(DockAlignment.Left, left);
         if (bottom > 0)
             _dockHost.setInitialSpace(DockAlignment.Bottom, bottom);
+        if (right > 0)
+            _dockHost.setInitialSpace(DockAlignment.Right, right);
     }
 
-    /// save current sizes of the left and bottom dock areas, in percent, so that they fit after window size or DPI changes;
+    /// save current sizes of the left, bottom and right dock areas, in percent, so that they fit after window size or DPI changes;
     /// the saved size of an empty (hidden) area is not changed
     protected void saveDockSizes() {
         // DockHost's own percentage gives the same size again in setInitialSpace(); the gap between the dock host and
@@ -3296,10 +3487,14 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         Setting state = _settings.uiState;
         int left = _dockHost.dockSpacePercent(DockAlignment.Left);
         int bottom = _dockHost.dockSpacePercent(DockAlignment.Bottom);
+        int right = _dockHost.dockSpacePercent(DockAlignment.Right);
         if (left > 0)
             state.setInteger(DOCK_LEFT_PERCENT, left);
         if (bottom > 0)
             state.setInteger(DOCK_BOTTOM_PERCENT, bottom);
+        // the Outline panel's size: not while the debugger's Stack panel is docked on the right too
+        if (right > 0 && !_dockHost.childById("stack"))
+            state.setInteger(DOCK_RIGHT_PERCENT, right);
     }
 
     /// return false to prevent closing
@@ -3408,8 +3603,8 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out 
     editItem.add(ACTION_EDIT_PREFERENCES);
 
     MenuItem viewItem = new MenuItem(new Action(3, "MENU_VIEW"));
-    viewItem.add(ACTION_WINDOW_SHOW_HOME_SCREEN, ACTION_WINDOW_SHOW_WORKSPACE_EXPLORER, ACTION_WINDOW_SHOW_LOG_WINDOW,
-        ACTION_WINDOW_SHOW_BREAKPOINTS);
+    viewItem.add(ACTION_WINDOW_SHOW_HOME_SCREEN, ACTION_WINDOW_SHOW_WORKSPACE_EXPLORER, ACTION_WINDOW_SHOW_OUTLINE,
+        ACTION_WINDOW_SHOW_LOG_WINDOW, ACTION_WINDOW_SHOW_BREAKPOINTS);
     viewItem.addSeparator();
     viewItem.addCheck(ACTION_VIEW_TOGGLE_TOOLBAR);
     viewItem.addCheck(ACTION_VIEW_TOGGLE_STATUSBAR);
@@ -3419,7 +3614,7 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out 
 
     MenuItem navItem = new MenuItem(new Action(21, "MENU_NAVIGATE"));
     navItem.add(ACTION_GO_TO_DEFINITION, ACTION_FIND_REFERENCES, ACTION_CALL_TREE, ACTION_RENAME_SYMBOL,
-        ACTION_OPEN_TYPE, ACTION_GET_COMPLETIONS, ACTION_GET_DOC_COMMENTS,
+        ACTION_OPEN_TYPE, ACTION_QUICK_OUTLINE, ACTION_GET_COMPLETIONS, ACTION_GET_DOC_COMMENTS,
         ACTION_GET_PAREN_COMPLETION, ACTION_EDITOR_GOTO_PREVIOUS_BOOKMARK, 
         ACTION_EDITOR_GOTO_NEXT_BOOKMARK, ACTION_GO_TO_LINE, ACTION_GO_TO_PREV_POSITION, ACTION_GO_TO_NEXT_POSITION);
 

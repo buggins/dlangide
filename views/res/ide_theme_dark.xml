@@ -24,6 +24,7 @@
     <drawable id="btn_check" value="btn_check_dark"/>
     <!-- SVG icons in views/res/icons (#526) -->
     <drawable id="link-with-editor" value="link-with-editor_dark"/>
+    <drawable id="sort-by-name" value="sort-by-name_dark"/>
     <drawable id="debug-start" value="debug-start_dark"/>
     <drawable id="debug-continue" value="debug-continue_dark"/>
     <drawable id="run-project" value="run-project_dark"/>

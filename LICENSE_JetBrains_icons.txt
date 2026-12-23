@@ -61,6 +61,8 @@ are the icons' dark theme variants.
     views/res/icons/symbol-var_dark.16x16.svg           nodes/variable_dark.svg
     views/res/icons/link-with-editor.16x16.svg          general/locate.svg
     views/res/icons/link-with-editor_dark.16x16.svg     general/locate_dark.svg
+    views/res/icons/sort-by-name.16x16.svg              objectBrowser/sortAlphabetically.svg
+    views/res/icons/sort-by-name_dark.16x16.svg         objectBrowser/sortAlphabetically_dark.svg
     views/res/icons/project-d-dependency.16x16.svg      nodes/libraryFolder.svg
     views/res/icons/project-d-dependency_dark.16x16.svg nodes/libraryFolder_dark.svg
     views/res/icons/project-development.16x16.svg       nodes/ideaProject.svg

@@ -589,7 +589,7 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     }
 
     void switchToDevelopPerspective() {
-        _ide.dockHost.layoutPriority = [DockAlignment.Top, DockAlignment.Left, DockAlignment.Right, DockAlignment.Bottom];
+        _ide.dockHost.layoutPriority = IDEFrame.DEVELOP_DOCK_LAYOUT;
         _watchPanel = null;
         auto w = _ide.dockHost.removeDockedWindow("watch");
         if (w)
