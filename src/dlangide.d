@@ -126,6 +126,16 @@ extern (C) int UIAppMain(string[] args) {
 
         // show window
         window.show();
+        static if (BACKEND_GUI) {
+            // show() measured the content with no width limit, where the tab bar reports all its tabs side by side,
+            // and took that as the content's minimum size: with many files open, the content was laid out wider
+            // than the window, with a window scrollbar (#773). The content needs only the frame's min size (the tab
+            // bar puts tabs that don't fit into its "more" menu): window scrollbars appear only for a window
+            // smaller than that, e.g. on a small screen. show() may have laid out the content at the old size
+            // already (Win32: WM_SIZE), and a resize to the same size doesn't lay it out again: request a layout
+            window.adjustWindowOrContentSize(frame.minWidth, frame.minHeight);
+            frame.requestLayout();
+        }
         // restore window state, size, position
         frame.restoreUIStateOnStartup();
 
