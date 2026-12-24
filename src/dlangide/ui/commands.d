@@ -135,6 +135,8 @@ enum IDEActions : int {
     QuickOutline,
     /// View > Outline: the Outline panel (#266)
     WindowShowOutline,
+    /// Workspace Explorer's Move for D modules and packages (#328)
+    ProjectFolderMoveItem,
 }
 
 __gshared static this() {
@@ -148,6 +150,9 @@ const Action ACTION_PROJECT_FOLDER_OPEN_ITEM = new Action(IDEActions.ProjectFold
 const Action ACTION_PROJECT_FOLDER_REMOVE_ITEM = new Action(IDEActions.ProjectFolderRemoveItem, "MENU_PROJECT_FOLDER_REMOVE_ITEM"c);
 /// Workspace Explorer's Rename for files (#761); F2 while the explorer has the focus (in an editor: Rename Symbol)
 const Action ACTION_PROJECT_FOLDER_RENAME_ITEM = new Action(IDEActions.ProjectFolderRenameItem, "MENU_PROJECT_FOLDER_RENAME_ITEM"c, null, KeyCode.F2, 0);
+/// Workspace Explorer's Move for D modules and packages: a new full name, the imports follow (#328)
+const Action ACTION_PROJECT_FOLDER_MOVE_ITEM = new Action(IDEActions.ProjectFolderMoveItem,
+    "MENU_PROJECT_FOLDER_MOVE_ITEM"c);
 const Action ACTION_PROJECT_FOLDER_REFRESH = new Action(IDEActions.ProjectFolderRefresh, "MENU_PROJECT_FOLDER_REFRESH"c);
 const Action ACTION_PROJECT_FOLDER_EXPAND_ALL = new Action(IDEActions.ProjectFolderExpandAll, "MENU_PROJECT_FOLDER_EXPAND_ALL"c, null, KeyCode.KEY_ADD, KeyFlag.Control);
 const Action ACTION_PROJECT_FOLDER_COLLAPSE_ALL = new Action(IDEActions.ProjectFolderCollapseAll, "MENU_PROJECT_FOLDER_COLLAPSE_ALL"c, null, KeyCode.KEY_SUBTRACT, KeyFlag.Control);

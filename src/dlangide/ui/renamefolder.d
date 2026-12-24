@@ -2,11 +2,13 @@
     Workspace Explorer's Rename for folders (#289). A folder in a project's source folder is a package: the names of
     the modules in it follow, in their declarations and in the imports and fully qualified uses in the workspace's D
     files (`dlangide.tools.d.renamemodule.packageRenameEdits`), as for a file's module in `dlangide.ui.renamefile`.
-    Other folders are renamed alone.
+    Other folders are renamed alone. Move (#328) gives a package another full name, in another folder of the source
+    folder.
 */
 module dlangide.ui.renamefolder;
 
-import std.path : baseName, buildNormalizedPath, buildPath, dirName, extension, pathSplitter, relativePath;
+import std.path : baseName, buildNormalizedPath, buildPath, dirName, extension, pathSplitter, relativePath,
+    stripExtension;
 import std.utf : toUTF32;
 
 import dlangui.core.events : Action;
@@ -18,7 +20,7 @@ import dlangide.tools.d.dcdreferences : normalizedFileName, sameFile, withoutByt
 import dlangide.tools.d.renamemodule;
 import dlangide.ui.dsourceedit : DSourceEdit;
 import dlangide.ui.messages : trMsg;
-import dlangide.ui.renamefile : ACTION_RENAME_FILE_OK, FileRename, isDModuleExtension, mentionsFile;
+import dlangide.ui.renamefile : FileRename, isDModuleExtension, mentionsFile;
 
 /// true if `path` is the folder `dir` or in it, at any depth (normalized paths; case-insensitive where the file
 /// system usually is)
@@ -67,6 +69,97 @@ string folderPackageName(string folder, const(string)[] sourcePaths) {
     return parts.join(".");
 }
 
+/// true for a package's `package.d` (any D extension)
+bool isPackageFile(string fileName) {
+    return isDModuleExtension(fileName.extension) && fileName.baseName.stripExtension == "package";
+}
+
+/// the module name of the D file `fileName` (normalized; text `source`, empty if it can't be read): declared, or its
+/// path under the innermost of `sourcePaths`; null for other files
+string moduleNameOf(string fileName, string source, const(string)[] sourcePaths) {
+    if (!isDModuleExtension(fileName.extension))
+        return null;
+    string name = declaredModuleName(source);
+    if (name.length)
+        return name;
+    import std.array : join;
+    string src = innermostSourcePath(fileName, sourcePaths);
+    if (!src.length)
+        return null;
+    // its path under the source folder, compared as the file system does (letter case on Windows)
+    string[] parts;
+    foreach (part; pathSplitter(relativePath(fileName.stripExtension, src)))
+        parts ~= part;
+    return parts.join(".");
+}
+
+/**
+    The full name Move (#328) starts from for the file or folder `path` (normalized) of a project with the source
+    folders `sourcePaths`: a D module's name from its path under the innermost source folder, a folder's package
+    name; null if Move doesn't apply (other files, `package.d`, the source folders themselves, items outside them,
+    names that aren't identifiers). Whether a module declares another name is checked when it is moved.
+*/
+string movableName(string path, bool folder, const(string)[] sourcePaths) {
+    import std.algorithm : canFind;
+    import std.array : join;
+    if (!folder && (!isDModuleExtension(path.extension) || isPackageFile(path)))
+        return null;
+    string src = innermostSourcePath(path, sourcePaths);
+    if (!src.length || sameFile(path, src))
+        return null;
+    string[] parts;
+    foreach (part; pathSplitter(relativePath(folder ? path : path.stripExtension, src))) {
+        if (part.canFind('.')) // a dot in a folder's or file's name: no module name
+            return null;
+        parts ~= part;
+    }
+    string name = parts.join(".");
+    return isModuleName(name) ? name : null;
+}
+
+/// the path of the module (`folder` false; with the extension `ext`) or package (`folder` true) `name` under the
+/// source folder `sourcePath`
+string modulePath(string sourcePath, string name, bool folder, string ext) {
+    import std.array : split;
+    string path = buildPath([sourcePath] ~ name.split("."));
+    return folder ? path : path ~ ext;
+}
+
+/**
+    For a move to `path` (normalized, under the source folder `sourcePath`): the first folder or file on the way that
+    exists with another letter case than in `path` (found by a file system that ignores case), as its path; null if
+    there is none (#328). A module put there would declare a name whose case differs from its path's.
+*/
+string caseMismatch(string sourcePath, string path) {
+    import std.file : dirEntries, exists, SpanMode;
+    import std.uni : icmp;
+    string dir = sourcePath;
+    foreach (part; pathSplitter(relativePath(path, sourcePath))) {
+        string next = buildPath(dir, part);
+        if (!exists(next))
+            return null;
+        string other;
+        try {
+            foreach (e; dirEntries(dir, SpanMode.shallow)) {
+                string name = e.name.baseName;
+                if (name == part) {
+                    other = null;
+                    break;
+                }
+                if (icmp(name, part) == 0)
+                    other = e.name;
+            }
+        } catch (Exception e) {
+            // swallowed: the folder can't be listed; the move itself reports what fails
+            return null;
+        }
+        if (other.length)
+            return other;
+        dir = next;
+    }
+    return null;
+}
+
 /// the package `oldPackage` with the folder's new name `newName` as its last name, or null if `newName` is no package
 /// name (not an identifier, or with dots)
 string renamedPackageName(string oldPackage, string newName) {
@@ -97,8 +190,25 @@ class FolderRename : FileRename {
         super(window, oldDir, newDir);
     }
 
-    override protected void showError(dstring message) {
-        _window.showMessageBox(UIString.fromId("RENAME_FOLDER_TITLE"c), UIString.fromRaw(message));
+    override protected string titleId() { return moving ? "MOVE_PACKAGE_TITLE" : "RENAME_FOLDER_TITLE"; }
+
+    /// the question of a move or rename that changes no file
+    /**
+        For a move: true, with the error shown, if the module `name` of the file `fileName` outside the folder clashes
+        with the new package: the same name, a package of it, or in it (a module or package moving into a package
+        that is a module elsewhere: D allows no module `a` next to a package `a`; or two packages merged)
+    */
+    protected bool newPackageTaken(string fileName, string name) {
+        if (!_newPackage.length || !moduleNamesClash(name, _newPackage, isPackageFile(fileName)))
+            return false;
+        showError(trMsg("RENAME_FOLDER_NEW_TAKEN", "newPackage", _newPackage, "file", toUTF32(fileName.baseName),
+                "module", name));
+        return true;
+    }
+
+    protected dstring plainQuestion() {
+        return trMsg(moving ? "MOVE_PACKAGE_QUESTION" : "RENAME_FOLDER_PLAIN_QUESTION", "name", oldBase(),
+                "newName", newBase());
     }
 
     /**
@@ -120,12 +230,13 @@ class FolderRename : FileRename {
                 _mentionedIn ~= (_mentionedIn.length ? ", "d : ""d) ~ toUTF32(buildPath(pf.dirName.baseName,
                         pf.baseName));
         bool mentioned = _mentionedIn.length > 0;
-        _oldPackage = folderPackageName(_oldPath, sourcePaths);
+        // a move goes by the source folder its name was offered for (the innermost of the workspace's)
+        _oldPackage = folderPackageName(_oldPath, moving ? [_moveSourcePath] : sourcePaths);
         if (!_oldPackage.length || !isModuleName(_oldPackage)) { // no package: the folder alone
-            askOrRename(trMsg("RENAME_FOLDER_PLAIN_QUESTION", "name", oldBase(), "newName", newBase()), mentioned);
+            askOrRename(plainQuestion(), mentioned);
             return;
         }
-        _newPackage = renamedPackageName(_oldPackage, _newPath.baseName);
+        _newPackage = moving ? _movedName : renamedPackageName(_oldPackage, _newPath.baseName);
         string target = _newPackage.length ? _newPackage : _oldPackage; // edits counted, applied only if named
         size_t notChanged, skipped;
         string skippedFile;
@@ -142,6 +253,9 @@ class FolderRename : FileRename {
                     showError(trMsg("RENAME_FOLDER_UNREADABLE", "file", toUTF32(fileName.baseName)));
                     return;
                 }
+                // a move checks its name from its path all the same: the package mustn't clash with it
+                if (moving && !inside && newPackageTaken(fileName, .moduleNameOf(fileName, "", allSourcePaths)))
+                    return;
                 // swallowed: counted, its imports are not changed (the question says so)
                 skipped++;
                 skippedFile = fileName.baseName;
@@ -157,15 +271,18 @@ class FolderRename : FileRename {
                     return;
                 }
             }
-            string name = inside ? null : moduleNameOf(fileName, source, allSourcePaths);
+            string name = inside ? null : .moduleNameOf(fileName, source, allSourcePaths);
             if (inPackage(name, _oldPackage)) {
                 // the edits go by name: they would change this module's imports too
                 showError(trMsg("RENAME_FOLDER_PACKAGE_ELSEWHERE", "package", _oldPackage, "file",
                         toUTF32(fileName.baseName)));
                 return;
             }
-            if (_newPackage.length && inPackage(name, _newPackage)) {
-                // a module or package of the new name: a clash, or two packages merged
+            if (moving) {
+                if (newPackageTaken(fileName, name))
+                    return;
+            } else if (_newPackage.length && inPackage(name, _newPackage)) {
+                // a module of the new package: two packages merged
                 showError(trMsg("RENAME_FOLDER_NEW_TAKEN", "newPackage", _newPackage, "file",
                         toUTF32(fileName.baseName), "module", name));
                 return;
@@ -182,18 +299,22 @@ class FolderRename : FileRename {
                         "files", _changes.length));
                 return;
             }
-            askOrRename(trMsg("RENAME_FOLDER_PLAIN_QUESTION", "name", oldBase(), "newName", newBase()), mentioned);
+            askOrRename(plainQuestion(), mentioned);
             return;
         }
         if (!_changes.length) { // no module of the package is declared or imported anywhere
-            askOrRename(trMsg("RENAME_FOLDER_PLAIN_QUESTION", "name", oldBase(), "newName", newBase()), mentioned);
+            askOrRename(plainQuestion(), mentioned);
             return;
         }
         size_t edits;
         foreach (c; _changes)
             edits += c.edits.length;
-        dstring message = trMsg("RENAME_FOLDER_QUESTION", "name", oldBase(), "newName", newBase(),
-                "package", _oldPackage, "newPackage", _newPackage, "count", edits, "files", _changes.length);
+        // a move's question in two lines, as for a module
+        dstring message = moving
+            ? plainQuestion() ~ "\n\n"d ~ trMsg("MOVE_PACKAGE_CHANGES", "package", _oldPackage,
+                "newPackage", _newPackage, "count", edits, "files", _changes.length)
+            : trMsg("RENAME_FOLDER_QUESTION", "name", oldBase(), "newName", newBase(), "package", _oldPackage,
+                "newPackage", _newPackage, "count", edits, "files", _changes.length);
         import std.algorithm : canFind;
         if (!_oldPackage.canFind('.'))
             message ~= "\n\n"d ~ trMsg("RENAME_FOLDER_NO_PACKAGE", "package", _oldPackage);
@@ -204,18 +325,6 @@ class FolderRename : FileRename {
         if (mentioned)
             message ~= "\n\n"d ~ trMsg("RENAME_FILE_PROJECT_FILE", "file", _mentionedIn, "name", oldBase());
         ask(message);
-    }
-
-    /// the module name of the D file `fileName` (text `source`): declared, or its path under the innermost of
-    /// `sourcePaths`; null for other files
-    protected static string moduleNameOf(string fileName, string source, const(string)[] sourcePaths) {
-        if (!isDModuleExtension(fileName.extension))
-            return null;
-        string name = declaredModuleName(source);
-        if (name.length)
-            return name;
-        string src = innermostSourcePath(fileName, sourcePaths);
-        return src.length ? implicitModuleName(src, fileName) : null;
     }
 
     /// true if the module `name` is the package `pkg` or one of its modules
@@ -234,22 +343,13 @@ class FolderRename : FileRename {
         ask(message ~ "\n\n"d ~ trMsg("RENAME_FILE_PROJECT_FILE", "file", _mentionedIn, "name", oldBase()));
     }
 
-    protected void ask(dstring message) {
-        _window.showMessageBox(UIString.fromId("RENAME_FOLDER_TITLE"c), UIString.fromRaw(message),
-                [ACTION_RENAME_FILE_OK, ACTION_CANCEL], 0, delegate(const Action result) {
-                    if (result.id == ACTION_RENAME_FILE_OK.id)
-                        renameFiles();
-                    return true;
-                });
-    }
-
     /// checks every file and editor, renames the folder, saves its files' editors under their new names, then
     /// changes the other files
     override protected void renameFiles() {
         import std.file : exists, rename;
         import dlangui.core.filewatch : FileChangeKind;
         if (exists(_newPath)) { // created since the name was checked
-            showError(trMsg("RENAME_FILE_EXISTS", "name", newBase()));
+            showError(existsMessage());
             return;
         }
         DSourceEdit[] editors = editorsIn ? editorsIn(_oldPath) : null;
@@ -271,11 +371,14 @@ class FolderRename : FileRename {
                 showError(trMsg("RENAME_FILE_CHANGED", "file", toUTF32(c.fileName.baseName)));
                 return;
             }
+        if (moving && !createFolders(_newPath.dirName))
+            return;
         try {
             rename(_oldPath, _newPath);
         } catch (Exception e) {
             // swallowed: reported, nothing was changed
             showError(trMsg("RENAME_FILE_FAILED", "name", oldBase(), "error", e.msg));
+            removeCreatedFolders();
             return;
         }
         // the editors of the moved files take the new names first, without the edits (an editor has no other way
@@ -321,6 +424,7 @@ class FolderRename : FileRename {
                 folderRenamed(_oldPath, _newPath, moved);
             return;
         }
+        removeCreatedFolders();
         foreach (ed; moved)
             ed.save(movedPath(normalizedFileName(ed.filename), _newPath, _oldPath)); // a failure shows its message
     }
@@ -349,9 +453,45 @@ unittest {
     assert(folderPackageName(gen, [src, gen]) is null);
     assert(innermostSourcePath(buildPath(src, "app", "x.d"), [gen, src]) == src);
 
-    assert(FolderRename.moduleNameOf(buildPath(gen, "proto", "x.d"), "void f();", [src, gen]) == "proto.x");
-    assert(FolderRename.moduleNameOf(buildPath(src, "x.d"), "module other.name;", [src]) == "other.name");
-    assert(FolderRename.moduleNameOf(buildPath(src, "notes.txt"), "", [src]) is null);
+    assert(moduleNameOf(buildPath(gen, "proto", "x.d"), "void f();", [src, gen]) == "proto.x");
+    assert(moduleNameOf(buildPath(src, "x.d"), "module other.name;", [src]) == "other.name");
+    assert(moduleNameOf(buildPath(src, "notes.txt"), "", [src]) is null);
+    // an unreadable file (empty text): its path's name; a package.d's ends with `.package` (see moduleNamesClash)
+    assert(moduleNameOf(buildPath(src, "geom", "shapes.d"), "", [src]) == "geom.shapes");
+    assert(moduleNameOf(buildPath(src, "geom", "package.d"), "", [src]) == "geom.package");
+    assert(moduleNameOf(buildPath(src, "x.d"), "", [gen]) is null);
+    assert(isPackageFile(buildPath(src, "geom", "package.d")) && !isPackageFile(buildPath(src, "package.txt"))
+        && !isPackageFile(buildPath(src, "packages.d")));
+
+    // Move (#328)
+    assert(movableName(buildPath(src, "app", "ui", "frame.d"), false, [src]) == "app.ui.frame");
+    assert(movableName(buildPath(gen, "proto", "x.di"), false, [src, gen]) == "proto.x");
+    assert(movableName(pkg, true, [src]) == "app.ui");
+    foreach (path; [buildPath(src, "notes.txt"), buildPath(pkg, "package.d"), buildPath(src, "my-mod.d"),
+            buildPath(root, "views", "x.d"), buildPath(src, "a.b.d")])
+        assert(movableName(path, false, [src]) is null, path);
+    foreach (path; [src, buildPath(root, "views", "res"), buildPath(src, "my-pkg"), buildPath(src, "a.b")])
+        assert(movableName(path, true, [src]) is null, path);
+    assert(modulePath(src, "geom.shapes", false, ".d") == buildPath(src, "geom", "shapes.d"));
+    assert(modulePath(src, "util", false, ".di") == buildPath(src, "util.di"));
+    assert(modulePath(src, "geom.shapes", true, null) == buildPath(src, "geom", "shapes"));
+}
+
+unittest {
+    // caseMismatch with names in the same case; another case is only found where the file system ignores it
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+    import std.process : thisProcessID;
+    import std.conv : to;
+    string src = buildPath(normalizedFileName(tempDir), "dlangide-case-" ~ thisProcessID.to!string, "source");
+    mkdirRecurse(buildPath(src, "App"));
+    scope (exit)
+        rmdirRecurse(src.dirName);
+    write(buildPath(src, "App", "x.d"), "");
+    assert(caseMismatch(src, buildPath(src, "App", "y.d")) is null);
+    assert(caseMismatch(src, buildPath(src, "App", "x.d")) is null);
+    assert(caseMismatch(src, buildPath(src, "Other", "y.d")) is null);
+    version (Windows)
+        assert(caseMismatch(src, buildPath(src, "app", "y.d")) == buildPath(src, "App"));
     assert(FolderRename.inPackage("app.lib", "app.lib") && FolderRename.inPackage("app.lib.x", "app.lib"));
     assert(!FolderRename.inPackage("app.libs", "app.lib") && !FolderRename.inPackage(null, "app.lib"));
 

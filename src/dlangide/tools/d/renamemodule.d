@@ -66,6 +66,20 @@ bool isModuleName(string name) {
 }
 
 /**
+    True if the modules or packages `a` and `b` can't both exist: the same name, or one is a package of the other
+    (D doesn't allow a module `a` next to a package `a`, #328). With `aIsPackageFile`, `a` is the name of a
+    `package.d` (declared, or its path's with `.package` at the end): the package `a`, so `b` may be inside it.
+*/
+bool moduleNamesClash(string a, string b, bool aIsPackageFile = false) {
+    import std.algorithm : endsWith, startsWith;
+    if (aIsPackageFile && a.endsWith(".package"))
+        a = a[0 .. $ - ".package".length];
+    if (!a.length || !b.length)
+        return false;
+    return a == b || a.startsWith(b ~ ".") || (!aIsPackageFile && b.startsWith(a ~ "."));
+}
+
+/**
     True if `name` can be a file's new name in its folder: not empty, no path separators, not `.` or `..`, none of the
     characters Windows forbids, no control characters, and not a Windows device name (`con.d`).
 */
@@ -271,6 +285,14 @@ unittest {
     }
     assert(isModuleName("a.b.c") && isModuleName("app") && !isModuleName("a..b") && !isModuleName("a.int")
         && !isModuleName("") && !isModuleName("my-mod"));
+    assert(moduleNamesClash("geom.util", "geom.util") && moduleNamesClash("geom", "geom.util")
+        && moduleNamesClash("geom.util.x", "geom.util"));
+    assert(!moduleNamesClash("geom.utils", "geom.util") && !moduleNamesClash("geo", "geom.util")
+        && !moduleNamesClash(null, "geom") && !moduleNamesClash("geom.a", "geom.b"));
+    // a package.d: modules may go into its package, not take its name or contain it
+    assert(!moduleNamesClash("geom", "geom.util", true) && !moduleNamesClash("geom.package", "geom.util", true));
+    assert(moduleNamesClash("geom", "geom", true) && moduleNamesClash("geom.package", "geom", true)
+        && moduleNamesClash("geom.shapes", "geom", true) && !moduleNamesClash("geometry", "geom", true));
     assert(isFileName("util.d") && isFileName("my file.txt") && isFileName("console.d"));
     assert(!isFileName("") && !isFileName("..") && !isFileName("a/b.d") && !isFileName("a\\b.d")
         && !isFileName("a:b") && !isFileName("con.d") && !isFileName("COM1") && !isFileName("a\tb"));

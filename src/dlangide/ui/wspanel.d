@@ -201,7 +201,9 @@ class WorkspacePanel : DockWindow {
         _workspacePopupMenu = workspacePopupMenuItems();
         _projectPopupMenu = projectPopupMenuItems();
         _folderPopupMenu = folderPopupMenuItems();
+        _packagePopupMenu = folderPopupMenuItems(true);
         _filePopupMenu = filePopupMenuItems();
+        _modulePopupMenu = filePopupMenuItems(true);
         return _tree;
     }
 
@@ -237,7 +239,8 @@ class WorkspacePanel : DockWindow {
         return res;
     }
 
-    package static MenuItem folderPopupMenuItems() {
+    /// ditto; `movable`: a package, with Move (#328)
+    package static MenuItem folderPopupMenuItems(bool movable = false) {
         MenuItem res = new MenuItem();
         res.add(ACTION_FILE_NEW_SOURCE_FILE, 
                 ACTION_FILE_NEW_DIRECTORY,
@@ -247,10 +250,13 @@ class WorkspacePanel : DockWindow {
                 //ACTION_PROJECT_FOLDER_REMOVE_ITEM,
                 ACTION_PROJECT_FOLDER_RENAME_ITEM // a package's modules follow (#289)
                 );
+        if (movable)
+            res.add(ACTION_PROJECT_FOLDER_MOVE_ITEM);
         return res;
     }
 
-    package static MenuItem filePopupMenuItems() {
+    /// ditto; `movable`: a D module, with Move (#328)
+    package static MenuItem filePopupMenuItems(bool movable = false) {
         MenuItem res = new MenuItem();
         res.add(ACTION_FILE_NEW_SOURCE_FILE, 
                 ACTION_PROJECT_FOLDER_REFRESH,
@@ -259,13 +265,17 @@ class WorkspacePanel : DockWindow {
                 ACTION_PROJECT_FOLDER_REMOVE_ITEM,
                 ACTION_PROJECT_FOLDER_RENAME_ITEM // a module's declaration and imports follow (#761)
                 );
+        if (movable)
+            res.add(ACTION_PROJECT_FOLDER_MOVE_ITEM);
         return res;
     }
 
     protected MenuItem _workspacePopupMenu;
     protected MenuItem _projectPopupMenu;
     protected MenuItem _folderPopupMenu;
+    protected MenuItem _packagePopupMenu;
     protected MenuItem _filePopupMenu;
+    protected MenuItem _modulePopupMenu;
     // the item of the context menu or of a key action, by id: the tree can be rebuilt meanwhile (#486)
     protected string _popupMenuSelectedItemId;
     protected void onPopupMenuItem(MenuItem item) {
@@ -281,9 +291,9 @@ class WorkspacePanel : DockWindow {
         if (library || selectedItem.intParam == ProjectItemType.LibraryGroup) {
             menu = null; // library files and folders are read-only (#279)
         } else if (selectedItem.intParam == ProjectItemType.SourceFolder) {
-            menu = _folderPopupMenu;
+            menu = movableItemName(projectItem) ? _packagePopupMenu : _folderPopupMenu;
         } else if (selectedItem.intParam == ProjectItemType.SourceFile) {
-            menu = _filePopupMenu;
+            menu = movableItemName(projectItem) ? _modulePopupMenu : _filePopupMenu;
         } else if (selectedItem.intParam == ProjectItemType.Project) {
             menu = _projectPopupMenu;
         } else if (selectedItem.intParam == ProjectItemType.Workspace) {
@@ -303,6 +313,22 @@ class WorkspacePanel : DockWindow {
             return menu;
         }
         return null;
+    }
+
+    /// the full name of a D module or package Move starts from (#328), or null if it can't be moved
+    static string movableItemName(ProjectItem item) {
+        import dlangide.tools.d.dcdreferences : normalizedFileName;
+        import dlangide.ui.renamefolder : movableName;
+        if (!item || !item.project || item.readOnly || (!cast(ProjectFolder)item && !cast(ProjectSourceFile)item))
+            return null;
+        // the innermost source folder of all the workspace's projects: another project's may be nested in this one's
+        string[] sourcePaths;
+        if (item.project.workspace)
+            foreach (p; item.project.workspace.projects)
+                sourcePaths ~= p.sourcePaths;
+        else
+            sourcePaths = item.project.sourcePaths.dup;
+        return movableName(normalizedFileName(item.filename), cast(ProjectFolder)item !is null, sourcePaths);
     }
 
     @property Workspace workspace() {
