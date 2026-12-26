@@ -1512,9 +1512,6 @@ struct StringAppender {
                     case '\\':
                         buf[dst++] = ch;
                         break;
-                    case '0':
-                        buf[dst++] = '\0';
-                        break;
                     case 'a':
                         buf[dst++] = '\a';
                         break;
@@ -1817,25 +1814,124 @@ class Tokenizer
         return _sharedCommentToken;
     }
     
+    /// x"0a 1B": the text of the token is the text between the quotes
     protected Token processHexString() {
-        _pos++;
-        // TODO:
-        return null;
+        startQuotedString();
+        appendStringUntil('"');
+        return processStringSuffix();
     }
-    
+
+    /// q"(nested (delimiters))", q"/any character/" or q"ID<newline>lines<newline>ID"
     protected Token processDelimitedString() {
+        startQuotedString();
+        dchar open = _pos < _len ? _lineText[_pos] : 0;
+        if (open == '_' || isIdentStartChar(open))
+            return processIdentifierDelimitedString();
+        if (open == 0 || open == ' ' || open == '\t' || open == '"')
+            return delimitedStringError("Invalid delimiter of a delimited string");
         _pos++;
-        // TODO:
-        return null;
+        bool closed;
+        switch (open) {
+            case '(':
+                closed = appendStringUntil(')', open);
+                break;
+            case '[':
+                closed = appendStringUntil(']', open);
+                break;
+            case '{':
+                closed = appendStringUntil('}', open);
+                break;
+            case '<':
+                closed = appendStringUntil('>', open);
+                break;
+            default:
+                closed = appendStringUntil(open);
+                break;
+        }
+        if (closed) {
+            if (_pos >= _len || _lineText[_pos] != '"')
+                return delimitedStringError("No closing quote after the delimiter of a delimited string");
+            _pos++;
+        }
+        return processStringSuffix();
     }
-    
-    // r"string"   or    `string`
-    protected Token processWysiwygString(dchar ch) {
+
+    /// q"ID<newline>lines<newline>ID": _pos is at the identifier
+    private Token processIdentifierDelimitedString() {
+        immutable int start = _pos;
+        while (_pos < _len && isIdentMiddleChar(_lineText[_pos]))
+            _pos++;
+        dstring id = _lineText[start .. _pos].idup;
+        for (int i = _pos; i < _len; i++)
+            if (_lineText[i] != ' ' && _lineText[i] != '\t')
+                return delimitedStringError("No end of line after the identifier of a delimited string");
+        // an unterminated string goes up to the end of the file
+        while (nextLine()) {
+            if (_len > id.length && _lineText[0 .. id.length] == id && _lineText[id.length] == '"') {
+                _pos = cast(int)id.length + 1;
+                break;
+            }
+            _stringLiteralAppender.append(_lineText[0 .. _len]);
+            _stringLiteralAppender.appendEol();
+        }
+        return processStringSuffix();
+    }
+
+    /// the error token of a wrong delimited string: up to its closing quote on the line, which doesn't start a string
+    private Token delimitedStringError(string msg) {
+        while (_pos < _len && _lineText[_pos] != '"')
+            _pos++;
+        if (_pos < _len)
+            _pos++;
+        return parserError(msg, _sharedStringLiteralToken);
+    }
+
+    /// starts a string token; _pos is at the quote after the letter
+    private void startQuotedString() {
+        _sharedStringLiteralToken.setPos(_startLine, _startPos);
+        _stringLiteralAppender.reset();
         _pos++;
-        // TODO:
-        return null;
     }
-    
+
+    /// appends the text up to the closing delimiter, and moves after it; a delimiter with an opening one can be nested.
+    /// Returns false if the file ends before it
+    private bool appendStringUntil(dchar close, dchar open = 0) {
+        int level = 1;
+        for (;;) {
+            for (int i = _pos; i < _len; i++) {
+                if (_lineText[i] == close) {
+                    if (--level == 0) {
+                        _stringLiteralAppender.append(_lineText[_pos .. i]);
+                        _pos = i + 1;
+                        return true;
+                    }
+                } else if (open && _lineText[i] == open) {
+                    level++;
+                }
+            }
+            _stringLiteralAppender.append(_lineText[_pos .. _len]);
+            _stringLiteralAppender.appendEol();
+            if (!nextLine())
+                return false;
+        }
+    }
+
+    /// after the closing quote: the type suffix (c, w, d); sets the text of the token
+    private Token processStringSuffix() {
+        dchar type = 0;
+        if (_pos < _len) {
+            dchar ch = _lineText[_pos];
+            if (ch == 'c' || ch == 'w' || ch == 'd') {
+                type = ch;
+                _pos++;
+            }
+            if (_pos < _len && isIdentMiddleChar(_lineText[_pos]))
+                return parserError("Unexpected character after string literal", _sharedStringLiteralToken);
+        }
+        _sharedStringLiteralToken.setText(_stringLiteralAppender.get(), type);
+        return _sharedStringLiteralToken;
+    }
+
     protected Token processIdent(dchar firstChar) {
         _sharedIdentToken.setPos(_startLine, _startPos);
         _identAppender.reset();
@@ -2595,29 +2691,20 @@ class Tokenizer
         dchar ch2 = _lineText[_pos++];
         dchar type = 0;
         if (ch == '\\') {
-            // process escaped character - store it in ch
-            // TODO: support all escape sequences
-            switch(ch2) {
-                case 'r':
-                    ch = '\r';
-                    break;
-                case 'n':
-                    ch = '\n';
-                    break;
-                case 't':
-                    ch = '\t';
-                    break;
-                case '\\':
-                    ch = '\\';
-                    break;
-                default:
-                    ch = ch2;
-                    break;
-            }
-            // here must be closing '
-            if (_pos + 1 > _len)
+            // the escape sequence goes up to the closing quote
+            int end = _pos;
+            while (end < _len && _lineText[end] != '\'')
+                end++;
+            _stringLiteralAppender.reset();
+            _stringLiteralAppender.append(_lineText[_pos - 2 .. end]);
+            if (end >= _len || _stringLiteralAppender.processEscapeSequences() || _stringLiteralAppender.len != 1) {
+                if (_pos < _len)
+                    _pos++; // the first character after the escape letter is in the error token, also a bracket
                 return parserError("Invalid character literal", _sharedCharacterLiteralToken);
-            ch2 = _lineText[_pos++];
+            }
+            ch = _stringLiteralAppender.get()[0];
+            ch2 = '\'';
+            _pos = end + 1;
         }
         if (ch2 != '\'')
             return parserError("Invalid character literal", _sharedCharacterLiteralToken);
@@ -2626,7 +2713,7 @@ class Tokenizer
             if (t == 'd' || t == 'w' || t == 'c') {
                 type = t;
                 _pos++;
-            } else if (isIdentMiddleChar(ch)) {
+            } else if (isIdentMiddleChar(t)) {
                 return parserError("Unexpected character after character literal", _sharedCharacterLiteralToken);
             }
         }
@@ -2643,14 +2730,13 @@ class Tokenizer
             _pos++;
             delimiter = '\"';
         }
-        dchar type = 0;
         for (;;) {
             int i = _pos;
             int endPos = int.max;
             bool lastBackSlash = false;
             for(; i < _len; i++) {
                 dchar ch = _lineText[i];
-                if (ch == '\\') {
+                if (ch == '\\' && !wysiwyg) {
                     if (lastBackSlash)
                         lastBackSlash = false;
                     else
@@ -2677,33 +2763,9 @@ class Tokenizer
                 break;
             }
         }
-        dchar t = 0;
-        if (_pos < _len) {
-            dchar ch = _lineText[_pos];
-            if (ch == 'c' || ch == 'w' || ch == 'd') {
-                t = ch;
-                _pos++;
-                if (_pos < _len) {
-                    ch = _lineText[_pos];
-                    if (isIdentMiddleChar(ch))
-                        return parserError("Unexpected character after string literal", _sharedStringLiteralToken);
-                }
-            } else if (isIdentMiddleChar(ch))
-                return parserError("Unexpected character after string literal", _sharedStringLiteralToken);
-        }
-        if (t != 0) {
-            if (type != 0 && t != type)
-                return parserError("Cannot concatenate strings of different type", _sharedStringLiteralToken);
-            type = t;
-        }
-        if (wysiwyg) {
-            // no escape processing
-            _sharedStringLiteralToken.setText(_stringLiteralAppender.get(), type);
-            return _sharedStringLiteralToken;
-        }
-        _stringLiteralAppender.processEscapeSequences();
-        _sharedStringLiteralToken.setText(_stringLiteralAppender.get(), type);
-        return _sharedStringLiteralToken;
+        if (!wysiwyg)
+            _stringLiteralAppender.processEscapeSequences();
+        return processStringSuffix();
     }
 
     protected SysTime buildTime;
@@ -3465,3 +3527,67 @@ TEST"
 
 }
 
+/// delimited, hex and WYSIWYG strings, and character literals before other characters (#787)
+unittest {
+    static string tokens(string code) {
+        import std.array : replace;
+        auto tokenizer = new Tokenizer(code, "test.d");
+        tokenizer.errorTolerant = true;
+        string res;
+        foreach (token; tokenizer.allTokens) {
+            if (token.type == TokenType.WHITESPACE)
+                continue;
+            res ~= token.type == TokenType.STRING ? "S<" ~ toUTF8(token.text).replace("\n", "|") ~ ">"
+                    ~ (token.literalType ? toUTF8([token.literalType]) : "")
+                : token.type == TokenType.CHARACTER ? "C<" ~ toUTF8(token.text) ~ ">"
+                : token.type == TokenType.INVALID ? "E"
+                : token.type == TokenType.IDENTIFIER ? toUTF8(token.text) : ".";
+        }
+        return res;
+    }
+    void check(string code, string expected, uint line = __LINE__) {
+        string found = tokens(code);
+        assert(found == expected, to!string(line) ~ ": " ~ code ~ " -> " ~ found);
+    }
+    check(`q"(a (b) c)" x`, `S<a (b) c>x`);
+    check(`q"[a]"d;`, `S<a>d.`);
+    check(`q"{a "b" {}}"~q"<a<>b>"`, `S<a "b" {}>.S<a<>b>`);
+    check(`q"/a (\/";`, `S<a (\>.`);
+    check("q\"(a\n(b\n))\";x", `S<a|(b|)>.x`);
+    check("q\"EOS\nab \"c\"\n EOS\"\nEOSx\"\nEOS\";x", `S<ab "c"| EOS"|EOSx"|>.x`);
+    check("q\"_a1  \n_a1\"w x", `S<>wx`);
+    check(`x"0a 1B"c;x`, `S<0a 1B>c.x`);
+    check("x\"0a\n1B\";", `S<0a|1B>.`);
+    check(`x + q`, `x.q`);
+    // incomplete or wrong
+    check(`q"(a)b" x`, `Ex`);
+    check(`q"EOS a`, `E`);
+    check(`q"EOS a b" x`, `Ex`);
+    check(`q"(a) b" x`, `Ex`);
+    check(`q" foo" x`, `Ex`);
+    check(`q"" x`, `Ex`);
+    check(`q"`, `E`);
+    check("q\"(a\nb", `S<a|b|>`);
+    check("q\"EOS\nb", `S<b|>`);
+    check(`x"0a`, `S<0a|>`);
+    check(`x"0a"b;`, `E`);
+    // no escapes in WYSIWYG strings
+    check("`\\`;x", `S<\>.x`);
+    check(`r"\";x`, `S<\>.x`);
+    check(`"\"";x`, `S<">.x`);
+    // character literals
+    check(`f('a')`, `f.C<a>.`);
+    check(`'a';'\'','1'..'b'c`, `C<a>.C<'>.C<1>.C<b>`);
+    check(`'a'b `, `E`);
+    check(`'\n')`, "C<\n>.");
+    check(`'\\')`, `C<\>.`);
+    check(`'\x41','\u0042','\U00000043'`, `C<A>.C<B>.C<C>`);
+    check(`'\0','\101','\012'`, "C<\0>.C<A>.C<\n>");
+    check(`'\&amp;')`, `C<&>.`);
+    check(`"\0121"`, `S<|1>`);
+    check(`'\x4')`, `E.`);
+    check(`'\xzz')`, `E.`);
+    check(`'\ab')`, `E.`);
+    check(`'\n) x`, `Ex`);
+    check(`'\`, `E`);
+}
