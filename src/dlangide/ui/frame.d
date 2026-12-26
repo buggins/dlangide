@@ -1252,9 +1252,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /**
         The D files of the workspace's projects and the import paths of all projects, each once (for Find References
-        and Open Type); `ed`'s import paths and file first, if given
+        and Open Type); `ed`'s import paths and file first, if given; with `projects`, only of these projects
     */
-    protected void workspaceSourceFiles(DSourceEdit ed, out string[] files, out string[] importPaths) {
+    protected void workspaceSourceFiles(DSourceEdit ed, out string[] files, out string[] importPaths,
+            Project[] projects = null) {
         import dlangide.tools.d.dcdreferences : normalizedFileName, fileKey;
         bool[string] seenFiles;
         bool[string] seenPaths;
@@ -1288,7 +1289,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             addFile(ed.filename);
         }
         if (currentWorkspace) {
-            foreach (project; currentWorkspace.projects) {
+            foreach (project; projects.length ? projects : currentWorkspace.projects) {
                 addPaths(project.importPaths(settings));
                 addSourceFiles(project.items);
             }
@@ -2625,17 +2626,20 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /**
         Runs `start` (a rename or move of the file or folder `oldPath`, which reads and writes the files on disk) at
-        once, or, if D files or the item's files have unsaved changes, after asking to save them all and saving
+        once, or, if D files, project files or the item's files have unsaved changes, after asking to save them all and saving
         them; `title` is the question's title.
     */
     protected void afterSavingForRename(string title, string oldPath, void delegate() start) {
         import dlangide.tools.d.dcdreferences : normalizedFileName;
         import dlangide.ui.renamefolder : isInFolder;
-        // an editor with unsaved changes of the file, or of a file in the folder
+        // an editor with unsaved changes of the file, of a file in the folder, or of a project file (the projects'
+        // links are read from them, #778)
         bool ownUnsaved() {
+            import std.algorithm : among;
             foreach (ed; allOpenedEditors())
                 if (ed.content.modified && ed.filename.length
-                        && isInFolder(normalizedFileName(ed.filename), normalizedFileName(oldPath)))
+                        && (ed.filename.baseName.among("dub.json", "dub.sdl", "package.json", "dub.selections.json")
+                        || isInFolder(normalizedFileName(ed.filename), normalizedFileName(oldPath))))
                     return true;
             return false;
         }
@@ -2725,6 +2729,23 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             });
     }
 
+    /// for a rename in `project` (#778): the D files of the workspace's projects that can be compiled together with it,
+    /// and those of the other projects
+    protected void renameSourceFiles(Project project, out string[] files, out string[] otherFiles) {
+        import std.algorithm : filter;
+        import std.array : array;
+        import dlangide.tools.d.dcdreferences : fileKey;
+        import dlangide.ui.renamescope : projectsRelatedTo;
+        string[] unused;
+        workspaceSourceFiles(null, files, unused, projectsRelatedTo(project, currentWorkspace.projects));
+        bool[string] taken;
+        foreach (f; files)
+            taken[fileKey(f)] = true;
+        string[] all;
+        workspaceSourceFiles(null, all, unused);
+        otherFiles = all.filter!(f => fileKey(f) !in taken).array;
+    }
+
     /// renames `srcfile` to `newPath` (see renameProjectItem): the D files of the workspace's projects are scanned
     /// for the imports of its module; with `movedName`, moves the module (see moveProjectItem, #328)
     protected void startFileRename(ProjectSourceFile srcfile, string newPath, string movedName = null,
@@ -2732,9 +2753,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         import dlangide.ui.renamefile : FileRename;
         Project project = srcfile.project;
         string[] files;
-        string[] unused;
-        workspaceSourceFiles(null, files, unused);
+        string[] otherFiles;
+        renameSourceFiles(project, files, otherFiles);
         auto rename = new FileRename(window, srcfile.filename, newPath);
+        rename.otherFiles = otherFiles;
         if (movedName.length)
             rename.moveAs(movedName, sourcePath, allWorkspaceSourcePaths());
         rename.editorOf = delegate(string fileName) { return editorOfFile(fileName); };
@@ -2772,8 +2794,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         import dlangide.ui.renamefolder : FolderRename, isInFolder, movedPath;
         Project project = folder.project;
         string[] files;
-        string[] unused;
-        workspaceSourceFiles(null, files, unused);
+        string[] otherFiles;
+        renameSourceFiles(project, files, otherFiles);
         string[] allSourcePaths;
         string[] projectFiles;
         foreach (p; currentWorkspace.projects) {
@@ -2781,6 +2803,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             projectFiles ~= p.filename;
         }
         auto rename = new FolderRename(window, folder.filename, newPath);
+        rename.otherFiles = otherFiles;
         if (movedName.length)
             rename.moveAs(movedName, sourcePath, allSourcePaths);
         rename.editorOf = delegate(string fileName) { return editorOfFile(fileName); };
