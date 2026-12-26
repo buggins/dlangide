@@ -417,7 +417,8 @@ class SimpleDSyntaxSupport : SyntaxSupport {
         TokenWithRange startToken = getPositionToken(range.start);
         TokenWithRange endToken = getPositionToken(range.end);
         //Log.d("canToggleBlockComment: startToken=", startToken, " endToken=", endToken);
-        if (startToken.token && endToken.token && startToken.range == endToken.range && startToken.token.isMultilineComment) {
+        if (startToken.token && endToken.token && startToken.range == endToken.range && startToken.token.isMultilineComment
+                && startToken.token.isClosedComment) {
             //Log.d("canToggleBlockComment: can uncomment");
             return true;
         }
@@ -442,7 +443,8 @@ class SimpleDSyntaxSupport : SyntaxSupport {
     override void toggleBlockComment(TextRange srcrange, Object source) {
         TokenWithRange startToken = getPositionToken(srcrange.start);
         TokenWithRange endToken = getPositionToken(srcrange.end);
-        if (startToken.token && endToken.token && startToken.range == endToken.range && startToken.token.isMultilineComment) {
+        if (startToken.token && endToken.token && startToken.range == endToken.range && startToken.token.isMultilineComment
+                && startToken.token.isClosedComment) {
             TextRange range = startToken.range;
             dstring[] dsttext;
             for (int i = range.start.line; i <= range.end.line; i++) {
@@ -793,4 +795,55 @@ unittest {
         assert(content.tokenProp(TextPosition(last, 0)) == TokenCategory.Keyword);
         assert(tokenCategory(content.tokenProp(TextPosition(last, 5))) == TokenCategory.Op);
     }
+}
+
+/// The last character of a text without a newline at its end is highlighted, and its bracket is matched (#789)
+unittest {
+    import dlangui.core.editable : EditableContent, TextPosition;
+    auto content = new EditableContent(true);
+    scope (exit)
+        destroy(content);
+    auto syntax = new SimpleDSyntaxSupport("test.d");
+    content.syntaxSupport = syntax;
+    foreach (s; ["void f() {}"d, "void f()\n{\n}"d, "enum a = 1; // {\nvoid f() {   }"d]) {
+        content.text = s;
+        int line = content.length - 1;
+        auto last = TextPosition(line, cast(int)content.line(line).length - 1);
+        assert(tokenCategory(content.tokenProp(last)) == TokenCategory.Op);
+        auto open = syntax.findPairedBracket(last);
+        assert(open != last && content[open] == '{');
+    }
+    content.text = "a = \"b\nc d"d;
+    assert(tokenCategory(content.tokenProp(TextPosition(1, 2))) == TokenCategory.String);
+}
+
+/// At the end of a text without a newline: a wrong character is an error alone, a block comment is toggled if it is
+/// finished (#789)
+unittest {
+    import dlangui.core.editable : EditableContent, TextPosition, TextRange;
+    auto content = new EditableContent(true);
+    scope (exit)
+        destroy(content);
+    auto syntax = new SimpleDSyntaxSupport("test.d");
+    content.syntaxSupport = syntax;
+    content.text = "f(); \\"d;
+    assert(tokenCategory(content.tokenProp(TextPosition(0, 1))) == TokenCategory.Op);
+    assert(tokenCategory(content.tokenProp(TextPosition(0, 5))) == TokenCategory.Error);
+    string toggled(dstring text, int line, int pos) {
+        import std.utf : toUTF8;
+        content.text = text;
+        auto range = TextRange(TextPosition(line, pos), TextPosition(line, pos));
+        bool can = syntax.canToggleBlockComment(range);
+        syntax.toggleBlockComment(range, null);
+        assert(can == (content.text != text));
+        return toUTF8(content.text);
+    }
+    assert(toggled("a; /* x */"d, 0, 6) == "a;  x ");
+    assert(toggled("a; /* x */\n"d, 0, 6) == "a;  x \n");
+    assert(toggled("a; /*x\ny*/"d, 1, 1) == "a; x\ny");
+    assert(toggled("/* foo"d, 0, 4) == "/* foo");
+    assert(toggled("/*/"d, 0, 1) == "/*/");
+    assert(toggled("/* foo +/"d, 0, 4) == "/* foo +/");
+    assert(toggled("/+ a /+ b +/"d, 0, 4) == "/+ a /+ b +/");
+    assert(toggled("/* foo\n"d, 0, 4) == "/* foo\n");
 }
