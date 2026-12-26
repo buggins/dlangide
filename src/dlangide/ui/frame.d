@@ -17,6 +17,7 @@ import dlangui.dialogs.settingsdialog;
 import dlangui.core.stdaction;
 import dlangui.core.files;
 
+import dlangide.ui.errorspanel;
 import dlangide.ui.commands;
 import dlangide.ui.disassemblyview;
 import dlangide.ui.memoryview;
@@ -214,11 +215,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _statusLine.setStatusText(status == ExecutionStatus.Error ? ""d : trMsg("MSG_STATUS_STOPPED"));
     }
 
+    /// opens the first error of the failed build (the first warning if it has no error with a position)
     protected void handleBuildError(int result, Project project) {
-        ErrorPosition err = _logPanel.firstError;
-        if (err) {
-            onCompilerLogIssueClick(err.projectname, err.filename, err.line, err.pos);
-        }
+        _currentBuildIssue = null;
+        goToBuildIssue(true);
     }
 
     protected void buildAndDebugProject(Project project) {
@@ -642,6 +642,11 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     editor.bookmarkListChanged = this; //onBookmarkListChanged
                     editor.setBookmarkList(currentWorkspace.getFileBookmarks(filename, file));
                 }
+                editor.setBuildIssues(buildIssuesOfFile(filename)); // (#27)
+                editor.buildIssueLinesChanged = delegate() {
+                    if (ErrorsWidget panel = cast(ErrorsWidget)_logPanel.getTabs.tabBody(ErrorsWidget.ID))
+                        panel.updatePositions();
+                };
                 applySettings(editor, settings);
                 if (file ? file.readOnly : isStandardLibraryFile(filename)) {
                     // a file of a DUB package or of the standard library (#279)
@@ -1700,7 +1705,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 return true;
             case IDEActions.WindowShowWorkspaceExplorer:
             case IDEActions.WindowShowBreakpoints:
+            case IDEActions.WindowShowErrors:
                 a.state = currentWorkspace !is null ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
+                return true;
+            case IDEActions.GotoNextError:
+            case IDEActions.GotoPrevError:
+                a.state = _buildIssues.length ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
                 return true;
             case IDEActions.FileExit:
             case IDEActions.FileOpen:
@@ -1992,6 +2002,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                                 return; // the error is shown; the tab keeps the old file
                             if (oldfilename == filename)
                                 return;
+                            dropBuildIssues(filename); // of the file that was replaced (#27)
                             editorFileChanged(ed, filename);
                             _settings.setRecentPath(dlg.path, "FILE_OPEN_PATH");
                         }
@@ -2115,6 +2126,13 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     return true;
                 case IDEActions.WindowShowBreakpoints:
                     showBreakpoints();
+                    return true;
+                case IDEActions.WindowShowErrors:
+                    showErrors();
+                    return true;
+                case IDEActions.GotoNextError:
+                case IDEActions.GotoPrevError:
+                    goToBuildIssue(a.id == IDEActions.GotoNextError);
                     return true;
                 case IDEActions.ViewToggleWhitespaceMarks:
                     _settings.showWhiteSpaceMarks = !_settings.showWhiteSpaceMarks;
@@ -2554,6 +2572,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             ed.editorTool = new DefaultEditorTool(this);
         updateTreeGraph();
         ed.projectSourceFile = _wsPanel.findSourceFileItem(filename, false); // null if it is in no project
+        ed.setBuildIssues(buildIssuesOfFile(filename)); // (#27)
         if (ed is currentEditor)
             updateOutline(); // the outline of the new file name, or none for another extension (#266)
     }
@@ -2725,6 +2744,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             Breakpoint[] breakpoints = currentWorkspace.getFileBreakpoints(oldPath, oldItem);
             EditorBookmark[] bookmarks = currentWorkspace.getFileBookmarks(oldPath, oldItem);
             project.refresh();
+            buildIssuesMoved(oldPath, renamedPath); // (#27)
             if (ed)
                 editorFileChanged(ed, renamedPath); // also updates the tree
             else
@@ -2795,6 +2815,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             foreach (p; currentWorkspace.projects)
                 if (p is project || p.sourcePaths.canFind!(sp => isInFolder(oldDir, normalizedFileName(sp))))
                     p.refresh();
+            buildIssuesMoved(oldDir, newDir); // (#27)
             foreach (ed; editors)
                 editorFileChanged(ed, movedPath(normalizedFileName(ed.id), oldDir, newDir));
             updateTreeGraph();
@@ -2845,8 +2866,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     } catch (Exception e) {
                         Log.e("Cannot remove file");
                     }
-                    if (removed)
+                    if (removed) {
                         dropFileMarks(srcfile.filename, srcfile);
+                        dropBuildIssues(srcfile.filename);
+                    }
                     project.refresh();
                     updateTreeGraph();
                 }
@@ -3367,6 +3390,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _closedFiles = ws ? ws.closedFiles : null; // File > Recently closed files of this workspace (#331)
         updateClosedFilesMenu();
         updateBreakpointsPanel();
+        setBuildIssues(null); // (#27)
         requestActionsUpdate();
         // Open main file for project
         if (ws && ws.startupProject && ws.startupProject.mainSourceFile 
@@ -3439,7 +3463,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     if (!result) {
                         // success: update workspace
                         refreshProject(project);
-                    } else {
+                    } else if (buildOp != BuildOperation.Upgrade) { // (its log has no compiler messages)
                         handleBuildError(result, project);
                     }
                 };
@@ -3458,7 +3482,6 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 if (!canWrite(exeFile)) {
                     _logPanel.clear();
                     _logPanel.logLine(trMsg("MSG_EXECUTABLE_IN_USE"));
-                    handleBuildError(-5, project);
                     return;
                 }
             }
@@ -3468,10 +3491,13 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         if (buildOp == BuildOperation.Build || buildOp == BuildOperation.Rebuild || buildOp == BuildOperation.Run
                 || buildOp == BuildOperation.Clean) {
             _wsPanel.replaceFileMarks(FileMark.Error | FileMark.Warning, null);
+            setBuildIssues(null); // the Errors tab and the editors' marks (#27)
+            foreach (ed; allOpenedEditors())
+                ed.buildStarted();
             if (buildOp != BuildOperation.Clean) {
                 BuildResultListener resultListener = listener;
                 listener = delegate(int result) {
-                    updateBuildIssueMarks();
+                    updateBuildIssues(result);
                     if (resultListener)
                         resultListener(result);
                 };
@@ -3486,12 +3512,156 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         setBackgroundOperation(op);
     }
     
-    /// set error / warning marks of files in the Workspace Explorer from the compiler log
+    /// a build ended with the exit code `result`: shows the messages of the compiler log in the Workspace Explorer
+    /// (marks of files), the Errors tab and the editors (#27); the tab is selected if the build failed with errors
+    protected void updateBuildIssues(int result) {
+        BuildIssue[] issues = _logPanel.compilerLogIssues();
+        findBuildIssueFiles(issues);
+        setBuildIssues(groupIssuesByFile(issues), result == 0);
+        updateBuildIssueMarks();
+        if (!_buildIssues.length)
+            return;
+        errorsPanel();
+        if (result && _buildIssues.countIssues(BuildIssueKind.error))
+            _logPanel.getTabs.selectTab(ErrorsWidget.ID);
+    }
+
+    /// a file name in a message can be relative to another folder than the project's (e.g. set with #line in generated
+    /// code): if there is no such file, it is looked up in the workspace, by whole path parts ("app.d" isn't "myapp.d")
+    protected void findBuildIssueFiles(BuildIssue[] issues) {
+        import std.file : exists;
+        import std.path : buildNormalizedPath, dirSeparator;
+        import dlangide.tools.d.dcdreferences : normalizedFileName;
+        string[string] found; // by the name in the message
+        foreach (issue; issues) {
+            if (issue.printedName !in found) {
+                string filename = issue.filename;
+                if (!exists(filename) && !isAbsolute(issue.printedName))
+                    if (ProjectSourceFile file = _wsPanel.findSourceFileItem(
+                            dirSeparator ~ buildNormalizedPath(issue.printedName), false))
+                        filename = normalizedFileName(file.filename);
+                found[issue.printedName] = filename;
+            }
+            issue.filename = found[issue.printedName];
+        }
+    }
+
+    /// sets the error / warning marks of files in the Workspace Explorer from the last build's messages
     protected void updateBuildIssueMarks() {
         uint[string] marks;
-        foreach (issue; _logPanel.compilerLogIssues())
-            marks[issue.filename] = marks.get(issue.filename, 0) | (issue.error ? FileMark.Error : FileMark.Warning);
+        foreach (issue; _buildIssues)
+            marks[issue.filename] = marks.get(issue.filename, 0) | (issue.isError ? FileMark.Error : FileMark.Warning);
         _wsPanel.replaceFileMarks(FileMark.Error | FileMark.Warning, marks);
+    }
+
+    /// the messages of the last build, in the order of the Errors tab (#27)
+    protected BuildIssue[] _buildIssues;
+    /// true if they are those of a successful build
+    protected bool _buildSucceeded;
+    /// the one opened last: Next/Previous Error go on from it
+    protected BuildIssue _currentBuildIssue;
+
+    /// replaces the last build's messages: in the Errors tab, if it is open, and the editors' marks (#27); `succeeded`:
+    /// they are those of a successful build
+    protected void setBuildIssues(BuildIssue[] issues, bool succeeded = false) {
+        _buildIssues = issues;
+        _buildSucceeded = succeeded;
+        _currentBuildIssue = null;
+        foreach (ed; allOpenedEditors())
+            ed.setBuildIssues(buildIssuesOfFile(ed.filename));
+        // after the editors: files changed since the build started have other lines
+        if (ErrorsWidget panel = cast(ErrorsWidget)_logPanel.getTabs.tabBody(ErrorsWidget.ID))
+            panel.setIssues(issues, succeeded);
+        requestActionsUpdate(); // Next/Previous Error
+    }
+
+    /// the file or folder `oldPath` was renamed to `newPath` (normalized names): the messages of its files follow (#27);
+    /// the editors' marks: see editorFileChanged
+    protected void buildIssuesMoved(string oldPath, string newPath) {
+        import dlangide.ui.renamefolder : isInFolder, movedPath;
+        bool changed;
+        foreach (issue; _buildIssues) {
+            if (!isInFolder(issue.filename, oldPath))
+                continue;
+            issue.filename = movedPath(issue.filename, oldPath, newPath);
+            changed = true;
+        }
+        if (changed)
+            buildIssuesChanged();
+    }
+
+    /// the file `filename` was deleted, or replaced by another one: the last build's messages in it go too (#27)
+    protected void dropBuildIssues(string filename) {
+        import std.algorithm : canFind, filter;
+        import std.array : array;
+        BuildIssue[] dropped = buildIssuesOfFile(filename);
+        if (!dropped.length)
+            return;
+        _buildIssues = _buildIssues.filter!(i => !dropped.canFind!((a, b) => a is b)(i)).array;
+        if (_currentBuildIssue && dropped.canFind!((a, b) => a is b)(_currentBuildIssue))
+            _currentBuildIssue = null;
+        buildIssuesChanged();
+        requestActionsUpdate(); // Next/Previous Error
+    }
+
+    /// files of the messages were renamed or deleted: shows them in the Workspace Explorer and the Errors tab, if it is
+    /// open
+    protected void buildIssuesChanged() {
+        updateBuildIssueMarks();
+        if (ErrorsWidget panel = cast(ErrorsWidget)_logPanel.getTabs.tabBody(ErrorsWidget.ID)) {
+            panel.setIssues(_buildIssues, _buildSucceeded);
+            if (_currentBuildIssue)
+                panel.selectIssue(_currentBuildIssue);
+        }
+    }
+
+    /// the last build's messages in the file `filename`
+    protected BuildIssue[] buildIssuesOfFile(string filename) {
+        import dlangide.tools.d.dcdreferences : fileKey, normalizedFileName;
+        import std.algorithm : filter;
+        import std.array : array;
+        if (!filename.length || !_buildIssues.length)
+            return null;
+        string key = fileKey(normalizedFileName(filename));
+        return _buildIssues.filter!(i => fileKey(i.filename) == key).array;
+    }
+
+    /// the Errors tab, created if it isn't open (#27)
+    protected ErrorsWidget errorsPanel() {
+        TabWidget tabs = _logPanel.getTabs;
+        ErrorsWidget panel = cast(ErrorsWidget)tabs.tabBody(ErrorsWidget.ID);
+        if (!panel) {
+            panel = new ErrorsWidget();
+            panel.openIssue = &openBuildIssue;
+            tabs.addTab(panel, UIString.fromId("OUTPUT_TAB_ERRORS"c), null, true);
+            panel.setIssues(_buildIssues, _buildSucceeded);
+        }
+        return panel;
+    }
+
+    /// View > Errors (#27)
+    void showErrors() {
+        _logPanel.ensureLogVisible();
+        ErrorsWidget panel = errorsPanel();
+        _logPanel.getTabs.selectTab(ErrorsWidget.ID);
+        panel.setFocus();
+    }
+
+    /// opens the file at `issue`, at the line its text is at now (#27)
+    protected void openBuildIssue(BuildIssue issue) {
+        _currentBuildIssue = issue;
+        DSourceEdit ed = editorOfFile(issue.filename);
+        openReference(issue.filename, ed ? ed.buildIssueLine(issue) : issue.line, issue.column);
+    }
+
+    /// Next Error (`forward`) or Previous Error: opens it and selects its row in the Errors tab, if it is open (#27)
+    protected void goToBuildIssue(bool forward) {
+        BuildIssue issue = adjacentIssue(_buildIssues, _currentBuildIssue, forward);
+        if (!issue)
+            return;
+        if (ErrorsWidget panel = cast(ErrorsWidget)_logPanel.getTabs.tabBody(ErrorsWidget.ID))
+            panel.selectIssue(issue);
+        openBuildIssue(issue);
     }
 
     void updateProjectConfigurations() {
@@ -3700,7 +3870,7 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out 
 
     MenuItem viewItem = new MenuItem(new Action(3, "MENU_VIEW"));
     viewItem.add(ACTION_WINDOW_SHOW_HOME_SCREEN, ACTION_WINDOW_SHOW_WORKSPACE_EXPLORER, ACTION_WINDOW_SHOW_OUTLINE,
-        ACTION_WINDOW_SHOW_LOG_WINDOW, ACTION_WINDOW_SHOW_BREAKPOINTS);
+        ACTION_WINDOW_SHOW_LOG_WINDOW, ACTION_WINDOW_SHOW_ERRORS, ACTION_WINDOW_SHOW_BREAKPOINTS);
     viewItem.addSeparator();
     viewItem.addCheck(ACTION_VIEW_TOGGLE_TOOLBAR);
     viewItem.addCheck(ACTION_VIEW_TOGGLE_STATUSBAR);
@@ -3712,7 +3882,8 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out 
     navItem.add(ACTION_GO_TO_DEFINITION, ACTION_FIND_REFERENCES, ACTION_CALL_TREE, ACTION_RENAME_SYMBOL,
         ACTION_OPEN_TYPE, ACTION_QUICK_OUTLINE, ACTION_GET_COMPLETIONS, ACTION_GET_DOC_COMMENTS,
         ACTION_GET_PAREN_COMPLETION, ACTION_EDITOR_GOTO_PREVIOUS_BOOKMARK, 
-        ACTION_EDITOR_GOTO_NEXT_BOOKMARK, ACTION_GO_TO_LINE, ACTION_GO_TO_PREV_POSITION, ACTION_GO_TO_NEXT_POSITION);
+        ACTION_EDITOR_GOTO_NEXT_BOOKMARK, ACTION_GO_TO_LINE, ACTION_GO_TO_PREV_POSITION, ACTION_GO_TO_NEXT_POSITION,
+        ACTION_GO_TO_NEXT_ERROR, ACTION_GO_TO_PREV_ERROR);
 
     MenuItem projectItem = new MenuItem(new Action(21, "MENU_PROJECT"));
     projectItem.add(ACTION_PROJECT_SET_STARTUP, ACTION_PROJECT_REFRESH, ACTION_PROJECT_UPDATE_DEPENDENCIES, ACTION_PROJECT_SETTINGS);

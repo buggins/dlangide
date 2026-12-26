@@ -1,0 +1,410 @@
+/**
+    The Errors tab of the bottom panel (#27): the errors, warnings and deprecations of the last build, parsed from the
+    compiler log, as a tree grid: file (number of messages) > one row per message (line:column, kind, text).
+*/
+module dlangide.ui.errorspanel;
+
+import dlangui;
+import dlangui.widgets.treegrid;
+import dlangide.tools.d.dcdreferences : fileKey;
+import dlangide.ui.messages : trMsg;
+
+import std.conv : to;
+import std.path : baseName, dirName;
+import std.regex : ctRegex, matchFirst;
+import std.utf : toUTF32;
+
+/// a compiler message with a position in the build log: file, line, column (if given), kind, text
+enum BUILD_ISSUE_PATTERN = r"(.+)\((\d+)(?:,(\d+))?\): (Error|Warning|Deprecation): (.+)"d;
+
+/// kind of a compiler message
+enum BuildIssueKind { error, warning, deprecation }
+
+/// an error, warning or deprecation found in the build log
+class BuildIssue {
+    /// absolute, normalized file name
+    string filename;
+    /// the file name in the message, without the suffixes of string mixins
+    string printedName;
+    /// position in the saved file, 0-based (the line follows the editor's edits when they are saved, see
+    /// DSourceEdit.setBuildIssues)
+    int line;
+    int column;
+    BuildIssueKind kind;
+    dstring message;
+    /// its line isn't in the file any more: `line` is the place where it was, and editors don't mark it
+    bool lineDeleted;
+
+    this(string filename, int line, int column, BuildIssueKind kind, dstring message) {
+        this.filename = filename;
+        this.line = line;
+        this.column = column;
+        this.kind = kind;
+        this.message = message;
+    }
+
+    @property bool isError() const { return kind == BuildIssueKind.error; }
+
+    /// line:column, 1-based
+    @property dstring positionText() const {
+        return (line + 1).to!dstring ~ ":"d ~ (column + 1).to!dstring;
+    }
+
+    /// true for the same message at the same place (the compiler can report one several times)
+    bool sameAs(const BuildIssue other) const {
+        return line == other.line && column == other.column && kind == other.kind && message == other.message
+            && fileKey(filename) == fileKey(other.filename);
+    }
+}
+
+/// the 0-based number for the 1-based one `s` of a compiler message; 0 if it is empty or out of range
+private int zeroBased(const(dchar)[] s) {
+    try {
+        int n = s.length ? s.to!int : 0;
+        return n > 0 ? n - 1 : 0;
+    } catch (Exception e) {
+        // swallowed: too big for an int, no such line
+        return 0;
+    }
+}
+
+/// the message in the line `text` of the build log, or null if it has none; a relative file name is one in
+/// `baseDirectory`. In a string mixin ("a.d-mixin-12(12,5)", nested: "a.d-mixin-12-mixin-14(14,5)") its position is the
+/// line of the outermost `mixin`, the one in the file
+BuildIssue parseBuildIssue(dstring text, string baseDirectory) {
+    import std.path : absolutePath, buildNormalizedPath, isAbsolute;
+    import std.string : strip;
+    static immutable issueRegex = ctRegex!(BUILD_ISSUE_PATTERN);
+    static immutable mixinRegex = ctRegex!(`^(.+?)-mixin-(\d+)(?:-mixin-\d+)*$`d);
+    auto match = matchFirst(text, issueRegex);
+    if (match.empty)
+        return null;
+    dstring name = match[1].strip;
+    if (!name.length)
+        return null;
+    int line = zeroBased(match[2]);
+    int column = zeroBased(match[3]);
+    auto mixed = matchFirst(name, mixinRegex);
+    if (!mixed.empty) {
+        name = mixed[1];
+        line = zeroBased(mixed[2]);
+        column = 0;
+    }
+    immutable string printedName = toUTF8(name);
+    string fn = printedName;
+    if (!fn.isAbsolute)
+        fn = baseDirectory.length ? absolutePath(fn, absolutePath(baseDirectory)) : absolutePath(fn);
+    BuildIssueKind kind = match[4] == "Error"d ? BuildIssueKind.error
+        : match[4] == "Warning"d ? BuildIssueKind.warning : BuildIssueKind.deprecation;
+    auto issue = new BuildIssue(buildNormalizedPath(fn), line, column, kind, match[5].strip);
+    issue.printedName = printedName;
+    return issue;
+}
+
+/// `issues` without repeated ones, the files in the order of their first message, a file's messages in the
+/// compiler's order: the order of the Errors tab and of Next/Previous Error
+BuildIssue[] groupIssuesByFile(BuildIssue[] issues) {
+    import std.algorithm : any;
+    string[] keys;
+    BuildIssue[][string] byFile;
+    foreach (issue; issues) {
+        string key = fileKey(issue.filename);
+        if (key !in byFile) {
+            keys ~= key;
+            byFile[key] = null;
+        }
+        if (!byFile[key].any!(i => i.sameAs(issue)))
+            byFile[key] ~= issue;
+    }
+    BuildIssue[] res;
+    foreach (key; keys)
+        res ~= byFile[key];
+    return res;
+}
+
+/// the issue to go to from `current` (null: none yet) in `issues`: the next one (`forward`) or the previous one, round
+/// the ends; only errors if there are any (deprecations can be many); null if there are no issues
+BuildIssue adjacentIssue(BuildIssue[] issues, BuildIssue current, bool forward) {
+    import std.algorithm : any;
+    if (!issues.length)
+        return null;
+    immutable bool errorsOnly = issues.any!(i => i.isError);
+    size_t start = forward ? issues.length - 1 : 0; // without a current one: the first, or the last
+    foreach (i, issue; issues)
+        if (issue is current)
+            start = i;
+    foreach (step; 1 .. issues.length + 1) {
+        size_t i = (start + (forward ? step : issues.length - step)) % issues.length;
+        if (!errorsOnly || issues[i].isError)
+            return issues[i];
+    }
+    return null;
+}
+
+/// the line (0-based) in `current`, an editor's text, of the line `line` of `saved`, the file's text the compiler read:
+/// exact before the first and after the last change; between them its place is estimated by the distance to the nearer
+/// end of the changed part, and the line with the same text nearest to that place is taken, if there is one. `gone`: there
+/// is none and the number of lines changed: the line was deleted, or changed among other edits; the result is its place
+int lineAfterEdits(int line, const(dstring)[] saved, const(dstring)[] current, out bool gone) {
+    import std.algorithm : clamp, min;
+    import std.math : abs;
+    if (!current.length || line < 0)
+        return 0;
+    size_t start; // the common first lines
+    immutable size_t common = min(saved.length, current.length);
+    while (start < common && saved[start] == current[start])
+        start++;
+    if (line < start)
+        return line;
+    size_t tail; // the common last lines
+    while (tail < common - start && saved[$ - 1 - tail] == current[$ - 1 - tail])
+        tail++;
+    immutable size_t end = current.length - tail; // end of the changed part in `current`
+    immutable int last = cast(int)current.length - 1;
+    if (line >= saved.length)
+        return last; // the file has no such line
+    immutable size_t fromEnd = saved.length - line;
+    if (fromEnd <= tail)
+        return cast(int)(current.length - fromEnd);
+    immutable size_t toTail = fromEnd - tail; // lines from it to the end of the changed part
+    immutable ptrdiff_t place = line - start < toTail ? line : cast(ptrdiff_t)end - cast(ptrdiff_t)toTail;
+    ptrdiff_t nearest = -1;
+    foreach (i; start .. end)
+        if (current[i] == saved[line] && (nearest < 0 || abs(cast(ptrdiff_t)i - place) < abs(nearest - place)))
+            nearest = i;
+    if (nearest >= 0)
+        return cast(int)nearest;
+    // its line was changed or deleted
+    gone = saved.length != current.length;
+    immutable int first = min(cast(int)start, last);
+    return cast(int)clamp(place, first, clamp(cast(int)end - 1, first, last));
+}
+
+/// ditto
+int lineAfterEdits(int line, const(dstring)[] saved, const(dstring)[] current) {
+    bool gone;
+    return lineAfterEdits(line, saved, current, gone);
+}
+
+/// the number of issues of a kind
+size_t countIssues(const(BuildIssue)[] issues, BuildIssueKind kind) {
+    import std.algorithm : count;
+    return issues.count!(i => i.kind == kind);
+}
+
+/// the columns
+private enum Column { location, kind, message }
+
+/// fills the tree `root` with `issues` (in the order of `groupIssuesByFile`); returns the issues by item id
+private BuildIssue[string] fillIssueTree(TreeItems root, BuildIssue[] issues) {
+    static immutable string[3] KIND_IDS = ["ERRORS_KIND_ERROR", "ERRORS_KIND_WARNING", "ERRORS_KIND_DEPRECATION"];
+    BuildIssue[string] res;
+    TreeGridItem fileItem;
+    string key;
+    foreach (i, issue; issues) {
+        if (!fileItem || fileKey(issue.filename) != key) {
+            key = fileKey(issue.filename);
+            fileItem = new TreeGridItem("file:" ~ issue.filename, ""d, [""d, ""d, issue.filename.dirName.toUTF32]);
+            root.addChild(fileItem);
+            fileItem.expand();
+        }
+        string id = "issue:" ~ i.to!string;
+        res[id] = issue;
+        fileItem.newGridChild(id, issue.positionText,
+                [""d, UIString.fromId(KIND_IDS[issue.kind]).value, issue.message]);
+        fileItem.text = issue.filename.baseName.toUTF32 ~ " ("d ~ fileItem.childCount.to!dstring ~ ")"d;
+    }
+    return res;
+}
+
+/// sets the location texts of the tree `root` to the issues' current positions
+private void updatePositionTexts(TreeItems root, BuildIssue[string] issues) {
+    foreach (id, issue; issues)
+        if (TreeItem item = root.findItemById(id))
+            if (item.text != issue.positionText)
+                item.text = issue.positionText;
+}
+
+/// the Errors tab: a status line with the counts, and the messages
+class ErrorsWidget : VerticalLayout {
+    /// id of the widget and its tab
+    enum ID = "errors";
+
+    /// called to open the file at an issue
+    void delegate(BuildIssue issue) openIssue;
+
+    protected TextWidget _status;
+    protected TreeGridWidget _grid;
+    /// the issues by item id
+    protected BuildIssue[string] _issues;
+
+    this() {
+        super(ID);
+        // the look and focus behavior of the other tabs of the bottom panel
+        styleId = STYLE_TAB_WIDGET;
+        focusGroup = true;
+        layoutWidth = FILL_PARENT;
+        layoutHeight = FILL_PARENT;
+
+        _status = new TextWidget("errorsStatus", ""d);
+        _status.layoutWidth = FILL_PARENT;
+        addChild(_status);
+
+        _grid = new TreeGridWidget("errorsGrid");
+        _grid.cols = 3;
+        _grid.treeColumn = Column.location;
+        _grid.rowSelect = true;
+        _grid.layoutWidth = FILL_PARENT;
+        _grid.layoutHeight = FILL_PARENT;
+        _grid.setColTitle(Column.location, UIString.fromId("REFERENCES_COL_LOCATION"c));
+        _grid.setColTitle(Column.kind, UIString.fromId("ERRORS_COL_KIND"c));
+        _grid.setColTitle(Column.message, UIString.fromId("ERRORS_COL_MESSAGE"c));
+        // Enter or a double click opens the file at the message's position
+        _grid.selectionChange = delegate(TreeItems source, TreeItem item, bool activated) {
+            if (!activated || !item)
+                return;
+            if (auto issue = item.id in _issues)
+                if (openIssue)
+                    openIssue(*issue);
+        };
+        addChild(_grid);
+    }
+
+    /// shows `issues` (in the order of `groupIssuesByFile`); `succeeded`: they are those of a successful build. Without
+    /// issues only that means there are none: a failed build can have others (the linker's, dub's), and a build can be
+    /// running, cancelled or not started yet
+    void setIssues(BuildIssue[] issues, bool succeeded) {
+        _grid.items.clear();
+        _issues = fillIssueTree(_grid.items, issues);
+        _status.text = issues.length ? trMsg("ERRORS_STATUS", "errors", issues.countIssues(BuildIssueKind.error),
+                "warnings", issues.countIssues(BuildIssueKind.warning),
+                "deprecations", issues.countIssues(BuildIssueKind.deprecation))
+            : UIString.fromId(succeeded ? "ERRORS_NONE"c : "ERRORS_SEE_LOG"c).value;
+        requestLayout();
+    }
+
+    /// lines of the issues shown changed (a file was saved or reloaded)
+    void updatePositions() {
+        updatePositionTexts(_grid.items, _issues);
+        requestLayout();
+    }
+
+    /// selects the row of `issue`, without opening it
+    void selectIssue(BuildIssue issue) {
+        foreach (id, i; _issues) {
+            if (i !is issue)
+                continue;
+            if (TreeItem item = _grid.items.findItemById(id)) {
+                _grid.selectItem(item);
+                _grid.makeItemVisible(item);
+            }
+            return;
+        }
+    }
+
+    override void layout(Rect rc) {
+        if (visibility == Visibility.Gone)
+            return;
+        super.layout(rc);
+        // the tree column is as wide as its rows, Type and Message as their texts (a long message can be scrolled to);
+        // Message takes at least the rest
+        _grid.autoFitColumnWidth(Column.kind);
+        _grid.autoFitColumnWidth(Column.message);
+        int rest = _grid.clientRect.width - _grid.colWidth(Column.location) - _grid.colWidth(Column.kind);
+        if (_grid.colWidth(Column.message) < rest)
+            _grid.setColWidth(Column.message, rest);
+        super.layout(rc);
+    }
+}
+
+unittest {
+    import std.path : absolutePath, buildNormalizedPath, buildPath;
+    string base = absolutePath(buildPath("work", "prj"));
+    BuildIssue parse(dstring s) { return parseBuildIssue(s, base); }
+
+    BuildIssue e = parse("source/app.d(12,5): Error: undefined identifier `foo`"d);
+    assert(e.filename == buildNormalizedPath(base, "source", "app.d") && e.line == 11 && e.column == 4);
+    assert(e.isError && e.message == "undefined identifier `foo`"d);
+    // no column; a file of a dependency
+    BuildIssue w = parse("../lib/source/b.d(3): Warning: statement is not reachable"d);
+    assert(w.filename == buildNormalizedPath(base, "..", "lib", "source", "b.d") && w.line == 2 && w.column == 0);
+    assert(w.kind == BuildIssueKind.warning);
+    // an absolute name stays
+    BuildIssue d = parse(toUTF32(buildPath(base, "c.d")) ~ "(1,1): Deprecation: old"d);
+    assert(d.filename == buildPath(base, "c.d") && d.line == 0 && d.kind == BuildIssueKind.deprecation);
+    // in a string mixin: the line of the mixin
+    BuildIssue m = parse("source/app.d-mixin-7(9,3): Error: bad"d);
+    assert(m.filename == e.filename && m.line == 6 && m.column == 0);
+    // in a mixin in a mixin: the line of the outer one, the only one in the file
+    m = parse("source/app.d-mixin-7-mixin-9-mixin-11(11,3): Error: bad"d);
+    assert(m.filename == e.filename && m.line == 6 && m.column == 0 && m.printedName == "source/app.d");
+    // no message with a position, and a number out of range
+    assert(parse("Error: linker exited with status 1"d) is null);
+    assert(parse("source/app.d(12,5):        candidates are: `x`"d) is null);
+    assert(parse("a.d(99999999999): Error: x"d).line == 0);
+
+    // grouped by file in the order of the first message; repeated ones once
+    BuildIssue e2 = parse("source/app.d(20,1): Error: second"d);
+    BuildIssue again = parse("source/app.d(12,5): Error: undefined identifier `foo`"d);
+    BuildIssue[] issues = groupIssuesByFile([e, w, d, again, e2]);
+    assert(issues == [e, e2, w, d]);
+    assert(issues.countIssues(BuildIssueKind.error) == 2 && issues.countIssues(BuildIssueKind.warning) == 1);
+
+    // Next/Previous: only the errors while there are any, round the ends
+    assert(adjacentIssue(issues, null, true) is e && adjacentIssue(issues, null, false) is e2);
+    assert(adjacentIssue(issues, e, true) is e2 && adjacentIssue(issues, e2, true) is e);
+    assert(adjacentIssue(issues, e, false) is e2 && adjacentIssue(issues, w, false) is e2);
+    assert(adjacentIssue([w, d], null, true) is w && adjacentIssue([w, d], null, false) is d);
+    assert(adjacentIssue([w, d], d, true) is w && adjacentIssue([w], w, true) is w);
+    assert(adjacentIssue(null, null, true) is null);
+
+    // the tree
+    auto root = new TreeItems();
+    scope (exit)
+        destroy(root);
+    BuildIssue[string] byId = fillIssueTree(root, issues);
+    assert(root.childCount == 3 && byId.length == 4);
+    assert(root.child(0).text == "app.d (2)"d && root.child(0).expanded && root.child(1).text == "b.d (1)"d);
+    auto row = cast(TreeGridItem)root.child(0).child(1);
+    assert(row.text == "20:1"d && row.cell(Column.message).text.value == "second"d && byId[row.id] is e2);
+    assert(root.child(0).id !in byId);
+    // the file was saved with lines added
+    e2.line += 5;
+    updatePositionTexts(root, byId);
+    assert(row.text == "25:1"d && root.child(0).child(0).text == "12:5"d && root.child(0).text == "app.d (2)"d);
+}
+
+unittest {
+    // the lines of a file in an editor with unsaved changes
+    dstring[] file = ["a"d, "b"d, "c"d, "d"d, "e"d];
+    foreach (int i; 0 .. 5)
+        assert(lineAfterEdits(i, file, file) == i);
+    // two lines added after "a"
+    dstring[] added = ["a"d, "x"d, "y"d, "b"d, "c"d, "d"d, "e"d];
+    assert(lineAfterEdits(0, file, added) == 0 && lineAfterEdits(1, file, added) == 3);
+    assert(lineAfterEdits(4, file, added) == 6);
+    // "b" and "c" deleted: the line now at their place
+    dstring[] deleted = ["a"d, "d"d, "e"d];
+    assert(lineAfterEdits(3, file, deleted) == 1 && lineAfterEdits(4, file, deleted) == 2);
+    assert(lineAfterEdits(1, file, deleted) == 1 && lineAfterEdits(2, file, deleted) == 1);
+    // changed at both ends: the lines between are found by their text, the nearest one
+    dstring[] both = ["x"d, "a"d, "b"d, "c"d, "d"d, "E"d, "c"d];
+    assert(lineAfterEdits(1, file, both) == 2 && lineAfterEdits(2, file, both) == 3);
+    // "d" deleted and lines added at the top: the line before the one that followed it
+    assert(lineAfterEdits(3, file, ["x"d, "y"d, "z"d, "a"d, "b"d, "c"d, "e"d]) == 5);
+    // gone: its text isn't there and the number of lines changed
+    bool gone;
+    assert(lineAfterEdits(1, file, deleted, gone) == 1 && gone);
+    assert(lineAfterEdits(1, file, added, gone) == 3 && !gone);
+    assert(lineAfterEdits(2, file, ["a"d, "b"d, "C"d, "d"d, "e"d], gone) == 2 && !gone);
+    // two equal lines: the one at the line's place
+    dstring[] twice = ["a"d, "s"d, "b"d, "s"d, "c"d];
+    dstring[] moved = ["x"d, "y"d, "a"d, "s"d, "b"d, "s"d, "C"d];
+    assert(lineAfterEdits(3, twice, moved) == 5);
+    // its own line changed
+    assert(lineAfterEdits(2, file, ["a"d, "b"d, "C"d, "d"d, "e"d]) == 2);
+    // all deleted, the last lines deleted, a line the file doesn't have
+    assert(lineAfterEdits(4, file, [""d]) == 0 && lineAfterEdits(4, file, ["a"d, "b"d]) == 1);
+    assert(lineAfterEdits(9, file, file) == 4 && lineAfterEdits(3, null, ["a"d, "b"d]) == 1);
+    assert(lineAfterEdits(3, file, null) == 0);
+}
