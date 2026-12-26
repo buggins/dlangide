@@ -12,13 +12,75 @@ import dlangide.ui.messages : trMsg;
 import std.conv : to;
 import std.path : baseName, dirName;
 import std.regex : ctRegex, matchFirst;
+import std.typecons : Nullable;
 import std.utf : toUTF32;
-
-/// a compiler message with a position in the build log: file, line, column (if given), kind, text
-enum BUILD_ISSUE_PATTERN = r"(.+)\((\d+)(?:,(\d+))?\): (Error|Warning|Deprecation): (.+)"d;
 
 /// kind of a compiler message
 enum BuildIssueKind { error, warning, deprecation }
+
+/// a line of the build log with a compiler message at a position in a file
+struct BuildLogMessage {
+    /// the file name as printed
+    dstring filename;
+    /// 0-based position; 0 if it isn't given
+    int line;
+    int column;
+    /// GDC (since version 11; before, in bytes) counts columns as displayed, with tab stops every 8 columns
+    bool displayColumn;
+    BuildIssueKind kind;
+    dstring message;
+    /// where the kind ("Error") starts in the line
+    size_t kindStart;
+}
+
+/// the message in the line `text` of the build log, if it has one. DMD and LDC print "app.d(12,5): Error: text", GDC (and
+/// GCC for C files) "app.d:12:5: error: text"; notes that belong to another message aren't messages of their own (#782). GCC's translated
+/// kinds ("ошибка", with its language packs) aren't recognized
+Nullable!BuildLogMessage parseBuildLogMessage(dstring text) {
+    import std.algorithm : endsWith;
+    import std.string : strip;
+    static immutable dmdRegex = ctRegex!(r"^(.+)\((\d+)(?:,(\d+))?\): (Error|Warning|Deprecation): (.+)$"d);
+    // source files only: "10:15:30: error: ..." or "example.com:80: error: ..." can be the output of a program that is run
+    static immutable gccRegex = ctRegex!(
+        r"^(.+?\.(?:d|di|c|h|i)(?:-mixin-\d+)*):(\d+):(?:(\d+):)? "d
+        ~ r"((?:fatal |internal compiler )?error|sorry, unimplemented|warning): (.+)$"d);
+    Nullable!BuildLogMessage res;
+    auto match = matchFirst(text, dmdRegex);
+    immutable bool gcc = match.empty;
+    if (gcc)
+        match = matchFirst(text, gccRegex);
+    if (match.empty || !match[1].strip.length)
+        return res;
+    BuildLogMessage m;
+    m.filename = match[1].strip;
+    m.line = zeroBased(match[2]);
+    m.column = zeroBased(match[3]);
+    m.displayColumn = gcc;
+    m.message = match[5].strip;
+    if (match[4] == "Warning"d || match[4] == "warning"d)
+        // GDC marks deprecations by the option; with -Werror=deprecated (dub's default) they are errors
+        m.kind = m.message.endsWith("[-Wdeprecated]"d) ? BuildIssueKind.deprecation : BuildIssueKind.warning;
+    else
+        m.kind = match[4] == "Deprecation"d ? BuildIssueKind.deprecation : BuildIssueKind.error;
+    m.kindStart = text.length - match[5].length - 2 - match[4].length;
+    res = m;
+    return res;
+}
+
+/// the index in the text `line` of the 0-based displayed column `column`, with tab stops every 8 columns
+int displayColumnToIndex(int column, const(dchar)[] line) {
+    import dlangui.graphics.fonts : isWideChar;
+    import std.uni : isMark;
+    int shown;
+    foreach (i, ch; line) {
+        if (shown >= column && !isMark(ch))
+            return cast(int)i;
+        shown = ch == '\t' ? (shown / 8 + 1) * 8 : shown + (isMark(ch) ? 0 : isWideChar(ch) ? 2 : 1);
+        if (shown > column) // inside a tab
+            return cast(int)i;
+    }
+    return cast(int)line.length;
+}
 
 /// an error, warning or deprecation found in the build log
 class BuildIssue {
@@ -30,6 +92,8 @@ class BuildIssue {
     /// DSourceEdit.setBuildIssues)
     int line;
     int column;
+    /// `column` is one as displayed, see BuildLogMessage
+    bool displayColumn;
     BuildIssueKind kind;
     dstring message;
     /// its line isn't in the file any more: `line` is the place where it was, and editors don't mark it
@@ -73,17 +137,14 @@ private int zeroBased(const(dchar)[] s) {
 /// line of the outermost `mixin`, the one in the file
 BuildIssue parseBuildIssue(dstring text, string baseDirectory) {
     import std.path : absolutePath, buildNormalizedPath, isAbsolute;
-    import std.string : strip;
-    static immutable issueRegex = ctRegex!(BUILD_ISSUE_PATTERN);
     static immutable mixinRegex = ctRegex!(`^(.+?)-mixin-(\d+)(?:-mixin-\d+)*$`d);
-    auto match = matchFirst(text, issueRegex);
-    if (match.empty)
+    auto parsed = parseBuildLogMessage(text);
+    if (parsed.isNull)
         return null;
-    dstring name = match[1].strip;
-    if (!name.length)
-        return null;
-    int line = zeroBased(match[2]);
-    int column = zeroBased(match[3]);
+    BuildLogMessage m = parsed.get;
+    dstring name = m.filename;
+    int line = m.line;
+    int column = m.column;
     auto mixed = matchFirst(name, mixinRegex);
     if (!mixed.empty) {
         name = mixed[1];
@@ -94,10 +155,9 @@ BuildIssue parseBuildIssue(dstring text, string baseDirectory) {
     string fn = printedName;
     if (!fn.isAbsolute)
         fn = baseDirectory.length ? absolutePath(fn, absolutePath(baseDirectory)) : absolutePath(fn);
-    BuildIssueKind kind = match[4] == "Error"d ? BuildIssueKind.error
-        : match[4] == "Warning"d ? BuildIssueKind.warning : BuildIssueKind.deprecation;
-    auto issue = new BuildIssue(buildNormalizedPath(fn), line, column, kind, match[5].strip);
+    auto issue = new BuildIssue(buildNormalizedPath(fn), line, column, m.kind, m.message);
     issue.printedName = printedName;
+    issue.displayColumn = m.displayColumn;
     return issue;
 }
 
@@ -342,6 +402,39 @@ unittest {
     assert(parse("Error: linker exited with status 1"d) is null);
     assert(parse("source/app.d(12,5):        candidates are: `x`"d) is null);
     assert(parse("a.d(99999999999): Error: x"d).line == 0);
+
+    // GDC (#782)
+    BuildIssue g = parse("source/app.d:8:5: error: undefined identifier ‘undefinedThing’"d);
+    assert(g.filename == e.filename && g.line == 7 && g.column == 4 && g.isError && g.displayColumn);
+    assert(g.message == "undefined identifier ‘undefinedThing’"d);
+    g = parse("source/app.d-mixin-10:10:9: error: cannot convert"d);
+    assert(g.filename == e.filename && g.line == 9 && g.column == 0);
+    assert(parse("w.d:3:5: warning: statement is not reachable"d).kind == BuildIssueKind.warning);
+    assert(parse("t.d:3:12: warning: function ‘t.old’ is deprecated [-Wdeprecated]"d).kind == BuildIssueKind.deprecation);
+    assert(parse("t.d:3:12: error: function ‘t.old’ is deprecated [-Werror=deprecated]"d).isError);
+    assert(parse("t.d:3: error: no column"d).line == 2 && parse("c.c:1:10: fatal error: x.h: No such file"d).isError);
+    // no positions in a file: notes, the source line, the linker, the compiler itself
+    foreach (s; ["source/other.d:2:6: note: Candidates are: ‘other.foo(int a)’"d, "    8 |     undefinedThing();"d,
+            "l.d:(.text+0x5): undefined reference to `nope'"d, "collect2: error: ld returned 1 exit status"d,
+            "d21: error: cannot find input file ‘nofile.d’"d])
+        assert(parse(s) is null);
+    assert(parse("a.d:12:5: sorry, unimplemented: x"d).isError && parse("a.d:1:5: internal compiler error: x"d).isError);
+    // the output of a program that was run
+    assert(parse("2026-12-26 10:15:30: error: connection refused"d) is null);
+    assert(parse("server 1.5 10:15:30: error: x"d) is null && parse("db.example.com:5432: error: x"d) is null);
+    // a drive letter; the place of the kind, for the colors in the log
+    dstring withDrive = `C:\src\a.d:3:5: error: bad`d;
+    BuildLogMessage drive = parseBuildLogMessage(withDrive).get;
+    assert(drive.filename == `C:\src\a.d`d && drive.line == 2 && withDrive[drive.kindStart .. $] == "error: bad"d);
+    dstring dmd = "a.d(1): Error: found ‘Error: x’"d;
+    assert(dmd[parseBuildLogMessage(dmd).get.kindStart .. $] == "Error: found ‘Error: x’"d);
+    // tabs
+    assert(displayColumnToIndex(8, "\told();"d) == 1 && displayColumnToIndex(11, "\told();"d) == 4);
+    assert(displayColumnToIndex(3, "\told();"d) == 0 && displayColumnToIndex(9, "ab\t\tx"d) == 3);
+    assert(displayColumnToIndex(4, "    x"d) == 4 && displayColumnToIndex(50, "abc"d) == 3);
+    // wide characters, a combining one
+    assert(displayColumnToIndex(27, "\tauto s = \"日本語\"; undefinedX();"d) == 17);
+    assert(displayColumnToIndex(2, "e\u0301 x"d) == 3 && displayColumnToIndex(1, "e\u0301 x"d) == 2);
 
     // grouped by file in the order of the first message; repeated ones once
     BuildIssue e2 = parse("source/app.d(20,1): Error: second"d);

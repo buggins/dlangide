@@ -23,7 +23,7 @@ enum ENABLE_INTERNAL_TERMINAL_TEST = false;
 
 /// event listener to navigate by error/warning position
 interface CompilerLogIssueClickHandler {
-    bool onCompilerLogIssueClick(dstring projectname, dstring filename, int line, int column);
+    bool onCompilerLogIssueClick(dstring projectname, dstring filename, int line, int column, bool displayColumn);
 }
 
 class ErrorPosition {
@@ -31,11 +31,14 @@ class ErrorPosition {
     dstring filename;
     int line;
     int pos;
-    this(dstring pname, dstring fn, int l, int p) {
+    /// `pos` is a column as displayed, see BuildLogMessage
+    bool displayColumn;
+    this(dstring pname, dstring fn, int l, int p, bool displayed) {
         projectname = pname;
         filename = fn;
         line = l;
         pos = p;
+        displayColumn = displayed;
     }
 }
 
@@ -48,17 +51,11 @@ class CompilerLogWidget : LogWidget {
     @property string baseDirectory() { return _baseDirectory; }
     @property void baseDirectory(string dir) { _baseDirectory = dir; }
 
-    auto ctr = ctRegex!(BUILD_ISSUE_PATTERN);
-
     /// forward to super c'tor
     this(string ID) {
         super(ID);
         _hscrollbarMode = ScrollBarMode.Auto;
         _vscrollbarMode = ScrollBarMode.Auto;
-        //auto match2 = matchFirst("file.d(123,234): Error: bla bla"d, ctr2);
-        //if (!match2.empty) {
-        //    Log.d("found");
-        //}
     }
 
     protected uint _filenameColor = 0x0000C0;
@@ -81,29 +78,23 @@ class CompilerLogWidget : LogWidget {
     Return null if no syntax highlight required for line.
     */
     override protected CustomCharProps[] handleCustomLineHighlight(int line, dstring txt, ref CustomCharProps[] buf) {
-        auto match = matchFirst(txt, ctr);
+        auto parsed = parseBuildLogMessage(txt);
         uint defColor = textColor;
         uint flags = 0;
-        if(!match.empty) {
+        if (!parsed.isNull) {
             if (buf.length < txt.length)
                 buf.length = txt.length;
             CustomCharProps[] colors = buf[0..txt.length];
-            uint cl = _filenameColor;
-            flags = TextFlag.Underline;
-            for (int i = 0; i < txt.length; i++) {
-                dstring rest = txt[i..$];
-                if (rest.startsWith(" Error"d)) {
-                    cl = _errorColor;
-                    flags = 0;
-                } else if (rest.startsWith(" Warning"d)) {
-                    cl = _warningColor;
-                    flags = 0;
-                } else if (rest.startsWith(" Deprecation"d)) {
-                    cl = _deprecationColor;
-                    flags = 0;
-                }
-                colors[i].color = cl;
-                colors[i].textFlags = flags;
+            uint kindColor;
+            final switch (parsed.get.kind) {
+                case BuildIssueKind.error: kindColor = _errorColor; break;
+                case BuildIssueKind.warning: kindColor = _warningColor; break;
+                case BuildIssueKind.deprecation: kindColor = _deprecationColor; break;
+            }
+            foreach (i, ref color; colors) {
+                immutable bool position = i + 1 < parsed.get.kindStart; // "app.d(12,5):", without the space after it
+                color.color = position ? _filenameColor : kindColor;
+                color.textFlags = position ? TextFlag.Underline : 0;
             }
             return colors;
         } else if (txt.startsWith("Building ")) {
@@ -158,29 +149,11 @@ class CompilerLogWidget : LogWidget {
 
         //src\tetris.d(49): Error: found 'return' when expecting ';' following statement
 
-        auto match = matchFirst(logLine, ctr);
-
-        if(!match.empty) {
-            dstring filename = match[1];
-            import std.conv:to;
-            int row = 0;
-            try {
-                row = to!int(match[2]) - 1;
-            } catch (Exception e) {
-                row = 0;
-            }
-            if (row < 0)
-                row = 0;
-            int col = 0;
-            if (match[3] && match[3] != "") {
-                try {
-                    col = to!int(match[3]) - 1;
-                } catch (Exception e) {
-                    col = 0;
-                }
-                if (col < 0)
-                    col = 0;
-            }
+        auto parsed = parseBuildLogMessage(logLine);
+        if (!parsed.isNull) {
+            import std.conv : to;
+            BuildLogMessage message = parsed.get;
+            dstring filename = message.filename;
             dstring projectname = findProjectForLine(line).to!dstring;
             if (filename.startsWith("../") || filename.startsWith("..\\")) {
                 import dlangui.core.types : toUTF8;
@@ -188,7 +161,7 @@ class CompilerLogWidget : LogWidget {
                 resolveRelativePath(fn, line);
                 filename = fn.toUTF32;
             }
-            return new ErrorPosition(projectname, filename, row, col);
+            return new ErrorPosition(projectname, filename, message.line, message.column, message.displayColumn);
         }
     
         return null;
@@ -242,7 +215,8 @@ class CompilerLogWidget : LogWidget {
             auto errorPos = errorFromLine(_caretPos.line);
             if (errorPos) {
                 if (compilerLogIssueClickHandler.assigned) {
-                    compilerLogIssueClickHandler(errorPos.projectname, errorPos.filename, errorPos.line, errorPos.pos);
+                    compilerLogIssueClickHandler(errorPos.projectname, errorPos.filename, errorPos.line, errorPos.pos,
+                            errorPos.displayColumn);
                 }
             }
             return false;
@@ -423,10 +397,10 @@ class OutputPanel : DockWindow {
         _logWidget.text = ""d;
     }
 
-    private bool onIssueClick(dstring projectname, dstring fn, int line, int column)
+    private bool onIssueClick(dstring projectname, dstring fn, int line, int column, bool displayColumn)
     {
         if (compilerLogIssueClickHandler.assigned) {
-            compilerLogIssueClickHandler(projectname, fn, line, column);
+            compilerLogIssueClickHandler(projectname, fn, line, column, displayColumn);
         }
 
         return true;
