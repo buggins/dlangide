@@ -116,6 +116,14 @@ struct SavedMarkLines {
     }
 }
 
+/// the lines of the file as it is on disk, or null if it can't be read
+const(dstring)[] linesOfFile(string filename) {
+    auto file = new EditableContent(true);
+    scope (exit)
+        destroy(file);
+    return file.load(filename) ? file.lines.dup : null;
+}
+
 /// DIDE source file editor
 class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     this(string ID) {
@@ -664,7 +672,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
 
     /// the last build's messages in this file (#27)
     protected BuildIssue[] _buildIssues;
-    /// the lines of the file's text the messages' line numbers belong to (while a build runs: the text it reads)
+    /// the lines of the file's text the messages' line numbers belong to
     protected const(dstring)[] _buildIssueText;
 
     /// the text was reloaded from the file: the next SaveContent notification ends it
@@ -674,18 +682,14 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
 
     /// the lines of the file as it is on disk (the editor can have unsaved changes, and the file can be changed by
     /// another program and not reloaded yet); the editor's if it can't be read
-    protected const(dstring)[] linesOnDisk() {
-        auto file = new EditableContent(true);
-        scope (exit)
-            destroy(file);
-        return file.load(content.filename) ? file.lines.dup : content.lines.dup;
+    const(dstring)[] linesOnDisk() {
+        const(dstring)[] lines = linesOfFile(content.filename);
+        return lines.length ? lines : content.lines.dup;
     }
 
-    /// a build starts (#27): the positions in its messages will be those in the file as it is now, also if it is edited
-    /// and saved before the build ends
-    void buildStarted() {
-        setBuildIssues(null);
-        _buildIssueText = linesOnDisk();
+    /// a build ended (#785): the lines of its messages in this file will be those in `file`, the text on disk
+    void buildEnded(const(dstring)[] file) {
+        _buildIssueText = file;
     }
 
     /// marks the lines of `issues`, the last build's messages in this file (#27); the marks move with the text. Their
@@ -734,7 +738,6 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     /// and the last change, and the marks in it are not at their lines
     protected void rememberBuildIssueLines(bool reloaded) {
         import dlangide.tools.d.dcdreferences : normalizedFileName, sameFile;
-        // without messages a build can be running: _buildIssueText stays the text it reads
         if (!_buildIssues.length || !sameFile(_buildIssues[0].filename, normalizedFileName(content.filename)))
             return;
         if (reloaded) {

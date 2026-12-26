@@ -226,10 +226,15 @@ class Builder : BackgroundOperationWatcher {
         }
         super.update();
     }
+    /// called when the operation is over, after the listener, also if it was cancelled or didn't start
+    void delegate() ended;
+
     override void removing() {
         super.removing();
         if (_exitCode != int.min && _listener)
             _listener(_exitCode);
+        if (ended)
+            ended();
     }
 }
 
