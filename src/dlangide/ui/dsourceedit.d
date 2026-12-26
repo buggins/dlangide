@@ -18,6 +18,7 @@ import ddc.lexer.tokenizer;
 
 import dlangide.workspace.workspace;
 import dlangide.workspace.project;
+import dlangide.ui.autobrackets;
 import dlangide.ui.errorspanel : BuildIssue, lineAfterEdits;
 import dlangide.ui.commands;
 import dlangide.ui.settings;
@@ -309,15 +310,16 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     }
 
     void setSyntaxSupport() {
-        if (isDSourceFile) {
-            content.syntaxSupport = new SimpleDSyntaxSupport(filename);
-        } else if (isJsonFile) {
-            content.syntaxSupport = new DMLSyntaxSupport(filename);
-        } else if (isDMLFile) {
-            content.syntaxSupport = new DMLSyntaxSupport(filename);
-        } else {
-            content.syntaxSupport = null;
-        }
+        content.syntaxSupport = createSyntaxSupport();
+    }
+
+    /// a new syntax support for the file's language, or null
+    protected SyntaxSupport createSyntaxSupport() {
+        if (isDSourceFile)
+            return new SimpleDSyntaxSupport(filename);
+        if (isJsonFile || isDMLFile)
+            return new DMLSyntaxSupport(filename);
+        return null;
     }
 
     /// returns project import paths - if file from project is opened in current editor
@@ -401,6 +403,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     override void onContentChange(EditableContent content, EditOperation operation, ref TextRange rangeBefore,
             ref TextRange rangeAfter, Object source) {
         _afterSaveQuestion = null;
+        _autoClosed.textChanged(operation.action, rangeBefore, rangeAfter); // before super: a smart indent edits again
         super.onContentChange(content, operation, rangeBefore, rangeAfter, source);
         // loaded, saved or reloaded: the marks are where they are in the file (#708)
         if (operation.action == EditAction.ReplaceContent || operation.action == EditAction.SaveContent
@@ -489,6 +492,14 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
                 case IDEActions.DebugDisableBreakpoint:
                     handleBreakpointAction(a);
                     return true;
+                case EditorActions.InsertNewLine:
+                    if (insertNewLineInBraces())
+                        return true;
+                    break;
+                case EditorActions.DelPrevChar:
+                    if (deleteEmptyBrackets())
+                        return true;
+                    break;
                 case EditorActions.ToggleBookmark:
                     super.handleAction(a);
                     rememberMarksIfUnmodified();
@@ -499,6 +510,93 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             }
         }
         return super.handleAction(a);
+    }
+
+    /// the closing brackets inserted automatically (#271)
+    protected AutoClosedBrackets _autoClosed;
+
+    override protected void handleEditorStateChange() {
+        _autoClosed.caretMoved(_caretPos);
+        super.handleEditorStateChange();
+    }
+
+    /// true if brackets are closed automatically: the setting is on, and the text can be edited
+    protected @property bool autoCloseBrackets() {
+        return _settings && _settings.autoCloseBrackets && !readOnly;
+    }
+
+    /// a typed bracket (#271): an opening one gets its closing one, or is put around the selection with it; a closing
+    /// one inserted automatically is typed over. False if the key is to be handled as usual
+    protected bool handleBracketKey(KeyEvent event) {
+        if (event.action != KeyAction.Text || event.text.length != 1 || (event.flags & KeyFlag.Control)
+                || !autoCloseBrackets)
+            return false;
+        dchar ch = event.text[0];
+        dchar closing = closingBracket(ch);
+        if (!_selectionRange.empty) {
+            if (!closing)
+                return false;
+            TextRange inner;
+            _content.performOperation(surroundWithBrackets(_content, _selectionRange, ch, inner), this);
+            setCaretPos(inner.end.line, inner.end.pos);
+            _selectionRange = inner; // stays selected
+            return true;
+        }
+        correctCaretPos();
+        TextPosition p = _caretPos;
+        if (!closing) {
+            // in a string or a comment before the bracket, the typed one is text
+            if (!_autoClosed.contains(p) || _content[p] != ch || !isCodeBracket(_content, p, ch, createSyntaxSupport()))
+                return false;
+            moveCaretTo(TextPosition(p.line, p.pos + 1));
+            if (ch == '}') {
+                // unindented like a typed one
+                auto typed = new EditOperation(EditAction.Replace, TextRange(p, p), [ch].idup);
+                typed.newRange = TextRange(p, _caretPos);
+                processSmartIndent(typed);
+            }
+            return true;
+        }
+        if (replaceMode || !canCloseBefore(_content, p) || !isCodeBracket(_content, p, ch, createSyntaxSupport()))
+            return false;
+        dstring pair = [ch, closing];
+        _content.performOperation(new EditOperation(EditAction.Replace, TextRange(p, p), pair), this);
+        TextPosition inside = TextPosition(p.line, p.pos + 1);
+        _autoClosed.add(inside);
+        moveCaretTo(inside);
+        return true;
+    }
+
+    /// Enter between `{` and `}` (#271)
+    protected bool insertNewLineInBraces() {
+        if (!autoCloseBrackets || !smartIndents || !_selectionRange.empty)
+            return false;
+        correctCaretPos();
+        TextPosition caret;
+        EditOperation op = newLineInBraces(_content, _caretPos, caret);
+        if (!op)
+            return false;
+        _content.performOperation(op, this);
+        moveCaretTo(caret);
+        return true;
+    }
+
+    /// Backspace in an empty pair of brackets closed automatically (#271)
+    protected bool deleteEmptyBrackets() {
+        if (!autoCloseBrackets || !_selectionRange.empty)
+            return false;
+        correctCaretPos();
+        EditOperation op = deleteEmptyPair(_content, _caretPos, _autoClosed);
+        if (!op)
+            return false;
+        _content.performOperation(op, this);
+        return true;
+    }
+
+    /// moves the caret, without a selection
+    private void moveCaretTo(TextPosition p) {
+        _selectionRange = TextRange(p, p);
+        setCaretPos(p.line, p.pos);
     }
 
     /// Handle Ctrl + Left mouse click on text
@@ -1253,7 +1351,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             // which then blocked the later requests. Keys typed while the popup is open come here after it is closed.
             cancelCompletionTimer(); // the period timer is used only without auto autocomplete
             immutable bool edit = isAutoCompleteEdit(event);
-            immutable bool res = super.onKeyEvent(event);
+            immutable bool res = handleBracketKey(event) || super.onKeyEvent(event);
             if (edit && !_completionPopup && isCompletionContextBeforeCaret())
                 window.dispatchAction(ACTION_GET_COMPLETIONS, this);
             return res;
@@ -1269,7 +1367,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
                 cancelCompletionTimer();
             }
         }
-        return super.onKeyEvent(event);
+        return handleBracketKey(event) || super.onKeyEvent(event);
     }
 
 }
