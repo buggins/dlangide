@@ -27,6 +27,7 @@ class IDESettings : SettingsFile {
         ed.setIntegerDef("tabSize", 4);
         ed.setBooleanDef("smartIndents", true);
         ed.setBooleanDef("smartIndentsAfterPaste", true);
+        ed.setBooleanDef("autoCloseBrackets", true);
         ed.setBooleanDef("showWhiteSpaceMarks", true);
         ed.setBooleanDef("showTabPositionMarks", true);
         ed.setBooleanDef("autoAutoComplete", true);
@@ -226,6 +227,11 @@ class IDESettings : SettingsFile {
     @property bool smartIndentsAfterPaste() { return editorSettings.getBoolean("smartIndentsAfterPaste", true); }
     /// set smart indents enabled flag
     @property IDESettings smartIndentsAfterPaste(bool enabled) { editorSettings.setBoolean("smartIndentsAfterPaste", enabled); return this; }
+
+    /// true if a typed opening bracket gets its closing one (#271)
+    @property bool autoCloseBrackets() { return editorSettings.getBoolean("autoCloseBrackets", true); }
+    /// set the flag for closing brackets automatically
+    @property IDESettings autoCloseBrackets(bool enabled) { editorSettings.setBoolean("autoCloseBrackets", enabled); return this; }
 
     /// what editors do when another program changes their file: "reload" (text without unsaved changes is reloaded
     /// at once), "notify" (always a message) or "ignore" (no checks)
