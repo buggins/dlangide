@@ -137,6 +137,10 @@ enum IDEActions : int {
     WindowShowOutline,
     /// Workspace Explorer's Move for D modules and packages (#328)
     ProjectFolderMoveItem,
+    /// View > Errors: the Errors tab; Navigate > Next error / Previous error (#27)
+    WindowShowErrors,
+    GotoNextError,
+    GotoPrevError,
 }
 
 __gshared static this() {
@@ -278,6 +282,8 @@ const Action ACTION_WINDOW_SHOW_WORKSPACE_EXPLORER = new Action(IDEActions.Windo
 const Action ACTION_WINDOW_SHOW_LOG_WINDOW = new Action(IDEActions.WindowShowLogWindow, "MENU_WINDOW_SHOW_LOG_WINDOW"c);
 const Action ACTION_WINDOW_SHOW_BREAKPOINTS = new Action(IDEActions.WindowShowBreakpoints, "MENU_WINDOW_SHOW_BREAKPOINTS"c).disableByDefault();
 /// the Outline panel of the current D file (#266)
+/// the Errors tab: the messages of the last build (#27)
+const Action ACTION_WINDOW_SHOW_ERRORS = new Action(IDEActions.WindowShowErrors, "MENU_WINDOW_SHOW_ERRORS"c).disableByDefault();
 const Action ACTION_WINDOW_SHOW_OUTLINE = new Action(IDEActions.WindowShowOutline, "MENU_WINDOW_SHOW_OUTLINE"c);
 // the Breakpoints panel's context menu (#78)
 const Action ACTION_BREAKPOINT_GO_TO = new Action(IDEActions.BreakpointGoTo, "MENU_BREAKPOINT_GO_TO"c);
@@ -308,6 +314,9 @@ const Action ACTION_GET_PAREN_COMPLETION = (new Action(IDEActions.GetParenComple
 const Action ACTION_GO_TO_LINE = (new Action(IDEActions.GotoLine,  "GO_TO_LINE"c, ""c, KeyCode.KEY_L,  KeyFlag.Control|KeyFlag.Option)).disableByDefault();
 const Action ACTION_GO_TO_PREV_POSITION = (new Action(IDEActions.GotoPrevPosition,  "GO_TO_PREV_POSITION"c, ""c, KeyCode.LEFT,  KeyFlag.Alt)).disableByDefault();
 const Action ACTION_GO_TO_NEXT_POSITION = (new Action(IDEActions.GotoNextPosition,  "GO_TO_NEXT_POSITION"c, ""c, KeyCode.RIGHT,  KeyFlag.Alt)).disableByDefault();
+/// the errors of the last build (#27); F8 as in VS Code
+const Action ACTION_GO_TO_NEXT_ERROR = (new Action(IDEActions.GotoNextError, "GO_TO_NEXT_ERROR"c, ""c, KeyCode.F8, 0)).disableByDefault();
+const Action ACTION_GO_TO_PREV_ERROR = (new Action(IDEActions.GotoPrevError, "GO_TO_PREV_ERROR"c, ""c, KeyCode.F8, KeyFlag.Shift)).disableByDefault();
 
 const Action ACTION_FIND_TEXT = (new Action(IDEActions.FindInFiles,  "FIND_IN_FILES"c, "edit-find"c, KeyCode.KEY_F, KeyFlag.Control | KeyFlag.Shift)).disableByDefault();
 const Action ACTION_TOOLS_OPEN_DMD_TRACE_LOG = (new Action(IDEActions.ToolsOpenDMDTraceLog,  "OPEN_DMD_TRACE_LOG"c));
@@ -348,6 +357,8 @@ const Action[] STD_IDE_ACTIONS = [
     ACTION_GO_TO_LINE,
     ACTION_GO_TO_PREV_POSITION,
     ACTION_GO_TO_NEXT_POSITION,
+    ACTION_GO_TO_NEXT_ERROR,
+    ACTION_GO_TO_PREV_ERROR,
     ACTION_FIND_TEXT,
 ] ~ ACTION_WINDOW_SELECT_TABS;
 

@@ -3,6 +3,7 @@ module dlangide.ui.outputpanel;
 import dlangui;
 import dlangide.workspace.workspace;
 import dlangide.workspace.project;
+import dlangide.ui.errorspanel;
 import dlangide.ui.frame;
 import dlangide.ui.terminal;
 
@@ -23,14 +24,6 @@ enum ENABLE_INTERNAL_TERMINAL_TEST = false;
 /// event listener to navigate by error/warning position
 interface CompilerLogIssueClickHandler {
     bool onCompilerLogIssueClick(dstring projectname, dstring filename, int line, int column);
-}
-
-/// a compiler error / warning found in the build log
-struct CompilerLogIssue {
-    /// absolute, normalized file name
-    string filename;
-    /// true for errors, false for warnings and deprecations
-    bool error;
 }
 
 class ErrorPosition {
@@ -55,8 +48,7 @@ class CompilerLogWidget : LogWidget {
     @property string baseDirectory() { return _baseDirectory; }
     @property void baseDirectory(string dir) { _baseDirectory = dir; }
 
-    //auto ctr = ctRegex!(r"(.+)\((\d+)\): (Error|Warning|Deprecation): (.+)"d);
-    auto ctr = ctRegex!(r"(.+)\((\d+)(?:,(\d+))?\): (Error|Warning|Deprecation): (.+)"d);
+    auto ctr = ctRegex!(BUILD_ISSUE_PATTERN);
 
     /// forward to super c'tor
     this(string ID) {
@@ -203,32 +195,12 @@ class CompilerLogWidget : LogWidget {
     }
 
     /// all errors, warnings and deprecations in the log; relative file names are resolved against baseDirectory
-    CompilerLogIssue[] collectIssues() {
-        import std.path : isAbsolute, buildNormalizedPath, absolutePath;
-        import dlangui.core.types : toUTF8;
-        CompilerLogIssue[] res;
-        for (int i = 0; i < _content.length; i++) {
-            auto match = matchFirst(_content[i], ctr);
-            if (match.empty)
-                continue;
-            string fn = match[1].toUTF8.strip;
-            if (!fn.length)
-                continue;
-            if (!fn.isAbsolute)
-                fn = _baseDirectory.length ? absolutePath(fn, _baseDirectory) : absolutePath(fn);
-            res ~= CompilerLogIssue(buildNormalizedPath(fn), match[4] == "Error"d);
-        }
+    BuildIssue[] collectIssues() {
+        BuildIssue[] res;
+        for (int i = 0; i < _content.length; i++)
+            if (BuildIssue issue = parseBuildIssue(_content[i], _baseDirectory))
+                res ~= issue;
         return res;
-    }
-
-    /// returns first error line info from log
-    ErrorPosition firstError() {
-        for (int i = 0; i < _content.length; i++) {
-            ErrorPosition err = errorFromLine(i);
-            if (err)
-                return err;
-        }
-        return null;
     }
 
     //dlangui ~master: building configuration "default"...
@@ -292,7 +264,7 @@ class OutputPanel : DockWindow {
     @property TabWidget getTabs() { return _tabs;}
 
     /// errors and warnings in the compiler log (see CompilerLogWidget.collectIssues)
-    CompilerLogIssue[] compilerLogIssues() {
+    BuildIssue[] compilerLogIssues() {
         return _logWidget ? _logWidget.collectIssues() : null;
     }
 
@@ -329,17 +301,12 @@ class OutputPanel : DockWindow {
         return null;
     }
 
-    ErrorPosition firstError() {
-        if (_logWidget)
-            return _logWidget.firstError();
-        return null;
-    }
-
     void onTabClose(string tabId) {
         Log.d("OutputPanel onTabClose ", tabId);
-        // the Breakpoints tab (#78), the References tab (#747) and the Call Tree tab (#757; their destructors cancel
-        // running searches)
-        if (tabId == "search" || tabId == "breakpoints" || tabId == "references" || tabId == "calltree") {
+        // the Breakpoints tab (#78), the Errors tab (#27), the References tab (#747) and the Call Tree tab (#757; their
+        // destructors cancel running searches)
+        if (tabId == "search" || tabId == "breakpoints" || tabId == ErrorsWidget.ID || tabId == "references"
+                || tabId == "calltree") {
             _tabs.removeTab(tabId);
         }
     }

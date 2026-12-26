@@ -18,6 +18,7 @@ import ddc.lexer.tokenizer;
 
 import dlangide.workspace.workspace;
 import dlangide.workspace.project;
+import dlangide.ui.errorspanel : BuildIssue, lineAfterEdits;
 import dlangide.ui.commands;
 import dlangide.ui.settings;
 import dlangide.tools.d.dsyntax;
@@ -405,6 +406,16 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         if (operation.action == EditAction.ReplaceContent || operation.action == EditAction.SaveContent
                 || operation.action == EditAction.Reload)
             _savedMarks.remember(content.lineIcons);
+        if (operation.action == EditAction.SaveContent) {
+            immutable bool reloaded = _textReloaded;
+            _textReloaded = false;
+            rememberBuildIssueLines(reloaded);
+        } else {
+            // SaveContent follows a reload, but not its undo or redo, which are Reload operations too: the next edit ends it
+            _textReloaded = operation.action == EditAction.Reload;
+            if (operation.action == EditAction.ReplaceContent)
+                _buildIssueText = content.lines.dup; // loaded: the file's text
+        }
     }
 
     /// the file was deleted: Save / Keep, and Close (closes the tab, asking about unsaved changes as usual)
@@ -553,8 +564,106 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         return breakpoints;
     }
 
+    /// the last build's messages in this file (#27)
+    protected BuildIssue[] _buildIssues;
+    /// the lines of the file's text the messages' line numbers belong to (while a build runs: the text it reads)
+    protected const(dstring)[] _buildIssueText;
+
+    /// the text was reloaded from the file: the next SaveContent notification ends it
+    protected bool _textReloaded;
+    /// called when a save or a reload changed lines of the issues (#27)
+    void delegate() buildIssueLinesChanged;
+
+    /// the lines of the file as it is on disk (the editor can have unsaved changes, and the file can be changed by
+    /// another program and not reloaded yet); the editor's if it can't be read
+    protected const(dstring)[] linesOnDisk() {
+        auto file = new EditableContent(true);
+        scope (exit)
+            destroy(file);
+        return file.load(content.filename) ? file.lines.dup : content.lines.dup;
+    }
+
+    /// a build starts (#27): the positions in its messages will be those in the file as it is now, also if it is edited
+    /// and saved before the build ends
+    void buildStarted() {
+        setBuildIssues(null);
+        _buildIssueText = linesOnDisk();
+    }
+
+    /// marks the lines of `issues`, the last build's messages in this file (#27); the marks move with the text. Their
+    /// lines are looked up in the file and in the text, which can have changed (see lineAfterEdits; a line that is gone
+    /// isn't marked). A line can have several: its first one is drawn, so the errors come first
+    void setBuildIssues(BuildIssue[] issues) {
+        content.lineIcons.removeByType(LineIconType.error);
+        _buildIssues = issues;
+        if (issues.length) {
+            const(dstring)[] file = linesOnDisk();
+            bool gone;
+            foreach (issue; issues) {
+                issue.line = lineAfterEdits(issue.line, _buildIssueText, file, gone);
+                if (gone)
+                    issue.lineDeleted = true;
+            }
+            _buildIssueText = file;
+            foreach (errors; [true, false])
+                foreach (issue; issues) {
+                    if (issue.isError != errors || issue.lineDeleted)
+                        continue;
+                    int line = lineAfterEdits(issue.line, file, content.lines, gone);
+                    if (!gone)
+                        content.lineIcons.add(new LineIcon(LineIconType.error, line, issue));
+                }
+        }
+        invalidate();
+    }
+
+    /// the line `issue` is at now (#27): its mark's, or the place where its line was if it was deleted
+    int buildIssueLine(BuildIssue issue) {
+        LineIcon icon = buildIssueIcon(issue);
+        return icon ? icon.line : lineAfterEdits(issue.line, _buildIssueText, content.lines);
+    }
+
+    /// the mark of `issue`, or null
+    protected LineIcon buildIssueIcon(BuildIssue issue) {
+        foreach (icon; content.lineIcons.findByType(LineIconType.error))
+            if (icon.objectParam is issue)
+                return icon;
+        return null;
+    }
+
+    /// the text was saved: the issues' lines in the file are the marks' (#27). Not if it was saved as another file: theirs
+    /// is as it was. After a reload the lines are looked up by their text: it replaced the whole part between the first
+    /// and the last change, and the marks in it are not at their lines
+    protected void rememberBuildIssueLines(bool reloaded) {
+        import dlangide.tools.d.dcdreferences : normalizedFileName, sameFile;
+        // without messages a build can be running: _buildIssueText stays the text it reads
+        if (!_buildIssues.length || !sameFile(_buildIssues[0].filename, normalizedFileName(content.filename)))
+            return;
+        if (reloaded) {
+            setBuildIssues(_buildIssues);
+        } else {
+            foreach (issue; _buildIssues) {
+                int line = buildIssueLine(issue);
+                issue.lineDeleted = buildIssueIcon(issue) is null;
+                issue.line = line;
+            }
+            _buildIssueText = content.lines.dup;
+        }
+        if (buildIssueLinesChanged)
+            buildIssueLinesChanged();
+    }
+
+    /// the mark of a line with warnings or deprecations only has the warning color (#27);
     /// a disabled breakpoint is drawn as a frame where dlangui draws the enabled one's square (#78)
     override protected void drawLeftPaneIcon(DrawBuf buf, Rect rc, LineIcon icon) {
+        BuildIssue issue = icon && icon.type == LineIconType.error ? cast(BuildIssue)icon.objectParam : null;
+        if (issue && !issue.isError) {
+            uint color = style.customColor("build_log_warning_color", 0x606000);
+            static if (!WIDGET_STYLE_CONSOLE)
+                color = (color & 0xFFFFFF) | 0x80000000; // half transparent, as the theme's error mark
+            buf.fillRect(rc, color);
+            return;
+        }
         Breakpoint bp = icon && icon.type == LineIconType.breakpoint ? cast(Breakpoint)icon.objectParam : null;
         if (!bp || bp.enabled) {
             super.drawLeftPaneIcon(buf, rc, icon);
