@@ -58,14 +58,15 @@ Links:
 Try DlangIDE
 ============
 
-You need a D compiler and DUB. Install DMD from [https://dlang.org/download.html](https://dlang.org/download.html)
+You need a D compiler, DUB and git (DUB fetches one of the libraries, DCD, with it). Install DMD from [https://dlang.org/download.html](https://dlang.org/download.html)
 (DUB is included), or LDC or GDC. DlangIDE needs DMD 2.100.2 or newer, or LDC 1.30 or newer.
 
 Fetch, build and run the latest released version of DlangIDE:
 
     dub run dlangide --build=release
 
-There are no pre-built binaries for current versions.
+Windows: each [release](https://github.com/buggins/dlangide/releases) also has an installer and a .zip file, for x86_64 and x86.
+They need no git or D compiler to run DlangIDE; building projects needs a D compiler and DUB.
 
 Linux notes
 -----------
