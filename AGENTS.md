@@ -15,9 +15,9 @@ live in the sibling directory `../dlangui` (see `../dlangui/AGENTS.md` for the D
 - Author: Vadim Lopatin (`buggins`). Repository: https://github.com/buggins/dlangide. License: Boost 1.0.
 - GitHub collaborators: `dmi7ry`, `shiche`, `GrimMaple`, `and3md` (plus owner `buggins`).
   GrimMaple did the most recent maintenance (2023: dlangui 0.10.3 port, DCD bump, logger fix).
-- Maintained again since Nov 2026 (releases v0.9.0 to v0.11.2); before that mostly dormant from early 2024.
+- Maintained again since Nov 2026 (releases v0.9.0 to v0.12.0); before that mostly dormant from early 2024.
   Issue #437 (2026-08) asks about a new maintainer, or moving the repo to the `dlang-supplemental` org.
-- Current version: **v0.11.2** (tagged 2026-11-27 on 60a6733, annotated tag, release issue #619, PR #620; v0.11.1 on 9da19c3; v0.11.0 2026-11-25 on 09ada5b; v0.10.0 2026-11-22, v0.9.0 2026-11-09).
+- Current version: **v0.12.0** (tagged 2026-12-26 on f6eff97, annotated tag, release issue #795, PRs #796 and #798; v0.11.2 2026-11-27 on 60a6733, release issue #619, PR #620; v0.11.1 on 9da19c3; v0.11.0 2026-11-25 on 09ada5b; v0.10.0 2026-11-22, v0.9.0 2026-11-09).
   Old tag `v0.8.19` (`94ee171`, 2024-03-12) is not on `master` (only a dlangui dependency bump).
 - Release process: an issue with the notes and a PR bumping `views/VERSION` (no trailing newline); after the merge an
   annotated tag `vX.Y.Z` (message `vX.Y.Z`) on the merge commit, then `gh release create vX.Y.Z --verify-tag
@@ -103,8 +103,8 @@ Dependencies (`dub.json`):
   cycles, DCD#876; #748), until a DCD release has it; then back to a version range (`~>0.19.4` before). This brings in
   `dsymbol`, `libdparse` 0.25.1, `msgpack-d` and `emsi_containers`. An existing `dub.selections.json` that selects
   `"dcd": "0.19.4"` wins without a warning: run `dub upgrade` once (the selection then names the repository and commit).
-  dub needs `git` on the PATH to fetch it (#748). Don't tag a DlangIDE release with this pin: `dub run dlangide`
-  would then need git too; wait for a DCD release, or say in README that git is needed.
+  dub needs `git` on the PATH to fetch it (#748), also for `dub run dlangide` since v0.12.0, which was released with
+  this pin: the README says so (#797). When a DCD release replaces the pin, remove that from the README.
 - Version identifiers:
   - `EmbedStandardResources` (all platforms)
   - `freetype` configuration (#519): `USE_FREETYPE` on Windows. Until #519 it was set for every Windows build, but FreeType never loaded (dlangui #825, fixed by dlangui PR #826), so Windows always used Win32 GDI fonts.
