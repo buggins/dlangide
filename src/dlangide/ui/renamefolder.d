@@ -215,7 +215,8 @@ class FolderRename : FileRename {
         Renames the folder. `sourcePaths` are the source folders of its project, `allSourcePaths` those of every
         project of the workspace (a folder that is or holds one is not renamed: the project file would have to
         follow); `projectFiles` (of every project) are for the warning about project files naming the folder;
-        `workspaceFiles` are the D files of the workspace's projects.
+        `workspaceFiles` are the D files of the workspace's projects that can use the package (see
+        `dlangide.ui.renamescope`).
     */
     void startFolder(const(string)[] sourcePaths, const(string)[] allSourcePaths, const(string)[] projectFiles,
             const(string)[] workspaceFiles) {
@@ -292,6 +293,8 @@ class FolderRename : FileRename {
             if (found.edits.length)
                 _changes ~= FileChange(fileName, ed, text, found.edits);
         }
+        dstring note = otherFilesNote(_oldPackage, (string source) => packageRenameEdits(source, _oldPackage, target,
+                false, true));
         if (!_newPackage.length) {
             // no identifier: the package's name can't follow
             if (_changes.length) {
@@ -299,11 +302,11 @@ class FolderRename : FileRename {
                         "files", _changes.length));
                 return;
             }
-            askOrRename(plainQuestion(), mentioned);
+            askOrRename(plainQuestion() ~ note, mentioned || note.length);
             return;
         }
         if (!_changes.length) { // no module of the package is declared or imported anywhere
-            askOrRename(plainQuestion(), mentioned);
+            askOrRename(plainQuestion() ~ note, mentioned || note.length);
             return;
         }
         size_t edits;
@@ -322,6 +325,7 @@ class FolderRename : FileRename {
             message ~= "\n\n"d ~ trMsg("RENAME_FILE_NOT_CHANGED", "module", _oldPackage, "count", notChanged);
         if (skipped)
             message ~= "\n\n"d ~ trMsg("RENAME_FILE_SKIPPED", "count", skipped, "file", skippedFile);
+        message ~= note;
         if (mentioned)
             message ~= "\n\n"d ~ trMsg("RENAME_FILE_PROJECT_FILE", "file", _mentionedIn, "name", oldBase());
         ask(message);
@@ -333,14 +337,17 @@ class FolderRename : FileRename {
         return name.length && (name == pkg || name.startsWith(pkg ~ "."));
     }
 
-    /// a plain rename: at once, or after the question `message` if a project file names the folder
-    protected void askOrRename(dstring message, bool mentioned) {
-        if (!mentioned) {
+    /// a plain rename: at once, or with `needsQuestion` after the question `message` (with the project files that name
+    /// the folder)
+    protected void askOrRename(dstring message, bool needsQuestion) {
+        if (!needsQuestion) {
             renameFiles();
             return;
         }
         // e.g. "stringImportPaths": ["views"]
-        ask(message ~ "\n\n"d ~ trMsg("RENAME_FILE_PROJECT_FILE", "file", _mentionedIn, "name", oldBase()));
+        if (_mentionedIn.length)
+            message ~= "\n\n"d ~ trMsg("RENAME_FILE_PROJECT_FILE", "file", _mentionedIn, "name", oldBase());
+        ask(message);
     }
 
     /// checks every file and editor, renames the folder, saves its files' editors under their new names, then

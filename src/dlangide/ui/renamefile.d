@@ -84,6 +84,9 @@ class FileRename {
 
     /// the editor of an open file, or null
     DSourceEdit delegate(string fileName) editorOf;
+    /// the D files of the workspace's projects that have nothing to do with the renamed module's (#778): not changed
+    /// and not checked, but the question names them if they import a module of the old name
+    const(string)[] otherFiles;
     /// the file was renamed (and its editor, if any, saved under the new name): the IDE follows (tab, project tree,
     /// breakpoints and bookmarks)
     void delegate(string oldPath, string newPath, DSourceEdit editor) fileRenamed;
@@ -161,7 +164,7 @@ class FileRename {
 
     /**
         Renames the file: a plain file at once; a module after scanning `workspaceFiles` (the D files of the
-        workspace's projects) and asking. `projectFile` and its folder are for the warning about the project file
+        workspace's projects that can use it, see `dlangide.ui.renamescope`) and asking. `projectFile` and its folder are for the warning about the project file
         naming the old file.
     */
     void start(const(string)[] sourcePaths, string projectFile, const(string)[] workspaceFiles) {
@@ -234,6 +237,7 @@ class FileRename {
                 return;
             scan(f, ed, text, false);
         }
+        scope findOther = (string source) => moduleRenameEdits(source, _oldModule, targetModule, false, true);
         if (_newModule is null) {
             // another extension, or no identifier: the module's name can't follow
             if (_changes.length) {
@@ -242,7 +246,11 @@ class FileRename {
                 return;
             }
             _hasOwn = false; // its declaration stays
-            renameFiles();
+            dstring note = otherFilesNote(_oldModule, findOther);
+            if (note.length)
+                ask(trMsg("RENAME_FILE_PLAIN_QUESTION", "name", oldBase(), "newName", newBase()) ~ note);
+            else
+                renameFiles();
             return;
         }
         size_t edits = _hasOwn ? _own.edits.length : 0;
@@ -262,13 +270,36 @@ class FileRename {
             message ~= "\n\n"d ~ trMsg("RENAME_FILE_NOT_CHANGED", "module", _oldModule, "count", notChanged);
         if (skipped)
             message ~= "\n\n"d ~ trMsg("RENAME_FILE_SKIPPED", "count", skipped, "file", skippedFile);
+        message ~= otherFilesNote(_oldModule, findOther);
         if (projectFileMentions(projectFile))
             message ~= "\n\n"d ~ trMsg("RENAME_FILE_PROJECT_FILE", "file", toUTF32(projectFile.baseName),
                     "name", oldBase());
         ask(message);
     }
 
-    /// the question `message`, with the Rename (Move) and Cancel buttons
+    /// for the question: how many of `otherFiles` import the module or package `name`, going by the edits `find` finds
+    /// for a source; empty if none do
+    protected dstring otherFilesNote(string name, scope ModuleEdits delegate(string source) find) {
+        size_t count;
+        string first;
+        foreach (f; otherFiles) {
+            DSourceEdit ed = editorOf(f);
+            string text;
+            try {
+                text = currentText(f, ed);
+            } catch (Exception e) {
+                // swallowed: the file isn't changed anyway
+                continue;
+            }
+            if (!find(ed ? text : withoutByteOrderMark(text)).edits.length)
+                continue;
+            if (!count++)
+                first = f.baseName;
+        }
+        return count ? "\n\n"d ~ trMsg("RENAME_FILE_OTHER_PROJECTS", "module", name, "count", count, "file", first)
+            : null;
+    }
+
     /// for a move: true, with the error shown, if the module of the workspace file `f` (text `source`, empty if it
     /// can't be read) clashes with the new name (see moduleNamesClash)
     private bool newNameTaken(string f, string source) {
@@ -280,6 +311,7 @@ class FileRename {
         return true;
     }
 
+    /// the question `message`, with the Rename (Move) and Cancel buttons
     protected void ask(dstring message) {
         _window.showMessageBox(UIString.fromId(titleId()), UIString.fromRaw(message),
                 [okAction(), ACTION_CANCEL], 0, delegate(const Action result) {
