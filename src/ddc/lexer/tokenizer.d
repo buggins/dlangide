@@ -972,6 +972,8 @@ class Token {
     @property bool isDocumentationComment() { return false; }
     /// returns true if this is multiline
     @property bool isMultilineComment() { return false; }
+    ///
+    @property bool isClosedComment() { return false; }
 
     // error handling
 
@@ -1103,7 +1105,16 @@ class CommentToken : Token {
     protected dstring _text;
     protected bool _isDocumentationComment;
     protected bool _isMultilineComment;
+    protected bool _isClosed;
 
+    /// for a multiline comment: false if the file ends before the end of the comment
+    override @property bool isClosedComment() {
+        return _isClosed;
+    }
+
+    @property void isClosedComment(bool f) {
+        _isClosed = f;
+    }
 
     override @property bool isDocumentationComment() {
         return _isDocumentationComment;
@@ -1135,6 +1146,7 @@ class CommentToken : Token {
         CommentToken res = new CommentToken(_file, _line, _pos, _text.dup);
         res._isDocumentationComment = _isDocumentationComment;
         res._isMultilineComment = _isMultilineComment;
+        res._isClosed = _isClosed;
         return res;
     }
     public override @property string toString() {
@@ -1573,6 +1585,7 @@ class Tokenizer
     protected int _len; // current line length
     protected int _pos; // current line read position
     protected int _prevLineLength; // previous line length
+    protected int _lastLineLength; // length of the last line of the file, once its end is reached; -1 before
     protected uint _state; // tokenizer state
     
     enum : int {
@@ -1635,6 +1648,7 @@ class Tokenizer
         _line = lineStream.line;
         _pos = 0;
         _prevLineLength = 0;
+        _lastLineLength = -1;
         _lineText = null;
         nextLine();
         _pos = pos;
@@ -1653,6 +1667,8 @@ class Tokenizer
                 throw new SourceEncodingException(_lineStream.errorMessage, _lineStream.file, _lineStream.errorLine, _lineStream.errorPos);
             if (_lineStream.eof) {
                 // end of file
+                if (_lastLineLength < 0)
+                    _lastLineLength = _prevLineLength;
                 _pos = 0;
                 _len = 0;
                 return false;
@@ -1692,7 +1708,8 @@ class Tokenizer
     
     protected Token emitEof() {
         // TODO: check for current state
-        return new EofToken(_lineStream.file, _startLine, _startPos + 2);
+        // after the last line (_startPos is 0 if the last token already read on to the end of the file), or at __EOF__
+        return new EofToken(_lineStream.file, _startLine, (_lastLineLength < 0 ? _startPos : _lastLineLength) + 1);
     }
     
     protected Token processWhiteSpace(dchar firstChar) {
@@ -1741,6 +1758,7 @@ class Tokenizer
         _sharedCommentToken.setPos(_startLine, _startPos);
         _sharedCommentToken.isDocumentationComment = _pos + 1 < _lineText.length && _lineText[_pos + 1] == '*';
         _sharedCommentToken.isMultilineComment = true;
+        _sharedCommentToken.isClosedComment = false;
         _commentAppender.reset();
         int textStart = _pos + 1;
         for (;;) {
@@ -1756,6 +1774,7 @@ class Tokenizer
                 if (_enableCommentText)
                     _commentAppender.append(_lineText[textStart .. textEnd]);
                 _pos = textEnd + 2;
+                _sharedCommentToken.isClosedComment = true;
                 break;
             }
             if (!nextLine()) {
@@ -1776,6 +1795,7 @@ class Tokenizer
         _sharedCommentToken.setPos(_startLine, _startPos);
         _sharedCommentToken.isDocumentationComment = _pos + 1 < _lineText.length && _lineText[_pos + 1] == '+';
         _sharedCommentToken.isMultilineComment = true;
+        _sharedCommentToken.isClosedComment = false;
         _commentAppender.reset();
         int textStart = _pos + 1;
         int level = 1;
@@ -1797,6 +1817,7 @@ class Tokenizer
                 if (_enableCommentText)
                     _commentAppender.append(_lineText[textStart .. textEnd]);
                 _pos = textEnd + 2;
+                _sharedCommentToken.isClosedComment = true;
                 break;
             }
             if (!nextLine()) {
@@ -1982,18 +2003,21 @@ class Tokenizer
         _pos++;
         if (_pos >= _len)
             return parserError("Unexpected end of line in binary number", _sharedIntegerToken);
-        int digits = 0;
         ulong number = 0;
+        bool overflow = false;
         int i = _pos;
         for (;i < _len; i++) {
             dchar ch = _lineText[i];
+            if (ch == '_')
+                continue;
             if (ch != '0' && ch != '1')
                 break;
+            if (number >> 63)
+                overflow = true;
             number = (number << 1) | (ch == '1' ? 1 : 0);
-            digits++;
         }
         _pos = i;
-        if (digits > 64)
+        if (overflow)
             return parserError("number is too big", _sharedIntegerToken);
         _sharedIntegerToken.setValue(number);
         return processIntegerSuffix();
@@ -2005,32 +2029,53 @@ class Tokenizer
         _pos++;
         if (_pos >= _len)
             return parserError("Unexpected end of line in hex number", _sharedIntegerToken);
-        int digits = 0;
         ulong number = 0;
-        int i = _pos;
-        for (;i < _len; i++) {
-            dchar ch = _lineText[i];
-            uint digit = 0;
-            if (ch >= '0' && ch <= '9')
-                digit = ch - '0';
-            else if (ch >= 'a' && ch <= 'f')
-                digit = ch - 'a' + 10;
-            else if (ch >= 'A' && ch <= 'F')
-                digit = ch - 'A' + 10;
-            else if (ch == '_')
+        real value = 0; // for a floating point literal
+        bool overflow = false;
+        for (; _pos < _len; _pos++) {
+            dchar ch = _lineText[_pos];
+            if (ch == '_')
                 continue;
-            else
+            immutable int digit = StringAppender.parseHexDigit(ch);
+            if (digit < 0)
                 break;
+            if (number >> 60)
+                overflow = true;
             number = (number << 4) | digit;
-            digits++;
+            value = value * 16 + digit;
         }
-        _pos = i;
-        if (digits > 16)
+        immutable dchar next = _pos < _len ? _lineText[_pos] : 0;
+        immutable dchar next2 = _pos + 1 < _len ? _lineText[_pos + 1] : 0;
+        // 0x1.8p3; a range 0x1..0x2 or a property 0x1.max isn't one
+        if (next == 'p' || next == 'P' || (next == '.' && StringAppender.parseHexDigit(next2) >= 0))
+            return processHexFloatSecondPart(value);
+        if (overflow)
             return parserError("number is too big to fit 64 bits", _sharedIntegerToken);
         _sharedIntegerToken.setValue(number);
         return processIntegerSuffix();
     }
-    
+
+    /// after the integer part of a hexadecimal floating point literal: the fraction, and the exponent, which is required
+    private Token processHexFloatSecondPart(real value) {
+        if (_lineText[_pos] == '.') {
+            real scale = 1;
+            for (_pos++; _pos < _len; _pos++) {
+                dchar ch = _lineText[_pos];
+                if (ch == '_')
+                    continue;
+                immutable int digit = StringAppender.parseHexDigit(ch);
+                if (digit < 0)
+                    break;
+                scale /= 16;
+                value += digit * scale;
+            }
+        }
+        if (_pos >= _len || (_lineText[_pos] != 'p' && _lineText[_pos] != 'P'))
+            return parserError("No exponent in hexadecimal floating point literal", _sharedRealToken);
+        _pos++;
+        return processDecFloatExponent(value, 2);
+    }
+
     protected Token processOctNumber() {
         _sharedIntegerToken.setPos(_startLine, _startPos);
         if (_pos >= _len)
@@ -2070,7 +2115,7 @@ class Tokenizer
         ubyte precision = 1;
         bool imaginary = false;
         dchar next = _pos < _len ? _lineText[_pos] : 0;
-        if (next == 'f') {
+        if (next == 'f' || next == 'F') {
             _pos++;
             precision = 0;
         } else if (next == 'L') {
@@ -2090,7 +2135,7 @@ class Tokenizer
     }
     
     // after E char
-    protected Token processDecFloatExponent(real value) {
+    protected Token processDecFloatExponent(real value, real base = 10) {
         dchar next = _pos < _len ? _lineText[_pos] : 0;
         int sign = 1;
         if (next == '+') {
@@ -2127,13 +2172,13 @@ class Tokenizer
         if (digits == 0)
             return parserError("Invalid exponent", _sharedRealToken);
         _pos = i;
-        value *= pow(10., cast(long)number * sign);
+        value *= pow(base, cast(long)number * sign);
         return processDecFloatSuffix(value);
     }
         
-    protected Token processDecFloatSecondPart(ulong firstPart) {
+    protected Token processDecFloatSecondPart(real firstPart) {
         if (_pos >= _len) {
-            _sharedRealToken.setValue(cast(real)firstPart);
+            _sharedRealToken.setValue(firstPart);
             return _sharedRealToken;
         }
         ulong divider = 1;
@@ -2155,7 +2200,7 @@ class Tokenizer
             divider *= 10;
         }
         _pos = i;
-        real value = cast(real)firstPart + (cast(real)number / divider);
+        real value = firstPart + (cast(real)number / divider);
         dchar next = _pos < _len ? _lineText[_pos] : 0;
         if (next == 0) {
             // neither exponent nor suffix
@@ -2174,45 +2219,43 @@ class Tokenizer
         _sharedRealToken.setPos(_startLine, _startPos);
         //if (_pos >= _len)
         //    return parserError("Unexpected end of line in number", _sharedIntegerToken);
-        int digits = 1;
         ulong number = c - '0';
-        int i = _pos;
+        real value = number; // for a floating point literal
         bool overflow = false;
         if (_line == _startLine) {
-            for (;i < _len; i++) {
-                dchar ch = _lineText[i];
-                uint digit = 0;
-                if (ch >= '0' && ch <= '9')
-                    digit = ch - '0';
-                else if (ch == '_')
+            for (; _pos < _len; _pos++) {
+                dchar ch = _lineText[_pos];
+                if (ch == '_')
                     continue;
-                else
+                if (ch < '0' || ch > '9')
                     break;
-                number *= 10;
-                if (digits >= 18) {
-                    if ((number * 10) / 10 != number) {
-                        overflow = true;
-                        break;
-                    }
-                }
-                number += digit;
-                digits++;
+                immutable uint digit = ch - '0';
+                if (number > (ulong.max - digit) / 10)
+                    overflow = true;
+                number = number * 10 + digit;
+                value = value * 10 + digit;
             }
-            _pos = i;
+        }
+        immutable dchar next = _line == _startLine && _pos < _len ? _lineText[_pos] : 0;
+        if (next == 'e' || next == 'E') {
+            _pos++;
+            return processDecFloatExponent(value);
+        }
+        if (next == 'f' || next == 'F' || next == 'i')
+            return processDecFloatSuffix(value);
+        if (next == '.') {
+            immutable dchar next2 = _pos + 1 < _len ? _lineText[_pos + 1] : 0;
+            // 1.5 or 1.; a range 1..2 or a property 1.max isn't a floating point literal
+            if (next2 != '.' && next2 != '_' && !isIdentStartChar(next2)) {
+                _pos++;
+                return processDecFloatSecondPart(value);
+            }
         }
         if (overflow)
             return parserError("number is too big to fit 64 bits", _sharedIntegerToken);
         _sharedIntegerToken.setValue(number);
-        dchar next = _line == _startLine && _pos < _len ? _lineText[_pos] : 0;
         if (next == 0)
             return _sharedIntegerToken;
-        if (next == 'e' || next == 'E') {
-            _pos++;
-            return processDecFloatExponent(number);
-        } else if (next == '.') {
-            _pos++;
-            return processDecFloatSecondPart(number);
-        }
         return processIntegerSuffix();
     }
         
@@ -2831,7 +2874,8 @@ class Tokenizer
             // white space (treat EOL as whitespace, too)
             return processWhiteSpace(ch);
         }
-        dchar next = _pos < _len ? _lineText[_pos] : 0;
+        // on the same line: nextChar() goes to the next one after the last character
+        dchar next = _line == _startLine && _pos < _len ? _lineText[_pos] : 0;
         if (ch == '/') {
             if (next == '/')
                 return processOneLineComment();
@@ -2896,7 +2940,8 @@ class Tokenizer
             _sharedOpToken.opCode = op;
             return _sharedOpToken;
         }
-        return parserError("Invalid token", _line, _pos);
+        // not _line, _pos: nextChar() goes to the next line after the last character
+        return parserError("Invalid token", _startLine, _startPos + 1);
     }
 
     /// tokenize all
@@ -3590,4 +3635,51 @@ unittest {
     check(`'\ab')`, `E.`);
     check(`'\n) x`, `Ex`);
     check(`'\`, `E`);
+}
+
+/// numbers (#789)
+unittest {
+    static string tokens(string code) {
+        auto tokenizer = new Tokenizer(code, "test.d");
+        tokenizer.errorTolerant = true;
+        string res;
+        foreach (token; tokenizer.allTokens) {
+            res ~= token.type == TokenType.INTEGER ? "I" ~ to!string(token.intValue)
+                : token.type == TokenType.FLOAT ? "F" ~ to!string(token.doubleValue)
+                : token.type == TokenType.INVALID ? "E"
+                : token.type == TokenType.IDENTIFIER ? toUTF8(token.text) : ".";
+        }
+        return res;
+    }
+    void check(string code, string expected, uint line = __LINE__) {
+        string found = tokens(code);
+        assert(found == expected, to!string(line) ~ ": " ~ code ~ " -> " ~ found);
+    }
+    check("0b0001_1111", "I31");
+    check("0b1111111111111111111111111111111111111111111111111111111111111111", "I18446744073709551615");
+    check("0b11111111111111111111111111111111111111111111111111111111111111111", "E");
+    check("0x1.8p3;", "F12.");
+    check("0x1p-1L", "F0.5");
+    check("0xA_0.8p+1f,", "F321.");
+    check("0x1.8;", "E");
+    check("0x1.8p", "E");
+    check("0x10..0x20", "I16.I32");
+    check("0x10.max", "I16.max");
+    check("0xffff_ffff_ffff_ffff", "I18446744073709551615");
+    check("0x1_0000_0000_0000_0000", "E");
+    check("100.msecs", "I100.msecs");
+    check("1.f", "I1.f");
+    check("0..5", "I0.I5");
+    check("1.;", "F1.");
+    check("1.", "F1");
+    check("1.5e1;", "F15.");
+    check("2f+2F", "F2.F2");
+    check("6148914691236517205", "I6148914691236517205");
+    check("18446744073709551615UL", "I18446744073709551615");
+    check("18446744073709551616", "E");
+    check("100000000000000000000.5", "F1e+20");
+    check("100000000000000000000e1", "F1e+21");
+    check("7\n8", "I7I8");
+    check("0\nx1", "I0x1");
+    check("100\n.msecs", "I100..msecs");
 }
