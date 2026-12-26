@@ -1,11 +1,12 @@
 /**
     Workspace Explorer's Rename for files (#761): one rename, from the scan of the workspace's D files to the
     question, the checks and the changes. A D module's declaration and imports follow its new name; the edits are
-    computed by `dlangide.tools.d.renamemodule`.
+    computed by `dlangide.tools.d.renamemodule`. Move (#328) is a rename to another folder of the source folder: the
+    module's new full name is typed, its folders are created.
 */
 module dlangide.ui.renamefile;
 
-import std.path : baseName, dirName, extension, stripExtension;
+import std.path : baseName, dirName, extension, relativePath, stripExtension;
 import std.utf : toUTF32, toUTF8;
 
 import dlangui.core.events : Action;
@@ -20,6 +21,8 @@ import dlangide.ui.messages : trMsg;
 
 /// the Rename button of the question
 const Action ACTION_RENAME_FILE_OK = new Action(StandardAction.Yes, "RENAME_BUTTON"c);
+/// the Move button of the question (#328)
+const Action ACTION_MOVE_OK = new Action(StandardAction.Yes, "MOVE_BUTTON"c);
 
 /// true for the extensions of D modules
 bool isDModuleExtension(string ext) {
@@ -69,7 +72,8 @@ bool mentionsFile(string projectFileText, string relativePath) {
 
 /**
     One rename of a project file. `start` either renames a plain file at once, or scans the workspace's D files for
-    the module's declaration and imports and asks first. Nothing is changed when a check fails.
+    the module's declaration and imports and asks first. Nothing is changed when a check fails. After `moveAs`, a
+    move of a module (#328).
 */
 class FileRename {
     protected Window _window;
@@ -95,18 +99,58 @@ class FileRename {
     protected FileChange _own;
     protected bool _hasOwn;
 
+    /// a move (#328): the new full name of the module (of the package, for a folder), as typed; null for a rename
+    protected string _movedName;
+    /// a move: the source folder the module's (or package's) old and new paths are in
+    protected string _moveSourcePath;
+    /// a move: the source folders of all the workspace's projects, for the module names of the other files
+    protected const(string)[] _allSourcePaths;
+    /// a move: the folders created for the new path, removed again if the move fails
+    protected string[] _createdFolders;
+
     this(Window window, string oldPath, string newPath) {
         _window = window;
         _oldPath = normalizedFileName(oldPath);
         _newPath = normalizedFileName(newPath);
     }
 
-    protected void showError(dstring message) {
-        _window.showMessageBox(UIString.fromId("RENAME_FILE_TITLE"c), UIString.fromRaw(message));
+    /**
+        Makes this a move (#328): the module (the folder's package) gets the full name `newName`, typed; the new
+        path given to the constructor is the name's path under `sourcePath`, the source folder of the old path.
+        `allSourcePaths` (of all the workspace's projects) give the module names of the other files: a module or
+        package with the new name, or one that is a package of it, stops the move.
+    */
+    void moveAs(string newName, string sourcePath, const(string)[] allSourcePaths) {
+        _movedName = newName;
+        _moveSourcePath = normalizedFileName(sourcePath);
+        _allSourcePaths = allSourcePaths;
     }
 
-    protected dstring oldBase() { return toUTF32(_oldPath.baseName); }
-    protected dstring newBase() { return toUTF32(_newPath.baseName); }
+    protected bool moving() const { return _movedName.length > 0; }
+
+    /// the title of the messages
+    protected string titleId() { return moving ? "MOVE_MODULE_TITLE" : "RENAME_FILE_TITLE"; }
+
+    /// the button that confirms the question
+    protected const(Action) okAction() { return moving ? ACTION_MOVE_OK : ACTION_RENAME_FILE_OK; }
+
+    protected void showError(dstring message) {
+        _window.showMessageBox(UIString.fromId(titleId()), UIString.fromRaw(message));
+    }
+
+    /// the old and new names in the messages: the file names; for a move, the paths in the source folder
+    protected dstring oldBase() { return displayName(_oldPath); }
+    /// ditto
+    protected dstring newBase() { return displayName(_newPath); }
+
+    protected dstring displayName(string path) {
+        return toUTF32(moving ? relativePath(path, _moveSourcePath) : path.baseName);
+    }
+
+    /// the "already exists" message for the new path
+    protected dstring existsMessage() {
+        return trMsg(moving ? "MOVE_EXISTS" : "RENAME_FILE_EXISTS", "name", newBase());
+    }
 
     /// the text of a file as it is now: its editor's, or read from disk (with a byte order mark); throws if it can't
     /// be read
@@ -132,7 +176,21 @@ class FileRename {
         }
         string declared = isDModuleExtension(_oldPath.extension)
             ? declaredModuleName(ownEditor ? ownText : withoutByteOrderMark(ownText)) : null;
-        moduleNames(_oldPath, _newPath, declared, sourcePaths, _oldModule, _newModule);
+        if (moving) {
+            import dlangide.ui.renamefolder : movableName;
+            // its path's name, compared as the file system does (letter case on Windows), as Move offered it
+            string implicit = movableName(_oldPath, false, [_moveSourcePath]);
+            string declaredOrImplicit = declared.length ? declared : implicit;
+            if (declaredOrImplicit != implicit) {
+                // the module's name isn't its path: its new path doesn't give its new name
+                showError(trMsg("MOVE_NAME_NOT_PATH", "file", oldBase(), "module", declared, "pathModule", implicit));
+                return;
+            }
+            _oldModule = implicit;
+            _newModule = _movedName;
+        } else {
+            moduleNames(_oldPath, _newPath, declared, sourcePaths, _oldModule, _newModule);
+        }
         if (_oldModule is null) {
             renameFiles(); // no module: the file alone
             return;
@@ -164,11 +222,16 @@ class FileRename {
             try {
                 text = currentText(f, ed);
             } catch (Exception e) {
+                // a move checks its name from its path all the same: the new name mustn't clash with it
+                if (moving && newNameTaken(f, ""))
+                    return;
                 // swallowed: counted, its imports are not changed (the question says so)
                 skipped++;
                 skippedFile = f.baseName;
                 continue;
             }
+            if (moving && newNameTaken(f, ed ? text : withoutByteOrderMark(text)))
+                return;
             scan(f, ed, text, false);
         }
         if (_newModule is null) {
@@ -185,8 +248,13 @@ class FileRename {
         size_t edits = _hasOwn ? _own.edits.length : 0;
         foreach (c; _changes)
             edits += c.edits.length;
-        dstring message = trMsg("RENAME_FILE_QUESTION", "name", oldBase(), "newName", newBase(),
-                "module", _oldModule, "newModule", _newModule, "count", edits, "files", _changes.length);
+        // a move's question in two lines: the paths in it can be long (a message box doesn't wrap its lines)
+        dstring message = moving
+            ? trMsg("MOVE_MODULE_QUESTION", "name", oldBase(), "newName", newBase()) ~ "\n\n"d
+                ~ trMsg("MOVE_MODULE_CHANGES", "module", _oldModule, "newModule", _newModule, "count", edits,
+                    "files", _changes.length)
+            : trMsg("RENAME_FILE_QUESTION", "name", oldBase(), "newName", newBase(), "module", _oldModule,
+                "newModule", _newModule, "count", edits, "files", _changes.length);
         import std.algorithm : canFind;
         if (!_oldModule.canFind('.') && _changes.length) // only where other files import it
             message ~= "\n\n"d ~ trMsg("RENAME_FILE_NO_PACKAGE", "module", _oldModule);
@@ -197,12 +265,68 @@ class FileRename {
         if (projectFileMentions(projectFile))
             message ~= "\n\n"d ~ trMsg("RENAME_FILE_PROJECT_FILE", "file", toUTF32(projectFile.baseName),
                     "name", oldBase());
-        _window.showMessageBox(UIString.fromId("RENAME_FILE_TITLE"c), UIString.fromRaw(message),
-                [ACTION_RENAME_FILE_OK, ACTION_CANCEL], 0, delegate(const Action result) {
-                    if (result.id == ACTION_RENAME_FILE_OK.id)
+        ask(message);
+    }
+
+    /// the question `message`, with the Rename (Move) and Cancel buttons
+    /// for a move: true, with the error shown, if the module of the workspace file `f` (text `source`, empty if it
+    /// can't be read) clashes with the new name (see moduleNamesClash)
+    private bool newNameTaken(string f, string source) {
+        import dlangide.ui.renamefolder : isPackageFile, moduleNameOf;
+        string name = moduleNameOf(normalizedFileName(f), source, _allSourcePaths);
+        if (!moduleNamesClash(name, _newModule, isPackageFile(f)))
+            return false;
+        showError(trMsg("MOVE_NAME_TAKEN", "name", _newModule, "file", toUTF32(f.baseName), "module", name));
+        return true;
+    }
+
+    protected void ask(dstring message) {
+        _window.showMessageBox(UIString.fromId(titleId()), UIString.fromRaw(message),
+                [okAction(), ACTION_CANCEL], 0, delegate(const Action result) {
+                    if (result.id == okAction().id)
                         renameFiles();
                     return true;
                 });
+    }
+
+    /**
+        Creates the missing folders of `dir`, the new path's folder of a move, from the outermost one; remembered in
+        `_createdFolders`. Returns false (reported, the folders created so far removed) if one can't be created.
+    */
+    protected bool createFolders(string dir) {
+        import std.file : exists, mkdir;
+        string[] missing;
+        for (string d = dir; !exists(d); d = d.dirName) {
+            missing ~= d;
+            if (d.dirName == d)
+                break;
+        }
+        foreach_reverse (d; missing) {
+            try {
+                mkdir(d);
+            } catch (Exception e) {
+                // swallowed: reported, nothing is moved
+                showError(trMsg("MOVE_FOLDER_FAILED", "name", toUTF32(relativePath(d, _moveSourcePath)),
+                        "error", e.msg));
+                removeCreatedFolders();
+                return false;
+            }
+            _createdFolders ~= d;
+        }
+        return true;
+    }
+
+    /// removes the folders `createFolders` created, after a failed move (they are empty again)
+    protected void removeCreatedFolders() {
+        import std.file : rmdir;
+        foreach_reverse (d; _createdFolders) {
+            try {
+                rmdir(d);
+            } catch (Exception e) {
+                // swallowed: the folder stays (not empty: something was put into it meanwhile)
+            }
+        }
+        _createdFolders = null;
     }
 
     /// true if the project file names the old file (e.g. as `mainSourceFile`): it is not changed
@@ -252,7 +376,7 @@ class FileRename {
         import std.file : exists;
         import dlangui.core.filewatch : FileChangeKind;
         if (exists(_newPath)) { // created since the name was checked
-            showError(trMsg("RENAME_FILE_EXISTS", "name", newBase()));
+            showError(existsMessage());
             return;
         }
         DSourceEdit ownEditor = editorOf(_oldPath);
@@ -274,8 +398,12 @@ class FileRename {
                 showError(trMsg("RENAME_FILE_CHANGED", "file", toUTF32(c.fileName.baseName)));
                 return;
             }
-        if (!renameOwnFile(ownEditor))
+        if (moving && !createFolders(_newPath.dirName))
             return;
+        if (!renameOwnFile(ownEditor)) {
+            removeCreatedFolders();
+            return;
+        }
         if (fileRenamed)
             fileRenamed(_oldPath, _newPath, ownEditor);
         size_t done;

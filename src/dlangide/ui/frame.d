@@ -2327,6 +2327,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 case IDEActions.ProjectFolderRenameItem:
                     renameProjectItem(a.objectParam);
                     return true;
+                case IDEActions.ProjectFolderMoveItem:
+                    moveProjectItem(a.objectParam);
+                    return true;
                 case IDEActions.ProjectFolderRefresh:
                     refreshProjectItem(a.objectParam);
                     return true;
@@ -2563,9 +2566,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     void renameProjectItem(const Object obj) {
         import std.file : exists;
         import std.string : strip;
-        import dlangide.tools.d.dcdreferences : normalizedFileName;
         import dlangide.tools.d.renamemodule : isFileName;
-        import dlangide.ui.renamefolder : isInFolder;
         auto srcfile = cast(ProjectSourceFile)obj;
         auto folder = cast(ProjectFolder)obj;
         ProjectItem item = srcfile ? srcfile : folder;
@@ -2577,14 +2578,6 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         string title = folder ? "RENAME_FOLDER_TITLE" : "RENAME_FILE_TITLE";
         void error(dstring message) {
             window.showMessageBox(UIString.fromId(title), UIString.fromRaw(message));
-        }
-        // an editor with unsaved changes of the file, or of a file in the folder
-        bool ownUnsaved() {
-            foreach (ed; allOpenedEditors())
-                if (ed.content.modified && ed.filename.length
-                        && isInFolder(normalizedFileName(ed.filename), normalizedFileName(oldPath)))
-                    return true;
-            return false;
         }
         void startRename(string newPath) {
             if (folder)
@@ -2607,32 +2600,124 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     error(trMsg("RENAME_FILE_EXISTS", "name", newName));
                     return;
                 }
-                if (!unsavedDSourceEditor() && !ownUnsaved()) {
-                    startRename(newPath);
+                afterSavingForRename(title, oldPath, () { startRename(newPath); });
+            });
+    }
+
+    /**
+        Runs `start` (a rename or move of the file or folder `oldPath`, which reads and writes the files on disk) at
+        once, or, if D files or the item's files have unsaved changes, after asking to save them all and saving
+        them; `title` is the question's title.
+    */
+    protected void afterSavingForRename(string title, string oldPath, void delegate() start) {
+        import dlangide.tools.d.dcdreferences : normalizedFileName;
+        import dlangide.ui.renamefolder : isInFolder;
+        // an editor with unsaved changes of the file, or of a file in the folder
+        bool ownUnsaved() {
+            foreach (ed; allOpenedEditors())
+                if (ed.content.modified && ed.filename.length
+                        && isInFolder(normalizedFileName(ed.filename), normalizedFileName(oldPath)))
+                    return true;
+            return false;
+        }
+        if (!unsavedDSourceEditor() && !ownUnsaved()) {
+            start();
+            return;
+        }
+        window.showMessageBox(UIString.fromId(title), UIString.fromId("MSG_SAVE_BEFORE_RENAME_FILE"c),
+            [ACTION_SAVE_ALL, ACTION_CANCEL], 0, delegate(const Action result) {
+                if (result.id != StandardAction.SaveAll)
+                    return true;
+                // stops at a failed save or a file changed on disk (its question is shown): then no rename
+                saveAllDocuments();
+                if (!unsavedDSourceEditor() && !ownUnsaved())
+                    start();
+                return true;
+            });
+    }
+
+    /**
+    Workspace Explorer's Move for a D module or a package (#328): asks for the new full name (`a.b.mod`, `a.b`); the
+    file or folder moves to the name's path in its source folder (the folders are created), and the declarations and
+    imports follow, as for a rename.
+    */
+    void moveProjectItem(const Object obj) {
+        import std.file : exists;
+        import std.string : strip;
+        import dlangide.tools.d.dcdreferences : normalizedFileName;
+        import dlangide.tools.d.renamemodule : isModuleName;
+        import dlangide.tools.d.dcdreferences : sameFile;
+        import dlangide.ui.renamefolder : caseMismatch, innermostSourcePath, isInFolder, modulePath;
+        auto srcfile = cast(ProjectSourceFile)obj;
+        auto folder = cast(ProjectFolder)obj;
+        ProjectItem item = srcfile ? srcfile : folder;
+        string oldName = WorkspacePanel.movableItemName(item); // null for a library's item or a plain file
+        if (!currentWorkspace || !oldName.length)
+            return;
+        string oldPath = normalizedFileName(item.filename);
+        // the innermost of all the workspace's source folders, as for the offered name (another project's source
+        // folder may be nested in this one's)
+        string sourcePath = innermostSourcePath(oldPath, allWorkspaceSourcePaths());
+        string title = folder ? "MOVE_PACKAGE_TITLE" : "MOVE_MODULE_TITLE";
+        void error(dstring message) {
+            window.showMessageBox(UIString.fromId(title), UIString.fromRaw(message));
+        }
+        window.showInputBox(UIString.fromId(title),
+            UIString.fromRaw(trMsg(folder ? "MOVE_PACKAGE_NEW_NAME" : "MOVE_MODULE_NEW_NAME", "name", oldName)),
+            toUTF32(oldName), delegate(dstring text) {
+                string newName = std.utf.toUTF8(text.strip);
+                if (newName == oldName)
+                    return;
+                if (!isModuleName(newName)) {
+                    error(trMsg("MOVE_INVALID_NAME", "name", newName));
                     return;
                 }
-                window.showMessageBox(UIString.fromId(title),
-                    UIString.fromId("MSG_SAVE_BEFORE_RENAME_FILE"c), [ACTION_SAVE_ALL, ACTION_CANCEL], 0, delegate(const Action result) {
-                        if (result.id != StandardAction.SaveAll)
-                            return true;
-                        // stops at a failed save or a file changed on disk (its question is shown): then no rename
-                        saveAllDocuments();
-                        if (!unsavedDSourceEditor() && !ownUnsaved())
-                            startRename(newPath);
-                        return true;
-                    });
+                string newPath = modulePath(sourcePath, newName, folder !is null, oldPath.extension);
+                // a folder on the way exists with other letters' case (a file system that ignores case): the
+                // module would declare a name whose case isn't its path's
+                string existing = caseMismatch(sourcePath, newPath);
+                if (existing.length) {
+                    error(trMsg("MOVE_CASE_MISMATCH", "name", newName, "existing",
+                            toUTF32(relativePath(existing, sourcePath))));
+                    return;
+                }
+                // in a source folder nested in this one (of any project): the name wouldn't be the path's under it
+                string newSource = innermostSourcePath(newPath, allWorkspaceSourcePaths());
+                if (!sameFile(newSource, sourcePath)) {
+                    error(trMsg("MOVE_OTHER_SOURCE_FOLDER", "name", newName, "folder",
+                            toUTF32(relativePath(newSource, sourcePath))));
+                    return;
+                }
+                if (folder && isInFolder(newPath, oldPath)) {
+                    error(trMsg("MOVE_INTO_ITSELF", "name", oldName, "newName", newName));
+                    return;
+                }
+                // a name differing only in letter case is the same file where the file system ignores case
+                if (exists(newPath)) {
+                    error(trMsg("MOVE_EXISTS", "name", toUTF32(relativePath(newPath, sourcePath))));
+                    return;
+                }
+                afterSavingForRename(title, oldPath, delegate() {
+                    if (folder)
+                        startFolderRename(folder, newPath, newName, sourcePath);
+                    else
+                        startFileRename(srcfile, newPath, newName, sourcePath);
+                });
             });
     }
 
     /// renames `srcfile` to `newPath` (see renameProjectItem): the D files of the workspace's projects are scanned
-    /// for the imports of its module
-    protected void startFileRename(ProjectSourceFile srcfile, string newPath) {
+    /// for the imports of its module; with `movedName`, moves the module (see moveProjectItem, #328)
+    protected void startFileRename(ProjectSourceFile srcfile, string newPath, string movedName = null,
+            string sourcePath = null) {
         import dlangide.ui.renamefile : FileRename;
         Project project = srcfile.project;
         string[] files;
         string[] unused;
         workspaceSourceFiles(null, files, unused);
         auto rename = new FileRename(window, srcfile.filename, newPath);
+        if (movedName.length)
+            rename.moveAs(movedName, sourcePath, allWorkspaceSourcePaths());
         rename.editorOf = delegate(string fileName) { return editorOfFile(fileName); };
         rename.fileRenamed = delegate(string oldPath, string renamedPath, DSourceEdit ed) {
             // marks of the old file, before its project item is gone
@@ -2658,8 +2743,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /// renames the folder `folder` to `newPath` (see renameProjectItem, #289): a package's modules follow; open
     /// editors, breakpoints, bookmarks, the explorer's expanded folders and the recently closed files take the new
-    /// paths
-    protected void startFolderRename(ProjectFolder folder, string newPath) {
+    /// paths; with `movedName`, moves the package (see moveProjectItem, #328)
+    protected void startFolderRename(ProjectFolder folder, string newPath, string movedName = null,
+            string sourcePath = null) {
         import std.algorithm : canFind, map;
         import std.array : array;
         import dlangide.tools.d.dcdreferences : normalizedFileName, sameFile;
@@ -2675,6 +2761,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             projectFiles ~= p.filename;
         }
         auto rename = new FolderRename(window, folder.filename, newPath);
+        if (movedName.length)
+            rename.moveAs(movedName, sourcePath, allSourcePaths);
         rename.editorOf = delegate(string fileName) { return editorOfFile(fileName); };
         rename.editorsIn = delegate(string dir) {
             DSourceEdit[] res;
@@ -2723,6 +2811,14 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             _wsPanel.selectPath(newDir);
         };
         rename.startFolder(project.sourcePaths, allSourcePaths, projectFiles, files);
+    }
+
+    /// the source folders of all the workspace's projects
+    protected string[] allWorkspaceSourcePaths() {
+        string[] res;
+        foreach (p; currentWorkspace.projects)
+            res ~= p.sourcePaths;
+        return res;
     }
 
     void removeProjectItem(const Object obj) {
@@ -3999,6 +4095,8 @@ unittest {
         "project context menu": WorkspacePanel.projectPopupMenuItems(),
         "folder context menu": WorkspacePanel.folderPopupMenuItems(),
         "file context menu": WorkspacePanel.filePopupMenuItems(),
+        "package context menu": WorkspacePanel.folderPopupMenuItems(true),
+        "module context menu": WorkspacePanel.filePopupMenuItems(true),
         "editor context menu": DSourceEdit.editorPopupMenuItems(),
         "editor left pane menu": leftPane,
         "variable context menu": VariablesWindow.variableMenuItems(true, true, true),
