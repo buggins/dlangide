@@ -17,6 +17,7 @@ import dlangui.dialogs.settingsdialog;
 import dlangui.core.stdaction;
 import dlangui.core.files;
 
+import dlangide.ui.buildchanges;
 import dlangide.ui.errorspanel;
 import dlangide.ui.commands;
 import dlangide.ui.disassemblyview;
@@ -643,6 +644,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     editor.setBookmarkList(currentWorkspace.getFileBookmarks(filename, file));
                 }
                 editor.setBuildIssues(buildIssuesOfFile(filename)); // (#27)
+                rememberTextForBuild(editor); // it can be edited before a running build ends (#785)
                 editor.buildIssueLinesChanged = delegate() {
                     if (ErrorsWidget panel = cast(ErrorsWidget)_logPanel.getTabs.tabBody(ErrorsWidget.ID))
                         panel.updatePositions();
@@ -1996,6 +1998,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     dlg.filename = ed.filename;
                     dlg.dialogResult = delegate(Dialog d, const Action result) {
                         if (result.id == ACTION_SAVE.id) {
+                            import dlangide.tools.d.dcdreferences : fileKey;
                             string oldfilename = ed.filename;
                             string filename = result.stringParam;
                             // the same file: ask if it was changed on disk (and go on with nothing else to do)
@@ -2003,7 +2006,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                                 return; // the error is shown; the tab keeps the old file
                             if (oldfilename == filename)
                                 return;
-                            dropBuildIssues(filename); // of the file that was replaced (#27)
+                            if (fileKey(oldfilename) != fileKey(filename)) // not if only the letter case changed
+                                dropBuildIssues(filename); // of the file that was replaced (#27)
                             editorFileChanged(ed, filename);
                             _settings.setRecentPath(dlg.path, "FILE_OPEN_PATH");
                         }
@@ -3515,8 +3519,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 || buildOp == BuildOperation.Clean) {
             _wsPanel.replaceFileMarks(FileMark.Error | FileMark.Warning, null);
             setBuildIssues(null); // the Errors tab and the editors' marks (#27)
+            _buildChanges.start();
             foreach (ed; allOpenedEditors())
-                ed.buildStarted();
+                rememberTextForBuild(ed);
             if (buildOp != BuildOperation.Clean) {
                 BuildResultListener resultListener = listener;
                 listener = delegate(int result) {
@@ -3532,15 +3537,20 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             toolchain,
             arch,
             listener);
+        op.ended = delegate() { _buildChanges.stop(); }; // also if it was cancelled
         setBackgroundOperation(op);
     }
     
     /// a build ended with the exit code `result`: shows the messages of the compiler log in the Workspace Explorer
     /// (marks of files), the Errors tab and the editors (#27); the tab is selected if the build failed with errors
     protected void updateBuildIssues(int result) {
-        BuildIssue[] issues = _logPanel.compilerLogIssues();
+        // first the renames: a file with the old name isn't found any more (#785)
+        BuildIssue[] issues = _buildChanges.withCurrentNames(_logPanel.compilerLogIssues(),
+                delegate(string name) => findPrintedFile(name) !is null);
         findBuildIssueFiles(issues);
-        setBuildIssues(groupIssuesByFile(issues), result == 0);
+        issues = groupIssuesByFile(issues);
+        updateBuildIssueLines(issues);
+        setBuildIssues(issues, result == 0);
         updateBuildIssueMarks();
         if (!_buildIssues.length)
             return;
@@ -3549,19 +3559,53 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             _logPanel.getTabs.selectTab(ErrorsWidget.ID);
     }
 
+    /// while a build runs: remembers the text of the file in `ed`, unless it is known already (#785)
+    protected void rememberTextForBuild(DSourceEdit ed) {
+        import dlangide.tools.d.dcdreferences : normalizedFileName;
+        string filename = normalizedFileName(ed.filename);
+        if (_buildChanges.active && !_buildChanges.hasText(filename))
+            _buildChanges.rememberText(filename, ed.linesOnDisk());
+    }
+
+    /// the lines of `issues`, grouped by file, become those of the files as they are now: they can have been edited and
+    /// saved, and closed, while the build ran (#785)
+    protected void updateBuildIssueLines(BuildIssue[] issues) {
+        import dlangide.tools.d.dcdreferences : sameFile;
+        import std.algorithm : chunkBy;
+        import std.array : array;
+        foreach (group; issues.chunkBy!((a, b) => sameFile(a.filename, b.filename))) {
+            BuildIssue[] ofFile = group.array;
+            string filename = ofFile[0].filename;
+            if (!_buildChanges.hasText(filename))
+                continue;
+            DSourceEdit ed = editorOfFile(filename);
+            // the editor's text if the file can't be read, as in setBuildIssues
+            const(dstring)[] lines = ed ? ed.linesOnDisk() : linesOfFile(filename);
+            if (!lines.length)
+                continue;
+            _buildChanges.updateLines(filename, ofFile, lines);
+            if (ed)
+                ed.buildEnded(lines);
+        }
+    }
+
+    /// the workspace's file with the relative name `printedName` of a message at its end, or null
+    protected ProjectSourceFile findPrintedFile(string printedName) {
+        import std.path : buildNormalizedPath, dirSeparator;
+        return _wsPanel.findSourceFileItem(dirSeparator ~ buildNormalizedPath(printedName), false);
+    }
+
     /// a file name in a message can be relative to another folder than the project's (e.g. set with #line in generated
     /// code): if there is no such file, it is looked up in the workspace, by whole path parts ("app.d" isn't "myapp.d")
     protected void findBuildIssueFiles(BuildIssue[] issues) {
         import std.file : exists;
-        import std.path : buildNormalizedPath, dirSeparator;
         import dlangide.tools.d.dcdreferences : normalizedFileName;
         string[string] found; // by the name in the message
         foreach (issue; issues) {
             if (issue.printedName !in found) {
                 string filename = issue.filename;
                 if (!exists(filename) && !isAbsolute(issue.printedName))
-                    if (ProjectSourceFile file = _wsPanel.findSourceFileItem(
-                            dirSeparator ~ buildNormalizedPath(issue.printedName), false))
+                    if (ProjectSourceFile file = findPrintedFile(issue.printedName))
                         filename = normalizedFileName(file.filename);
                 found[issue.printedName] = filename;
             }
@@ -3583,6 +3627,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     protected bool _buildSucceeded;
     /// the one opened last: Next/Previous Error go on from it
     protected BuildIssue _currentBuildIssue;
+    /// the files' changes while a build runs (#785)
+    protected BuildFileChanges _buildChanges;
 
     /// replaces the last build's messages: in the Errors tab, if it is open, and the editors' marks (#27); `succeeded`:
     /// they are those of a successful build
@@ -3602,6 +3648,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     /// the editors' marks: see editorFileChanged
     protected void buildIssuesMoved(string oldPath, string newPath) {
         import dlangide.ui.renamefolder : isInFolder, movedPath;
+        _buildChanges.moved(oldPath, newPath);
         bool changed;
         foreach (issue; _buildIssues) {
             if (!isInFolder(issue.filename, oldPath))
@@ -3617,6 +3664,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     protected void dropBuildIssues(string filename) {
         import std.algorithm : canFind, filter;
         import std.array : array;
+        import dlangide.tools.d.dcdreferences : normalizedFileName;
+        _buildChanges.removed(normalizedFileName(filename));
         BuildIssue[] dropped = buildIssuesOfFile(filename);
         if (!dropped.length)
             return;
