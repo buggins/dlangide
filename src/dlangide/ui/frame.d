@@ -539,7 +539,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     @property IDESettings settings() { return _settings; }
 
     ///
-    bool onCompilerLogIssueClick(dstring projectname, dstring filename, int line, int column)
+    bool onCompilerLogIssueClick(dstring projectname, dstring filename, int line, int column, bool displayColumn)
     {
         Log.d("onCompilerLogIssueClick project=", projectname, " file=", filename, " line=", line, " column=", column);
 
@@ -553,6 +553,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 _wsPanel.selectItem(sourceFile);
             caretHistory.pushNewPosition();
             currentEditor().setCaretPos(line, 0);
+            if (displayColumn && line < currentEditor().content.length)
+                column = displayColumnToIndex(column, currentEditor().content[line]);
             currentEditor().setCaretPos(line, column);
             caretHistory.pushNewPosition();
         }
@@ -1356,12 +1358,19 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /// opens a file at a reference of the References tab (line and column 0-based)
     protected void openReference(string fileName, int line, int column) {
+        openPosition(fileName, line, column, false);
+    }
+
+    /// opens a file at a position (0-based); `displayColumn`: `column` is one as displayed, see BuildLogMessage
+    protected void openPosition(string fileName, int line, int column, bool displayColumn) {
         if (currentEditor) // the tab stays when all editors are closed
             caretHistory.pushNewPosition();
         if (!openSourceFile(fileName))
             return;
         if (currentEditor.parent)
             currentEditor.parent.layout(currentEditor.parent.pos);
+        if (displayColumn && line < currentEditor.content.length)
+            column = displayColumnToIndex(column, currentEditor.content[line]);
         currentEditor.setCaretPos(line, column, true, true);
         currentEditor.setFocus();
         caretHistory.pushNewPosition();
@@ -3723,7 +3732,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     protected void openBuildIssue(BuildIssue issue) {
         _currentBuildIssue = issue;
         DSourceEdit ed = editorOfFile(issue.filename);
-        openReference(issue.filename, ed ? ed.buildIssueLine(issue) : issue.line, issue.column);
+        openPosition(issue.filename, ed ? ed.buildIssueLine(issue) : issue.line, issue.column,
+                issue.displayColumn);
     }
 
     /// Next Error (`forward`) or Previous Error: opens it and selects its row in the Errors tab, if it is open (#27)
