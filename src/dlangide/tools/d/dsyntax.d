@@ -775,3 +775,22 @@ unittest {
     syntax.applySmartIndent(brace, other);
     assert(content.text == "void f() {\n}"d);
 }
+
+/// The text after delimited, hex and WYSIWYG strings is highlighted (#787)
+unittest {
+    import dlangui.core.editable : EditableContent, TextPosition;
+    auto content = new EditableContent(true);
+    scope (exit)
+        destroy(content);
+    content.syntaxSupport = new SimpleDSyntaxSupport("test.d");
+    foreach (s; ["q\"(a (b))\""d, "q\"EOS\nint b;\nEOS\""d, "x\"00 ff\""d, "`\\`"d, "r\"\\\""d]) {
+        content.text = "int a = "d ~ s ~ ";\nint c;\n"d;
+        int last = content.length - 2;
+        assert(tokenCategory(content.tokenProp(TextPosition(0, 8))) == TokenCategory.String);
+        assert(tokenCategory(content.tokenProp(TextPosition(last - 1, 0))) != 0);
+        assert(tokenCategory(content.tokenProp(TextPosition(last - 1, cast(int)content.line(last - 1).length - 2)))
+                == TokenCategory.String);
+        assert(content.tokenProp(TextPosition(last, 0)) == TokenCategory.Keyword);
+        assert(tokenCategory(content.tokenProp(TextPosition(last, 5))) == TokenCategory.Op);
+    }
+}

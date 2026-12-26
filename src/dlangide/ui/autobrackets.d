@@ -93,33 +93,10 @@ bool canCloseBefore(EditableContent content, TextPosition p) {
     return next == 0 || isWhite(next) || ")]},;:"d.canFind(next);
 }
 
-/// true if `text`, a line up to the caret, ends with a complete character literal (the D lexer reports 'a' as an error)
-private bool endsWithCharacterLiteral(dstring text) {
-    size_t i = 0;
-    while (i < text.length) {
-        immutable dchar quote = text[i++];
-        if (quote != '\'' && quote != '"' && quote != '`')
-            continue;
-        while (i < text.length && text[i] != quote)
-            i += text[i] == '\\' && quote != '`' ? 2 : 1;
-        if (i >= text.length)
-            return false; // not finished
-        i++;
-        if (i == text.length)
-            return quote == '\'';
-    }
-    return false;
-}
-
 /// true if `bracket` typed at `p` would be a bracket of the code, not a character of a string, a character literal or a
 /// comment. `syntax`: a new syntax support for the language of `content` (null: none, the result is false)
 bool isCodeBracket(EditableContent content, TextPosition p, dchar bracket, SyntaxSupport syntax) {
     if (!syntax || p.line < 0 || p.line >= content.length || p.pos > content.line(p.line).length)
-        return false;
-    immutable bool closing = SimpleDSyntaxSupport.isCloseBracket(bracket);
-    // the start of a character literal, '(': the D lexer takes the bracket of an unfinished one for an operator
-    if (content.charAt(p.offset(-1)) == '\''
-            && !(closing && endsWithCharacterLiteral(content.line(p.line)[0 .. p.pos])))
         return false;
     // the text up to the bracket is enough: what follows doesn't change what it is
     dstring[] lines = content.lines[0 .. p.line].dup;
@@ -130,9 +107,18 @@ bool isCodeBracket(EditableContent content, TextPosition p, dchar bracket, Synta
         destroy(probe);
     probe.text = concatDStrings(lines, "\n"d);
     probe.syntaxSupport = syntax;
-    immutable category = tokenCategory(probe.tokenProp(p));
-    // unknown after a string the D lexer can't read (#787): a closing bracket is more likely code there
-    return category == TokenCategory.Op || (closing && category == 0);
+    // in an unfinished character literal, '( or '\u00(, the D lexer takes the bracket for an operator; after a finished
+    // wrong one, 'abc', it is one
+    static bool isInvalid(EditableContent text, TextPosition pos) {
+        return pos.pos >= 0 && text.tokenProp(pos) == TokenCategory.Error_InvalidString;
+    }
+    if (isInvalid(probe, p.offset(-1))) {
+        immutable bool finished = probe.charAt(p.offset(-1)) == '\'' && isInvalid(probe, p.offset(-2))
+                && probe.charAt(p.offset(-2)) != '\\';
+        if (!finished)
+            return false;
+    }
+    return tokenCategory(probe.tokenProp(p)) == TokenCategory.Op;
 }
 
 /// puts brackets around the text of `range`; `inner` is its place then
@@ -194,6 +180,7 @@ unittest {
     assert(code("foo"d) && code(""d) && code("int a;\nfoo"d));
     assert(code("s = \"abc\""d) && code("/* a */ foo"d) && code("// a\nfoo"d) && code("c = 'x' + f"d));
     assert(!code("s = \"abc"d) && !code("s = `abc\ndef"d) && !code("c = '"d));
+    assert(!code("c = '\\x"d) && !code("c = '\\u00"d) && !code("c = '\\"d));
     assert(!code("// a"d) && !code("/* a\n b"d) && !code("/** a\n b"d) && !code("/+ a"d));
     assert(code("mixin(q{ f"d)); // a token string is code
     assert(!code("foo"d, null)); // no syntax highlight
@@ -203,10 +190,12 @@ unittest {
         content.text = text;
         return isCodeBracket(content, content.lineEnd(content.length - 1), ')', new SimpleDSyntaxSupport("a.d"));
     }
-    foreach (s; ["f("d, "f('a'"d, "f('\\''"d, "f('\\\\'"d, "f('a', ','"d, "f(\"it's\", 'a'"d, "f(`a`, 'a'"d, "f(q\"[x]\""d])
+    foreach (s; ["f("d, "f('a'"d, "f('\\''"d, "f('\\\\'"d, "f('a', ','"d, "f('\\x41'"d, "f('abc'"d, "f('\\u00e9'"d, "f(\"it's\", 'a'"d, "f(`\\`, 'a'"d, "f(q\"[x]\""d])
         assert(closes(s));
-    foreach (s; ["f('"d, "f('\\'"d, "f('a','"d, "f(\"a"d, "f(\"a'b'"d, "f(`a"d, "f(/* a"d, "// 'a'"d])
+    foreach (s; ["f('"d, "f('\\'"d, "f('a','"d, "f(\"a"d, "f(\"a'b'"d, "f(`a"d, "f(/* a"d, "// 'a'"d, "f(q\"[(a"d])
         assert(!closes(s));
+    content.text = "A { b: 'c'"d;
+    assert(isCodeBracket(content, content.lineEnd(0), '}', new DMLSyntaxSupport("a.dml")));
     // what follows doesn't matter
     content.text = "f \"text\nint b;\""d;
     assert(isCodeBracket(content, TextPosition(0, 2), '[', new SimpleDSyntaxSupport("a.d")));
