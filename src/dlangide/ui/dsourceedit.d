@@ -10,6 +10,7 @@ import dlangui.widgets.menu;
 import dlangui.widgets.popup;
 import dlangui.widgets.controls;
 import dlangui.widgets.scroll;
+import dlangui.core.xmlsyntax : XMLSyntaxSupport;
 import dlangui.dml.dmlhighlight;
 
 import ddc.lexer.textsource;
@@ -277,7 +278,24 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     }
 
     @property bool isXMLFile() {
-        return filename.endsWith(".xml") || filename.endsWith(".XML");
+        return hasXMLExtension(filename);
+    }
+
+    /// XML, and files of other types that are XML
+    static bool hasXMLExtension(string filename) {
+        import std.path : extension;
+        import std.uni : toLower;
+        switch (filename.extension.toLower) {
+            case ".xml", ".svg", ".xsd", ".xsl", ".xslt", ".visualdproj", ".dproj", ".vcxproj", ".props", ".targets":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    unittest {
+        assert(hasXMLExtension("res/theme.xml") && hasXMLExtension("ICON.SVG") && hasXMLExtension("a.b.visualdproj"));
+        assert(!hasXMLExtension("xml") && !hasXMLExtension("a.xml.d") && !hasXMLExtension(null));
     }
 
     /// the editor's context menu (a function for the unittest of the access keys, #630)
@@ -340,6 +358,8 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             return new DMLSyntaxSupport(filename);
         if (isDietFile)
             return new DietSyntaxSupport(filename);
+        if (isXMLFile)
+            return new XMLSyntaxSupport();
         return null;
     }
 
