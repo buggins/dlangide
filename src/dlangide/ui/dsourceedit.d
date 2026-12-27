@@ -19,7 +19,7 @@ import ddc.lexer.tokenizer;
 import dlangide.workspace.workspace;
 import dlangide.workspace.project;
 import dlangide.ui.autobrackets;
-import dlangide.ui.errorspanel : BuildIssue, lineAfterEdits;
+import dlangide.ui.errorspanel : BuildIssue, columnToIndex, ColumnUnit, issuesText, lineAfterEdits, underlinedRange;
 import dlangide.ui.commands;
 import dlangide.ui.settings;
 import dlangide.tools.d.dsyntax;
@@ -754,6 +754,186 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             buildIssueLinesChanged();
     }
 
+    /// an underlined part of the text, in one row of the window (#783)
+    protected static struct IssueUnderline {
+        /// its place, over the row's whole height
+        Rect rect;
+        BuildIssue issue;
+        /// where the underlined text starts
+        TextPosition start;
+    }
+    /// those of the last drawing
+    protected IssueUnderline[] _issueUnderlines;
+
+    /// after the text: only then the wraps of all lines are known (dlangui computes them while it draws the lines)
+    override protected void drawClient(DrawBuf buf) {
+        super.drawClient(buf);
+        drawIssueUnderlines(buf);
+    }
+
+    /// the first row of the line `line` in the window (can be outside of it), and the number of its rows
+    protected int rowOfLine(int line, out int rows) {
+        int row = line - _firstVisibleLine;
+        rows = 1;
+        if (_wordWrap) {
+            row += wrapsUpTo(line);
+            rows = max(1, getSpan(line).len);
+        }
+        return row;
+    }
+
+    /// underlines the places of the last build's messages (#783). Not in a line edited since: the column belongs to the
+    /// text the compiler read
+    protected void drawIssueUnderlines(DrawBuf buf) {
+        _issueUnderlines = null;
+        if (!_buildIssues.length)
+            return;
+        LineIcon[] icons = content.lineIcons.findByType(LineIconType.error);
+        foreach (errors; [false, true]) // the errors over the others
+            foreach (icon; icons) {
+                BuildIssue issue = cast(BuildIssue)icon.objectParam;
+                immutable int index = icon.line - _firstVisibleLine;
+                if (!issue || issue.isError != errors || issue.columnUnit == ColumnUnit.none
+                        || index < 0 || index >= _visibleLines.length || _visibleLines[index] != issue.lineText)
+                    continue;
+                size_t start, end;
+                underlinedRange(issue.lineText, columnToIndex(issue.column, issue.columnUnit, issue.lineText), start, end);
+                if (start < end)
+                    drawIssueUnderline(buf, issue, icon.line, cast(int)start, cast(int)end);
+            }
+    }
+
+    /// underlines the characters `start` .. `end` of the line, in each row of a wrapped line they are in
+    protected void drawIssueUnderline(DrawBuf buf, BuildIssue issue, int line, int start, int end) {
+        int rows;
+        immutable int firstRow = rowOfLine(line, rows);
+        immutable uint color = issue.isError ? style.customColor("build_log_error_color", 0xFF0000)
+            : style.customColor("build_log_warning_color", 0x606000);
+        LineSpan span = _wordWrap ? getSpan(line) : LineSpan.init;
+        int rowStart; // the row's first character
+        foreach (row; 0 .. rows) {
+            immutable int rowEnd = _wordWrap && row < span.wrapPoints.length
+                ? rowStart + span.wrapPoints[row].wrapPos : cast(int)issue.lineText.length;
+            immutable int from = max(start, rowStart), to = min(end, rowEnd);
+            if (from < to) {
+                immutable int left = _wordWrap ? textPosToClient(TextPosition(line, rowStart)).left : 0;
+                Rect rc;
+                rc.left = _clientRect.left + textPosToClient(TextPosition(line, from)).left - left;
+                rc.right = _clientRect.left + textPosToClient(TextPosition(line, to)).left - left;
+                rc.top = _clientRect.top + (firstRow + row) * _lineHeight;
+                rc.bottom = rc.top + _lineHeight;
+                if (rc.intersects(_clientRect)) {
+                    _issueUnderlines ~= IssueUnderline(rc, issue, TextPosition(line, start));
+                    static if (WIDGET_STYLE_CONSOLE) {
+                        FontRef font = font();
+                        font.drawText(buf, rc.left, rc.top, issue.lineText[from .. to], color, tabSize, 0,
+                                TextFlag.Underline);
+                    } else
+                        drawWavyLine(buf, rc, color);
+                }
+            }
+            rowStart = rowEnd;
+        }
+    }
+
+    /// a wavy line at the bottom of `rc`
+    protected static void drawWavyLine(DrawBuf buf, Rect rc, uint color) {
+        static immutable int[4] WAVE = [2, 1, 0, 1];
+        immutable int dot = max(1, scaledPixels(1));
+        for (int x = rc.left, i = 0; x < rc.right; x += dot, i++) {
+            immutable int y = rc.bottom - dot * (3 - WAVE[i % $]);
+            buf.fillRect(Rect(x, y, min(x + dot, rc.right), y + dot), color);
+        }
+    }
+
+    /// the messages whose underlined text is at `pt`, or those of the line if it is in the left margin (#783);
+    /// `start`: where the underlined text of the first one starts, line -1 in the margin
+    protected BuildIssue[] buildIssuesAt(Point pt, out TextPosition start) {
+        BuildIssue[] res;
+        start = TextPosition(-1, 0);
+        if (!_buildIssues.length || pt.y < _clientRect.top || pt.y >= _clientRect.bottom || pt.x >= _clientRect.right)
+            return res;
+        if (pt.x >= _clientRect.left) {
+            foreach (underline; _issueUnderlines)
+                if (underline.rect.isPointInside(pt)) {
+                    if (!res.length)
+                        start = underline.start;
+                    res ~= underline.issue;
+                }
+        } else if (pt.x >= _clientRect.left - _leftPaneWidth) {
+            immutable int row = (pt.y - _clientRect.top) / _lineHeight;
+            foreach (icon; content.lineIcons.findByType(LineIconType.error)) {
+                int rows;
+                immutable int first = rowOfLine(icon.line, rows);
+                if (icon.line >= _firstVisibleLine && row >= first && row < first + rows)
+                    if (BuildIssue issue = cast(BuildIssue)icon.objectParam)
+                        res ~= issue;
+            }
+        }
+        return res;
+    }
+
+    /// where the mouse was last
+    protected Point _issueMousePos;
+
+    /// hides the messages' tooltip, or doesn't show it after the delay (the window does so when the mouse moves)
+    protected void cancelIssueTooltip() {
+        if (window)
+            window.hideTooltip();
+    }
+
+    /// the tooltip with messages: `shown` (on the heap) becomes false when the window destroys it
+    protected static class IssueTooltip : MultilineTextWidget {
+        private bool* _shown;
+        this(dstring text, bool* shown) {
+            super("tooltip", text);
+            _shown = shown;
+            styleId = STYLE_TOOLTIP;
+            maxLines = 0; // all
+        }
+        ~this() {
+            if (inGCFinalizer()) return;
+            *_shown = false;
+        }
+    }
+
+    /// schedules the tooltip when the mouse moves over a message's text or mark. Not with dlangui's hover timer: it
+    /// isn't started in the left margin, and it takes a wrong position in wrapped lines
+    protected void scheduleIssueTooltip(MouseEvent event) {
+        if (event.action != MouseAction.Move || event.pos == _issueMousePos)
+            return; // some platforms repeat the last move, also after a click
+        _issueMousePos = event.pos;
+        TextPosition start;
+        if (!event.flags && focused && window && buildIssuesAt(event.pos, start).length)
+            window.scheduleTooltip(this, _hoverTimeoutMillis);
+    }
+
+    /// the messages at the mouse; the documentation of the underlined name is shown below them when it is found. A
+    /// tooltip for the messages: a click goes to the editor (sets a breakpoint or the caret), a popup would take it
+    override Widget createTooltip(int mouseX, int mouseY, ref uint alignment, ref int x, ref int y) {
+        immutable Point pt = Point(mouseX, mouseY);
+        TextPosition start;
+        // the documentation popup takes 3/4 of the editor's width at most
+        immutable int columns = max(30, width * 3 / 4 / max(1, _spaceWidth) - 4);
+        string text = issuesText(buildIssuesAt(pt, start), columns);
+        if (!text.length)
+            return super.createTooltip(mouseX, mouseY, alignment, x, y); // the text changed
+        alignment = PopupAlign.Point | (pt.y < top + height / 4 ? PopupAlign.Below : PopupAlign.Above);
+        x = pt.x;
+        y = pt.y;
+        bool* shown = new bool(true);
+        if (start.line >= 0 && isDSourceFile && editorTool) {
+            start.pos++; // DCD finds nothing at the place before the name
+            editorTool.getDocComments(this, start, delegate(string[] results) {
+                if (!*shown)
+                    return;
+                cancelIssueTooltip();
+                showDocCommentsPopup(text ~ results, pt);
+            });
+        }
+        return new IssueTooltip(text.toUTF32, shown);
+    }
+
     /// the mark of a line with warnings or deprecations only has the warning color (#27);
     /// a disabled breakpoint is drawn as a frame where dlangui draws the enabled one's square (#78)
     override protected void drawLeftPaneIcon(DrawBuf buf, Rect rc, LineIcon icon) {
@@ -998,6 +1178,9 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     override protected void onHoverTimeout(Point pt, TextPosition pos) {
         // override to do something useful on hover timeout
         Log.d("onHoverTimeout ", pos);
+        TextPosition start;
+        if (buildIssuesAt(pt, start).length)
+            return; // createTooltip shows both
         if (!isDSourceFile)
             return;
         editorTool.getDocComments(this, pos, delegate(string[]results) {
@@ -1090,7 +1273,8 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         //popup.setFocus();
         _docsPopup.popupClosed = delegate(PopupWidget source) {
             Log.d("Closed Docs popup");
-            _docsPopup = null;
+            if (_docsPopup is source) // not if another one replaced it
+                _docsPopup = null;
             //setFocus();
         };
         _docsPopup.flags = PopupFlags.CloseOnClickOutside | PopupFlags.CloseOnMouseMoveOutside;
@@ -1121,6 +1305,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     /// closes the doc comments / call tips popup and the completion popup, and drops a pending completion request:
     /// the editor is hidden (another tab selected, #141); neither popup would follow it
     void closePopups() {
+        cancelIssueTooltip();
         closeDocsPopup();
         cancelCompletionTimer();
         if (_completionPopup)
@@ -1237,8 +1422,10 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
 
     /// override to handle focus changes
     override protected void handleFocusChange(bool focused, bool receivedFocusFromKeyboard = false) {
-        if (!focused)
+        if (!focused) {
             cancelCompletionTimer();
+            cancelIssueTooltip();
+        }
         super.handleFocusChange(focused, receivedFocusFromKeyboard);
     }
 
@@ -1322,6 +1509,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             if (_selectionRange.empty || !_selectionRange.isInsideOrNext(pos))
                 updateCaretPositionByMouse(x, y, false);
         }
+        scheduleIssueTooltip(event);
         return super.onMouseEvent(event);
     }
 
@@ -1329,6 +1517,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     protected uint _periodKeyCode;
     /// handle keys: support autocompletion after . press with delay
     override bool onKeyEvent(KeyEvent event) {
+        cancelIssueTooltip();
         if (_skipKeyText) {
             _skipKeyText = false;
             if (event.action == KeyAction.Text && isSpaceText(event.text))

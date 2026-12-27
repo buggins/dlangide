@@ -131,6 +131,8 @@ class BuildIssue {
     ColumnUnit columnUnit;
     BuildIssueKind kind;
     dstring message;
+    /// the text of its line the compiler read, null if it isn't known: the column belongs to it (#783)
+    dstring lineText;
     /// its line isn't in the file any more: `line` is the place where it was, and editors don't mark it
     bool lineDeleted;
 
@@ -154,6 +156,70 @@ class BuildIssue {
         return line == other.line && column == other.column && kind == other.kind && message == other.message
             && fileKey(filename) == fileKey(other.filename);
     }
+}
+
+/// the part of the line `text` to underline for a message at `index`, `start` = `end` for none (#783): the name there, or
+/// the one before a '(' or after a '.' (the compilers give their place for calls and members), else one character
+void underlinedRange(const(dchar)[] text, size_t index, out size_t start, out size_t end) {
+    import std.uni : isAlphaNum, isWhite;
+    static bool isName(dchar ch) { return ch == '_' || isAlphaNum(ch); }
+    size_t last = text.length; // after the last character that isn't a space
+    while (last > 0 && isWhite(text[last - 1]))
+        last--;
+    if (!last)
+        return;
+    if (index >= last)
+        index = last - 1; // something is missing at the end of the line
+    while (isWhite(text[index])) // ends at last - 1 at the latest
+        index++;
+    if (text[index] == '.' && index + 1 < last && isName(text[index + 1]))
+        index++;
+    start = index;
+    end = index + 1;
+    if (isName(text[index])) {
+        while (end < last && isName(text[end]))
+            end++;
+    } else if (text[index] == '(') {
+        size_t nameStart(size_t nameEnd) {
+            while (nameEnd > 0 && isName(text[nameEnd - 1]))
+                nameEnd--;
+            return nameEnd;
+        }
+        size_t before = nameStart(index); // where the name or the template arguments "(...)" before the '(' start
+        immutable bool list = index > 0 && text[index - 1] == ')';
+        if (list) {
+            int depth;
+            before = index;
+            do {
+                before--;
+                depth += text[before] == ')' ? 1 : text[before] == '(' ? -1 : 0;
+            } while (depth && before > 0);
+        }
+        if (before > 1 && text[before] != ')' && text[before - 1] == '!' && isName(text[before - 2])) {
+            end = before - 1; // the template's name in "to!int(s)" and "foo!(A, B)(x)"
+            start = nameStart(end);
+        } else if (!list && before < index) {
+            start = before;
+            end = index;
+        }
+    }
+}
+
+/// the translation ids of the kinds' names
+private immutable string[BuildIssueKind.max + 1] KIND_IDS = ["ERRORS_KIND_ERROR", "ERRORS_KIND_WARNING",
+        "ERRORS_KIND_DEPRECATION"];
+
+/// the messages of `issues` for a tooltip, wrapped at `columns` characters, the errors first (#783)
+string issuesText(BuildIssue[] issues, size_t columns) {
+    import std.string : stripRight, wrap;
+    string res;
+    foreach (errors; [true, false])
+        foreach (issue; issues)
+            if (issue.isError == errors)
+                res ~= (res.length ? "\n" : "")
+                    ~ toUTF8(UIString.fromId(KIND_IDS[issue.kind]).value ~ ": "d ~ issue.message)
+                        .wrap(columns, null, "    ").stripRight;
+    return res;
 }
 
 /// the 0-based number for the 1-based one `s` of a compiler message; 0 if it is empty or out of range
@@ -293,7 +359,6 @@ private enum Column { location, kind, message }
 
 /// fills the tree `root` with `issues` (in the order of `groupIssuesByFile`); returns the issues by item id
 private BuildIssue[string] fillIssueTree(TreeItems root, BuildIssue[] issues) {
-    static immutable string[3] KIND_IDS = ["ERRORS_KIND_ERROR", "ERRORS_KIND_WARNING", "ERRORS_KIND_DEPRECATION"];
     BuildIssue[string] res;
     TreeGridItem fileItem;
     string key;
@@ -473,6 +538,25 @@ unittest {
     assert(columnToIndex(4, ColumnUnit.utf8, "😀x"d) == 1 && columnToIndex(3, ColumnUnit.utf8, "😀x"d) == 0);
     assert(columnToIndex(50, ColumnUnit.utf8, "é"d) == 1 && columnToIndex(50, ColumnUnit.character, "é"d) == 1);
     assert(columnToIndex(3, ColumnUnit.character, "ééé("d) == 3 && columnToIndex(27, ColumnUnit.displayed, wide) == 17);
+    // the underlined part (#783)
+    static dstring underlined(dstring text, size_t index) {
+        size_t start, end;
+        underlinedRange(text, index, start, end);
+        return text[start .. end];
+    }
+    assert(underlined(wide, 17) == "undefinedX"d && underlined("    old_a();"d, 9) == "old_a"d);
+    assert(underlined("    s.foo.bar(1);"d, 5) == "foo"d && underlined("int x = \"a\";"d, 8) == "\""d);
+    assert(underlined("n = to!int(s);"d, 10) == "to"d && underlined("foo!(A, b!(C))(x)"d, 14) == "foo"d);
+    assert(underlined("if (!foo(x))"d, 8) == "foo"d && underlined("a)(b"d, 2) == "("d && underlined(")(b"d, 1) == "("d);
+    assert(underlined("(a)(b);"d, 3) == "("d && underlined("(a);"d, 0) == "("d && underlined("f"d, 0) == "f"d);
+    assert(underlined("int x  "d, 7) == "x"d && underlined("int x  "d, 50) == "x"d && underlined("a  = 1"d, 1) == "="d);
+    assert(underlined("ä_1 = b."d, 0) == "ä_1"d && underlined("b."d, 1) == "."d);
+    assert(underlined(""d, 0) == ""d && underlined(" \t"d, 1) == ""d);
+    // the tooltip's text
+    import std.algorithm : canFind, endsWith;
+    immutable string both = issuesText([parse("a.d(1,1): Warning: w"d), parse("a.d(1,2): Error: e"d)], 80);
+    assert(both.endsWith("w") && both.canFind("e\n") && !issuesText(null, 80).length);
+    assert(issuesText([parse("a.d(1,1): Error: one two three four five six"d)], 24).canFind("\n    "));
     // tabs
     assert(displayColumnToIndex(8, "\told();"d) == 1 && displayColumnToIndex(11, "\told();"d) == 4);
     assert(displayColumnToIndex(3, "\told();"d) == 0 && displayColumnToIndex(9, "ab\t\tx"d) == 3);

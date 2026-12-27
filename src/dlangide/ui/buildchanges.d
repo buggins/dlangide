@@ -122,6 +122,8 @@ struct BuildFileChanges {
             return;
         foreach (issue; issues) {
             bool gone;
+            if (issue.line < (*text).length)
+                issue.lineText = (*text)[issue.line];
             issue.line = lineAfterEdits(issue.line, *text, current, gone);
             if (gone)
                 issue.lineDeleted = true;
@@ -163,6 +165,7 @@ unittest {
     changes.updateLines(issues[0].filename, issues[0 .. 1], EDITED);
     changes.updateLines(issues[1].filename, issues[1 .. 2], EDITED); // its text isn't known
     assert(issues[0].line == 2 && !issues[0].lineDeleted && issues[1].line == 1);
+    assert(issues[0].lineText == "two"d && issues[1].lineText is null); // the text the compiler read (#783)
     // the line was deleted
     BuildIssue deleted = issue(issues[0].filename);
     changes.updateLines(deleted.filename, [deleted], ["one"d, "three"d]);
