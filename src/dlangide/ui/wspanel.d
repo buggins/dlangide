@@ -628,16 +628,23 @@ class WorkspacePanel : DockWindow {
     /// map key to action
     override Action findKeyAction(uint keyCode, uint flags) {
         Action action = _acceleratorMap.findByKey(keyCode, flags);
-        if (action) {
-            if (TreeItem ti = _tree.items.selectedItem) {
-                _popupMenuSelectedItemId = ti.id;
-                action.objectParam = ti.objectParam;
-            } else {
-                return null;
-            }
-            return action;
-        }
-        return super.findKeyAction(keyCode, flags);
+        return action ? forSelectedItem(action) : super.findKeyAction(keyCode, flags);
+    }
+
+    /// ditto, for shortcuts with two steps
+    override Action findStepsAction(const Accelerator pressed) {
+        Action action = _acceleratorMap.findBySteps(pressed);
+        return action ? forSelectedItem(action) : null;
+    }
+
+    /// the action, set up for the selected tree item; null if there is none
+    private Action forSelectedItem(Action action) {
+        TreeItem ti = _tree.items.selectedItem;
+        if (!ti)
+            return null;
+        _popupMenuSelectedItemId = ti.id;
+        action.objectParam = ti.objectParam;
+        return action;
     }
 
     void expandAll(const Action a) {
