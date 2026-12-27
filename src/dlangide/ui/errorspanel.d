@@ -9,6 +9,7 @@ import dlangui.widgets.treegrid;
 import dlangide.tools.d.dcdreferences : fileKey;
 import dlangide.ui.messages : trMsg;
 
+import std.datetime.systime : SysTime;
 import std.conv : to;
 import std.path : baseName, dirName;
 import std.regex : ctRegex, matchFirst;
@@ -78,6 +79,106 @@ Nullable!BuildLogMessage parseBuildLogMessage(dstring text) {
     return res;
 }
 
+/// a line of the build log that tells what dub does with a package
+struct DubTargetLine {
+    /// name, version and configuration, null if the line is another one
+    dstring target;
+    /// it isn't compiled: nothing it is made of has changed
+    bool upToDate;
+}
+
+/// parses dub's "Building app ~master: building configuration [application]" and "Up-to-date app ~master: target for
+/// configuration [application] is up to date." (before dub 1.31: without the first word, the configuration in quotes)
+DubTargetLine parseDubTargetLine(dstring text) {
+    static immutable regex = ctRegex!(
+        `^\s*(?:Building |Up-to-date )?(\S+ \S+): (building|target for) configuration ["\[]([^"\]]+)["\]](.*)$`d);
+    auto match = matchFirst(text, regex);
+    if (match.empty)
+        return DubTargetLine.init;
+    return DubTargetLine(match[1] ~ " "d ~ match[3], match[2] == "target for"d);
+}
+
+unittest {
+    DubTargetLine building = parseDubTargetLine("    Building app ~master: building configuration [application]"d);
+    assert(building == DubTargetLine("app ~master application"d, false));
+    assert(parseDubTargetLine("  Up-to-date app ~master: target for configuration [application] is up to date."d)
+            == DubTargetLine("app ~master application"d, true));
+    assert(parseDubTargetLine(`dlangui:x 0.9.1+commit.2: building configuration "default"...`d)
+            == DubTargetLine("dlangui:x 0.9.1+commit.2 default"d, false));
+    assert(parseDubTargetLine(`app ~master: target for configuration "application" is up to date.`d)
+            == DubTargetLine("app ~master application"d, true));
+    assert(parseDubTargetLine("source/a.d(6,10): Deprecation: function `a.old` is deprecated"d) == DubTargetLine.init);
+    assert(parseDubTargetLine("    Finished To force a rebuild of up-to-date targets, run again with --force"d)
+            == DubTargetLine.init);
+}
+
+/// the packages (`DubTargetLine.target`) named in the log of a build
+struct DubTargets {
+    dstring[] built;
+    dstring[] upToDate;
+}
+
+/// the messages of `previous`, the last build's, that still hold after a build: the compiler doesn't repeat those of a
+/// package dub finds up to date. If the build `failed`, also those of packages dub didn't get to. Not those of a package
+/// - with errors: it was compiled again since, or its files are the older ones again
+/// - with a file changed between the build that reported the message and this one, which `started` then: another program
+///   built it (`modified` gives the time of a file)
+/// The `targets` of the messages become those they still hold for
+BuildIssue[] issuesStillValid(BuildIssue[] previous, const DubTargets targets, bool failed, SysTime started,
+        SysTime delegate(string filename) modified) {
+    import std.algorithm : canFind, filter;
+    import std.array : array;
+    bool[dstring] invalid;
+    foreach (i; previous) {
+        immutable SysTime time = modified(i.filename);
+        immutable bool dropped = i.isError || (time > i.reported && time < started);
+        foreach (t; i.targets)
+            if (dropped || targets.built.canFind(t) || (!failed && !targets.upToDate.canFind(t)))
+                invalid[t] = true;
+    }
+    foreach (i; previous)
+        i.targets = i.targets.filter!(t => t !in invalid).array;
+    return previous.filter!(i => i.targets.length > 0).array;
+}
+
+unittest {
+    SysTime built = SysTime(1000);
+    BuildIssue issue(dstring target, BuildIssueKind kind, string file = "a.d") {
+        auto res = new BuildIssue(file, 1, 2, kind, "x"d);
+        if (target.length)
+            res.targets = [target];
+        res.reported = built;
+        return res;
+    }
+    BuildIssue app = issue("app"d, BuildIssueKind.warning), lib = issue("lib"d, BuildIssueKind.deprecation);
+    BuildIssue broken = issue("broken"d, BuildIssueKind.error), other = issue("broken"d, BuildIssueKind.warning);
+    BuildIssue unknown = issue(null, BuildIssueKind.warning);
+    BuildIssue outside = issue("outside"d, BuildIssueKind.warning, "new.d");
+    BuildIssue outside2 = issue("outside"d, BuildIssueKind.warning);
+    BuildIssue during = issue("during"d, BuildIssueKind.warning, "edited.d"); // saved while the new build ran
+    BuildIssue[] all = [app, lib, broken, other, unknown, outside, outside2, during];
+    BuildIssue[] valid(dstring[] compiled, dstring[] upToDate, bool failed = false) {
+        foreach (i; [app, lib, during])
+            i.targets = [i is app ? "app"d : i is lib ? "lib"d : "during"d];
+        return issuesStillValid(all, DubTargets(compiled, upToDate), failed, SysTime(3000),
+                name => SysTime(name == "new.d" ? 2000 : name == "edited.d" ? 4000 : 1000));
+    }
+    assert(valid(null, null).length == 0); // no longer in use
+    assert(valid(["app"d], ["lib"d]) == [lib]);
+    broken.targets = other.targets = ["broken"d];
+    outside.targets = outside2.targets = ["outside"d];
+    assert(valid(null, ["app"d, "lib"d, "broken"d, "outside"d, "during"d]) == [app, lib, during]);
+    assert(valid(["app"d], null, true) == [lib, during]); // stopped at app
+    assert(valid(null, null, true) == [app, lib, during]); // before all
+    BuildIssue copy = app.copy;
+    assert(copy !is app && copy.sameAs(app) && copy.targets == ["app"d] && copy.reported == built);
+    // the same message from two packages: one is compiled again without it
+    BuildIssue[] both = groupIssuesByFile([issue("one"d, BuildIssueKind.warning), issue("two"d, BuildIssueKind.warning)]);
+    assert(both.length == 1 && both[0].targets == ["one"d, "two"d]);
+    both = issuesStillValid(both, DubTargets(["one"d], ["two"d]), false, SysTime(3000), name => built);
+    assert(both.length == 1 && both[0].targets == ["two"d]);
+}
+
 /// the index in the text `line` of the 0-based column `column`
 int columnToIndex(int column, ColumnUnit unit, const(dchar)[] line) {
     import std.algorithm : min;
@@ -135,6 +236,23 @@ class BuildIssue {
     dstring lineText;
     /// its line isn't in the file any more: `line` is the place where it was, and editors don't mark it
     bool lineDeleted;
+    /// the packages and configurations dub was building (`DubTargetLine.target`): several if each reported it, none if the
+    /// log doesn't say
+    dstring[] targets;
+    /// when the build that reported it ended
+    SysTime reported;
+
+    /// a copy, whose file name and line can change on their own
+    BuildIssue copy() const {
+        auto res = new BuildIssue(filename, line, column, kind, message);
+        res.printedName = printedName;
+        res.columnUnit = columnUnit;
+        res.lineText = lineText;
+        res.lineDeleted = lineDeleted;
+        res.targets = targets.dup;
+        res.reported = reported;
+        return res;
+    }
 
     this(string filename, int line, int column, BuildIssueKind kind, dstring message) {
         this.filename = filename;
@@ -263,10 +381,10 @@ BuildIssue parseBuildIssue(dstring text, string baseDirectory) {
     return issue;
 }
 
-/// `issues` without repeated ones, the files in the order of their first message, a file's messages in the
+/// `issues` without repeated ones (the first one gets their `targets`), the files in the order of their first message, a file's messages in the
 /// compiler's order: the order of the Errors tab and of Next/Previous Error
 BuildIssue[] groupIssuesByFile(BuildIssue[] issues) {
-    import std.algorithm : any;
+    import std.algorithm : canFind, find;
     string[] keys;
     BuildIssue[][string] byFile;
     foreach (issue; issues) {
@@ -275,8 +393,13 @@ BuildIssue[] groupIssuesByFile(BuildIssue[] issues) {
             keys ~= key;
             byFile[key] = null;
         }
-        if (!byFile[key].any!(i => i.sameAs(issue)))
+        BuildIssue[] same = byFile[key].find!(i => i.sameAs(issue));
+        if (!same.length)
             byFile[key] ~= issue;
+        else
+            foreach (t; issue.targets)
+                if (!same[0].targets.canFind(t))
+                    same[0].targets ~= t;
     }
     BuildIssue[] res;
     foreach (key; keys)

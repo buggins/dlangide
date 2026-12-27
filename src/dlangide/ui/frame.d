@@ -47,6 +47,7 @@ import ddebug.common.debugger;
 import ddebug.gdb.gdbinterface;
 import dlangide.tools.d.dmdtrace;
 
+import std.datetime.systime : SysTime;
 import std.conv;
 import std.utf;
 import std.algorithm : equal, endsWith;
@@ -3615,9 +3616,25 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         Log.d("build: base directory is ", baseDirectory);
         _logPanel.setLogWidgetBaseDirectory(baseDirectory); // after the check: the log keeps its messages until then
 
+        bool resultShown;
+        void delegate() restoreIssues; // if the build was cancelled or didn't start: the messages of the last one
         // build errors / warnings marks in the Workspace Explorer: cleared when a build starts, set from the log when it ends
         if (buildOp == BuildOperation.Build || buildOp == BuildOperation.Rebuild || buildOp == BuildOperation.Run
                 || buildOp == BuildOperation.Clean) {
+            // messages of packages that aren't compiled again stay (#810), if they are built in the same way
+            import std.array : join;
+            import std.conv : to;
+            import std.datetime.systime : Clock;
+            immutable string params = [project.filename, project.projectConfiguration.name,
+                currentWorkspace.buildConfiguration.to!string, toolchain, arch, dubAdditionalParams,
+                textOfFile(project.filename)].join("\n"); // (its versions etc. also apply to its dependencies)
+            // with the dependencies' versions and folders, which dub can write
+            string buildSettings() { return params ~ "\n" ~ selectedVersions(project); }
+            SysTime started = Clock.currTime;
+            BuildIssue[] shown;
+            foreach (issue; _buildIssues)
+                shown ~= issue.copy; // with the lines in the files as they are now, like _buildChanges' texts
+            BuildIssue[] previous = buildSettings() == _buildIssueSettings ? shown : null;
             if (!automatic) {
                 _wsPanel.replaceFileMarks(FileMark.Error | FileMark.Warning, null);
                 setBuildIssues(null); // the Errors tab and the editors' marks (#27)
@@ -3628,11 +3645,35 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             if (buildOp != BuildOperation.Clean) {
                 BuildResultListener resultListener = listener;
                 listener = delegate(int result) {
-                    updateBuildIssues(result, !automatic);
+                    updateBuildIssues(result, previous, started, !automatic);
+                    _buildIssueSettings = buildSettings();
+                    if (resultListener)
+                        resultListener(result);
+                };
+            } else {
+                BuildResultListener resultListener = listener;
+                listener = delegate(int result) {
+                    // dub cleans the project's own package: the messages of the others stay
+                    import std.algorithm : any, filter, startsWith;
+                    import std.array : array;
+                    dstring name = project.originalName ~ " "d;
+                    showBuildIssues(null, previous.filter!(i => !i.isError
+                            && i.targets.any!(t => !t.startsWith(name))).array, false);
                     if (resultListener)
                         resultListener(result);
                 };
             }
+            BuildResultListener issuesListener = listener;
+            listener = delegate(int result) {
+                resultShown = true;
+                issuesListener(result);
+            };
+            immutable bool succeeded = _buildSucceeded;
+            Workspace workspace = currentWorkspace;
+            restoreIssues = delegate() {
+                if (!resultShown && !automatic && shown.length && currentWorkspace is workspace)
+                    showBuildIssues(null, shown, succeeded);
+            };
         }
 
         Builder op = new Builder(this, project, _logPanel, project.projectConfiguration, currentWorkspace.buildConfiguration, buildOp, 
@@ -3640,7 +3681,11 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             toolchain,
             arch,
             listener);
-        op.ended = delegate() { _buildChanges.stop(); }; // also if it was cancelled
+        op.ended = delegate() { // also if it was cancelled
+            if (restoreIssues)
+                restoreIssues();
+            _buildChanges.stop();
+        };
         if (automatic) {
             // not the frame's background operation: that disables many actions while it runs, also Find
             op.automatic = true;
@@ -3716,12 +3761,16 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /// the text of the project's dub.selections.json, null if it can't be read
     private static string selectedVersions(Project project) {
-        import std.file : read;
         import std.path : buildPath;
+        return textOfFile(buildPath(project.dir, "dub.selections.json"));
+    }
+
+    private static string textOfFile(string filename) {
+        import std.file : read;
         try {
-            return cast(string)read(buildPath(project.dir, "dub.selections.json"));
+            return cast(string)read(filename);
         } catch (Exception e) {
-            return null; // a project without dependencies has none
+            return null; // it can be missing: a project without dependencies has no dub.selections.json
         }
     }
 
@@ -3749,22 +3798,41 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     /// a build ended with the exit code `result`: shows the messages of the compiler log in the Workspace Explorer
-    /// (marks of files), the Errors tab and the editors (#27); with `showErrors`, the tab is selected if the build failed
-    /// with errors
-    protected void updateBuildIssues(int result, bool showErrors = true) {
-        // first the renames: a file with the old name isn't found any more (#785)
-        BuildIssue[] issues = _buildChanges.withCurrentNames(_logPanel.compilerLogIssues(),
-                delegate(string name) => findPrintedFile(name) !is null);
-        findBuildIssueFiles(issues);
-        issues = groupIssuesByFile(issues);
-        updateBuildIssueLines(issues);
-        setBuildIssues(issues, result == 0);
-        updateBuildIssueMarks();
-        if (!_buildIssues.length)
-            return;
-        errorsPanel();
+    /// (marks of files), the Errors tab and the editors (#27), with those of `previous`, copies of the messages at its start,
+    /// that still hold (#810); `started`: the time it started; with `showErrors`, the tab is selected if the build failed with errors
+    protected void updateBuildIssues(int result, BuildIssue[] previous, SysTime started, bool showErrors) {
+        import std.datetime.systime : Clock;
+        import std.file : timeLastModified;
+        DubTargets targets;
+        BuildIssue[] issues = _logPanel.compilerLogIssues(targets);
+        foreach (issue; issues)
+            issue.reported = Clock.currTime;
+        previous = issuesStillValid(previous, targets, result != 0, started,
+                filename => timeLastModified(filename, SysTime.min)); // renamed or removed files: see showBuildIssues
+        showBuildIssues(issues, previous, result == 0);
         if (showErrors && result && _buildIssues.countIssues(BuildIssueKind.error))
             _logPanel.getTabs.selectTab(ErrorsWidget.ID);
+    }
+
+    /// shows `issues`, new ones from the log, and `kept`, those of the build before, as the last build's messages; both with
+    /// the names and lines the files had when the build started
+    protected void showBuildIssues(BuildIssue[] issues, BuildIssue[] kept, bool succeeded) {
+        import std.algorithm : filter;
+        import std.array : array;
+        import std.file : exists;
+        // first the renames: a file with the old name isn't found any more (#785)
+        issues = _buildChanges.withCurrentNames(issues, delegate(string name) => findPrintedFile(name) !is null);
+        findBuildIssueFiles(issues);
+        // the files of these are known; the printed names can be those of other files now
+        foreach (issue; kept)
+            issue.printedName = null;
+        issues ~= _buildChanges.withCurrentNames(kept).filter!(i => exists(i.filename)).array;
+        issues = groupIssuesByFile(issues);
+        updateBuildIssueLines(issues);
+        setBuildIssues(issues, succeeded);
+        updateBuildIssueMarks();
+        if (_buildIssues.length)
+            errorsPanel();
     }
 
     /// while a build runs: remembers the text of the file in `ed`, unless it is known already (#785)
@@ -3788,7 +3856,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 // not open: the text the compiler read, as far as known; it can be changed before it is opened (#783)
                 const(dstring)[] text = linesOfFile(filename);
                 foreach (issue; ofFile)
-                    if (issue.line < text.length)
+                    if (!issue.lineText.length && issue.line < text.length)
                         issue.lineText = text[issue.line];
                 continue;
             }
@@ -3839,6 +3907,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     protected BuildIssue[] _buildIssues;
     /// true if they are those of a successful build
     protected bool _buildSucceeded;
+    /// the project, build type, compiler etc. of the build they are from
+    private string _buildIssueSettings;
     /// the one opened last: Next/Previous Error go on from it
     protected BuildIssue _currentBuildIssue;
     /// the files' changes while a build runs (#785)
