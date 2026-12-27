@@ -3585,8 +3585,14 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         foreach (group; issues.chunkBy!((a, b) => sameFile(a.filename, b.filename))) {
             BuildIssue[] ofFile = group.array;
             string filename = ofFile[0].filename;
-            if (!_buildChanges.hasText(filename))
+            if (!_buildChanges.hasText(filename)) {
+                // not open: the text the compiler read, as far as known; it can be changed before it is opened (#783)
+                const(dstring)[] text = linesOfFile(filename);
+                foreach (issue; ofFile)
+                    if (issue.line < text.length)
+                        issue.lineText = text[issue.line];
                 continue;
+            }
             DSourceEdit ed = editorOfFile(filename);
             // the editor's text if the file can't be read, as in setBuildIssues
             const(dstring)[] lines = ed ? ed.linesOnDisk() : linesOfFile(filename);
