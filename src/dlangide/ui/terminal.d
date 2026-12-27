@@ -793,7 +793,8 @@ class TerminalWidget : WidgetGroup, OnScrollHandler {
         switch (keyCode) {
             case KeyCode.KEY_BRACKETOPEN:
                 return 0x1B;
-            case 0xDC: // backslash (VK_OEM_5; no KeyCode name)
+            case KeyCode.BACKSLASH:
+            case 0xDC: // backslash on Windows with dlangui before 0.32 (VK_OEM_5) (#819)
                 return 0x1C;
             case KeyCode.KEY_BRACKETCLOSE:
                 return 0x1D;
@@ -1524,6 +1525,7 @@ unittest {
     assert(TerminalWidget.controlCharFor(KeyCode.KEY_Z) == 0x1A);
     assert(TerminalWidget.controlCharFor(KeyCode.KEY_BRACKETOPEN) == 0x1B);
     assert(TerminalWidget.controlCharFor(0xDC) == 0x1C);
+    assert(TerminalWidget.controlCharFor(KeyCode.BACKSLASH) == 0x1C);
     assert(TerminalWidget.controlCharFor(KeyCode.KEY_BRACKETCLOSE) == 0x1D);
     assert(TerminalWidget.controlCharFor(KeyCode.KEY_0) == 0);
     assert(TerminalWidget.controlCharFor(KeyCode.RETURN) == 0);
