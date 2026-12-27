@@ -244,7 +244,9 @@ Files changed by other programs (#621/#622, #623/#624; dlangui's external change
   - Picks the startup project.
   - Keeps the breakpoints and bookmarks.
   - Defines `BuildOperation` (Build, Clean, Rebuild, Run, Upgrade) and `BuildConfiguration` (Debug, Release, Unittest).
-- `project.d`: `Project`, `ProjectFolder`, `ProjectSourceFile`.
+- `project.d`: `Project`, `ProjectFolder`, `ProjectSourceFile`. `Project.stringImportPaths` (#348): the folders of
+  `stringImportPaths` in dub.json, or DUB's default `views`, shown in the tree after the source folders. They are not in
+  `sourcePaths` (DCD, module names), and `.d` files there are no modules (`IDEFrame.workspaceSourceFiles` skips them).
   - Reads `dub.json` / `dub.sdl`: configurations, source and import paths, dependencies.
   - Resolves DUB dependencies (`DubPackageFinder`, `~/.dub/packages`) and shows them as dependency projects.
   - Collects compiler import paths by compiling a dummy file in `~/.dlangide` (`CompilerImportPathsCache`).

@@ -429,6 +429,8 @@ SearchMatchList findMatches(in string filename, in dstring searchString, uint se
 
 /// the lines of file filename
 private const(dstring)[] loadLines(in string filename) {
+    if (isBinaryFile(filename))
+        return null;
     EditableContent content = new EditableContent(true);
     content.load(filename);
     return content.lines;
@@ -440,6 +442,47 @@ unittest {
     SearchMatchList m = findMatches("no-such-file-611.d", "Figure"d, TextSearchFlag.CaseSensitive, edited);
     assert(m.filename == "no-such-file-611.d" && m.matches.length == 2);
     assert(m.matches[0].line == 0 && m.matches[0].col == 7 && m.matches[1].line == 2 && m.matches[1].col == 0);
+}
+
+/// true if a file isn't text, e.g. an image in a string import folder (#348): it has a zero byte near its start and
+/// isn't UTF-16 or UTF-32, as the editor detects them. False if it can't be read
+bool isBinaryFile(string filename) {
+    import dlangui.core.linestream : EncodingType, LineStream;
+    import std.algorithm : canFind, startsWith;
+    import std.stdio : File;
+    ubyte[4096] buf = void;
+    ubyte[] start;
+    try {
+        start = File(filename, "rb").rawRead(buf[]);
+    } catch (Exception e) {
+        return false; // the caller's own reading reports it
+    }
+    immutable ubyte[] utf16le = [0xFF, 0xFE]; // also UTF-32 LE
+    immutable ubyte[] utf16be = [0xFE, 0xFF];
+    immutable ubyte[] utf32be = [0, 0, 0xFE, 0xFF];
+    return start.canFind(ubyte(0)) && !start.startsWith(utf16le) && !start.startsWith(utf16be)
+        && !start.startsWith(utf32be) && LineStream.detectUtf16WithoutBom(start) == EncodingType.UTF8;
+}
+
+unittest {
+    import std.conv : to;
+    import std.file : remove, tempDir, write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    string fn = buildPath(tempDir, "dlangide-binary-test-" ~ thisProcessID.to!string);
+    scope(exit) remove(fn);
+    bool binary(const(ubyte)[] data) {
+        write(fn, data);
+        return isBinaryFile(fn);
+    }
+    assert(binary([0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 13]));
+    assert(findMatches(fn, "PNG"d, TextSearchFlag.CaseSensitive).matches.length == 0);
+    assert(!binary([]));
+    assert(!binary(['a', 'b', 10]));
+    assert(findMatches(fn, "ab"d, TextSearchFlag.CaseSensitive).matches.length == 1);
+    assert(!binary([0xFF, 0xFE, 'a', 0]) && !binary([0xFE, 0xFF, 0, 'a']) && !binary([0, 0, 0xFE, 0xFF, 0, 0, 0, 'a']));
+    assert(!binary(cast(const(ubyte)[])"a\0b\0\n\0c\0")); // UTF-16 LE without byte order mark
+    assert(!isBinaryFile(fn ~ "-missing"));
 }
 
 /// column of the first match of pattern in line, or -1; searchFlags: TextSearchFlag.CaseSensitive and WholeWords.

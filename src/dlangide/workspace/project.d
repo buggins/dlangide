@@ -110,6 +110,19 @@ class ProjectItem {
         return filename.endsWith(".dml") || filename.endsWith(".DML");
     }
 
+    /// an image, shown by the system's program instead of an editor (#348); not SVG and XPM, which are text
+    @property bool isImageFile() {
+        import std.uni : toLower;
+        if (isFolder)
+            return false;
+        switch (filename.extension.toLower) {
+            case ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".webp", ".tif", ".tiff":
+                return true;
+            default:
+                return false;
+        }
+    }
+
     @property bool isXMLFile() {
         if (isFolder)
             return false;
@@ -204,15 +217,23 @@ class ProjectFolder : ProjectItem {
             _children.clear(); // the folder was deleted (#486)
             return;
         }
-        foreach(e; dirEntries(path, SpanMode.shallow)) {
-            string fn = baseName(e.name);
-            if (e.isDir) {
-                loadDir(fn);
-                loaded[fn] = true;
-            } else if (e.isFile) {
-                loadFile(fn);
-                loaded[fn] = true;
+        try {
+            foreach(e; dirEntries(path, SpanMode.shallow)) {
+                string fn = baseName(e.name);
+                if (e.isDir) {
+                    loadDir(fn);
+                    loaded[fn] = true;
+                } else if (e.isFile) {
+                    loadFile(fn);
+                    loaded[fn] = true;
+                }
             }
+        } catch (Exception e) { // isDir and isFile throw no FileException
+            // swallowed: one folder that can't be read (e.g. a server's cache in views) doesn't keep the project from
+            // loading (#348); it shows what is known of it
+            Log.w("Cannot read folder ", path, ": ", e.msg);
+            sortItems();
+            return;
         }
         // removing non-reloaded items
         for (int i = _children.count - 1; i >= 0; i--) {
@@ -602,6 +623,15 @@ class Project : WorkspaceItem {
 
     /// returns project's own source paths
     @property string[] sourcePaths() { return _sourcePaths; }
+
+    protected string[] _stringImportPaths;
+    /// the string import folders shown in the tree after the source folders, usually `views` (#348); their files are
+    /// read by import("file"): `.d` files there are no modules
+    @property string[] stringImportPaths() { return _stringImportPaths; }
+
+    protected string[] _allStringImportPaths;
+    /// all string import folders, also those shown as a part of another folder (`source/data`, `views/mail`)
+    @property string[] allStringImportPaths() { return _allStringImportPaths; }
     /// returns project's current toolchain import paths
     string[] builderSourcePaths(IDESettings ideSettings) {
         string compilerName = settings.getToolchain(ideSettings);
@@ -707,7 +737,8 @@ class Project : WorkspaceItem {
         return settings.runInExternalConsole;
     }
 
-    private ProjectFolder findItems(string[] srcPaths) {
+    /// `viewPaths`: the string import folders, shown after the source folders (#348)
+    private ProjectFolder findItems(string[] srcPaths, string[] viewPaths) {
         auto folder = new ProjectFolder(_filename.dirName);
         folder.project = this;
         foreach(customPath; srcPaths) {
@@ -715,6 +746,10 @@ class Project : WorkspaceItem {
             if (folder.loadDir(path))
                 _sourcePaths ~= path;
         }
+        _stringImportPaths = null;
+        foreach (path; viewPaths)
+            if (folder.loadDir(path))
+                _stringImportPaths ~= path;
         return folder;
     }
 
@@ -764,6 +799,23 @@ class Project : WorkspaceItem {
         return findSourceFileItem(_items, filename, fullFileName);
     }
 
+    /// ditto, only in the string import folders, or only outside them
+    ProjectSourceFile findSourceFileItem(string filename, bool fullFileName, bool inStringImports) {
+        foreach (i; 0 .. _items.childCount) {
+            ProjectItem item = _items.child(i);
+            if (_stringImportPaths.canFind(item.filename) != inStringImports)
+                continue;
+            if (item.isFolder) {
+                if (ProjectSourceFile res = findSourceFileItem(item, filename, fullFileName))
+                    return res;
+            } else if (auto res = cast(ProjectSourceFile)item) {
+                if (fullFileName ? res.filename.equal(filename) : res.filename.endsWith(filename))
+                    return res;
+            }
+        }
+        return null;
+    }
+
     protected Project[] _subPackages;
     /// the subpackages of the package (`subPackages` of dub.json), loaded with it
     @property Project[] subPackages() { return _subPackages; }
@@ -807,6 +859,34 @@ class Project : WorkspaceItem {
         }
 
         return res;
+    }
+
+    /// the string import folders of the project (#348: templates of vibe.d, resources of dlangui): `stringImportPaths` of
+    /// `package_` (the content of dub.json) and its configurations, and "views" if the package itself sets none, as DUB does.
+    /// They are no source folders: not in `sourcePaths`. Not those that are, hold or are in one of `sourcePaths`, or in
+    /// another string import folder: the tree shows each file once
+    protected string[] findStringImportPaths(Setting package_, const(string)[] sourcePaths) {
+        import dlangide.ui.renamefolder : isInFolder;
+        import std.algorithm : any, filter, startsWith;
+        import std.array : array;
+        string[] found;
+        void addPaths(Setting settings) {
+            foreach (string key, Setting value; settings)
+                if ((key == "stringImportPaths" || key.startsWith("stringImportPaths-")) && value.isArray)
+                    foreach (path; value.strArray)
+                        addRelativePathIfExists(found, buildNormalizedPath(path));
+        }
+        addPaths(package_);
+        if (!package_.getStringArray("stringImportPaths").length)
+            addRelativePathIfExists(found, "views");
+        if (Setting configs = package_.objectByPath("configurations"))
+            foreach (i; 0 .. configs.length)
+                if (configs[i] && configs[i].isObject)
+                    addPaths(configs[i]);
+        _allStringImportPaths = found;
+        found = found.filter!(path => !isInFolder(_dir, path)
+                && !sourcePaths.any!(p => isInFolder(path, p) || isInFolder(p, path))).array;
+        return found.filter!(path => !found.any!(p => p != path && isInFolder(path, p))).array;
     }
 
     void processSubpackages() {
@@ -881,7 +961,7 @@ class Project : WorkspaceItem {
 
             string[] srcPaths = findSourcePaths();
             _sourcePaths = null;
-            _items = findItems(srcPaths);
+            _items = findItems(srcPaths, findStringImportPaths(_projectFile.setting, srcPaths));
             findMainSourceFile();
 
             Log.i("Project source paths: ", sourcePaths);
@@ -1480,4 +1560,80 @@ unittest {
     s2.save();
     auto s3 = openProjectSettings(fn, oldFn);
     assert(s3.buildSettings.getString("toolchain") == "dmd");
+}
+
+// string import folders in the project tree (#348)
+unittest {
+    import std.conv : octal, to;
+    import std.algorithm : map;
+    import std.array : array;
+    string root = buildNormalizedPath(tempDir, "dlangide-views-test-" ~ to!string(thisProcessID));
+    scope(exit) if (root.exists) rmdirRecurse(root);
+    string p(string s) { return buildNormalizedPath(root, s); }
+    foreach (dir; ["source/data", "views/mail", "res", "winres", "linres"])
+        mkdirRecurse(p(dir));
+    std.file.write(p("source/app.d"), "");
+    std.file.write(p("views/index.dt"), "");
+    std.file.write(p("views/part.d"), "");
+    // the folders shown for a dub.json, relative to the project
+    string[] shown(string json) {
+        std.file.write(p("dub.json"), json);
+        auto project = new Project(null, p("dub.json"));
+        scope(exit) destroy(project);
+        assert(project.load());
+        assert(project.sourcePaths == [p("source")]); // DCD, module names
+        string[] folders;
+        foreach (i; 0 .. project.items.childCount)
+            if (project.items.child(i).isFolder)
+                folders ~= project.items.child(i).filename;
+        assert(folders == project.sourcePaths ~ project.stringImportPaths);
+        assert((project.findSourceFileItem(p("views/part.d")) !is null)
+                == project.stringImportPaths.canFind(p("views")));
+        return project.stringImportPaths.map!(f => relativePath(f, root)).array;
+    }
+    assert(shown(`{"name": "t"}`) == ["views"]); // DUB's default
+    assert(shown(`{"name": "t", "stringImportPaths": ["res", "missing", "res/"]}`) == ["res"]);
+    // configurations add theirs; the default stays, as in DUB
+    assert(shown(`{"name": "t", "configurations": [{"name": "a", "stringImportPaths": ["res"]}, {"name": "b"}]}`)
+            == ["views", "res"]);
+    // for one platform: the default stays
+    assert(shown(`{"name": "t", "stringImportPaths-windows": ["winres"], "stringImportPaths-linux": ["linres"]}`)
+            == ["winres", "linres", "views"]);
+    // in a folder already shown, a source folder, the project's folder
+    assert(shown(`{"name": "t", "stringImportPaths": ["views/mail", "views", "source/data", "source", "."]}`)
+            == ["views"]);
+    // absolute, not normalized
+    import std.array : replace;
+    assert(shown(`{"name": "t", "stringImportPaths": ["` ~ p("res").replace(`\`, `\\`) ~ `/"]}`) == ["res"]);
+
+    // a name without its folder is looked up in the source folders of all projects first
+    import dlangide.workspace.workspace : Workspace;
+    std.file.write(p("views/other.d"), "");
+    std.file.write(p("dub.json"), `{"name": "t", "stringImportPaths": ["views/mail", "views"]}`);
+    mkdirRecurse(p("second/source"));
+    std.file.write(p("second/source/other.d"), "");
+    std.file.write(p("second/dub.json"), `{"name": "s"}`);
+    auto ws = new Workspace(null, p("t.dlangidews"));
+    scope(exit) destroy(ws);
+    foreach (file; ["dub.json", "second/dub.json"]) {
+        auto project = new Project(ws, p(file));
+        assert(project.load());
+        ws.addProject(project);
+    }
+    assert(ws.findSourceFileItem(dirSeparator ~ "other.d", false).filename == p("second/source/other.d"));
+    assert(ws.findSourceFileItem(dirSeparator ~ "part.d", false).filename == p("views/part.d"));
+    assert(ws.findSourceFileItem(p("views/other.d")).filename == p("views/other.d"));
+    assert(ws.projects[0].allStringImportPaths == [p("views/mail"), p("views")]);
+
+    // a folder that can't be read
+    version (Posix) {
+        import core.sys.posix.sys.stat : chmod;
+        import std.string : toStringz;
+        std.file.write(p("views/mail/welcome.dt"), "");
+        scope(exit) chmod(p("views/mail").toStringz, octal!755);
+        foreach (mode; [0, octal!444]) { // 444: its files are listed, but not their types
+            chmod(p("views/mail").toStringz, mode);
+            assert(shown(`{"name": "t"}`) == ["views"]);
+        }
+    }
 }
