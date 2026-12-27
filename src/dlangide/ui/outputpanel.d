@@ -371,8 +371,10 @@ class OutputPanel : DockWindow {
         }
     }
 
-    void appendText(string category, dstring msg) {
-        ensureLogVisible();
+    /// `show`: also if the panel or the log's tab was closed; an automatic build doesn't open them (#784)
+    void appendText(string category, dstring msg, bool show = true) {
+        if (show)
+            ensureLogVisible();
         _logWidget.appendText(msg);
     }
 

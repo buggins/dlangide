@@ -421,6 +421,8 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             immutable bool reloaded = _textReloaded;
             _textReloaded = false;
             rememberBuildIssueLines(reloaded);
+            if (!reloaded && textSaved)
+                textSaved(this);
         } else {
             // SaveContent follows a reload, but not its undo or redo, which are Reload operations too: the next edit ends it
             _textReloaded = operation.action == EditAction.Reload;
@@ -677,6 +679,8 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
 
     /// the text was reloaded from the file: the next SaveContent notification ends it
     protected bool _textReloaded;
+    /// called when the text was saved to the file, not when it was reloaded from it (#784)
+    void delegate(DSourceEdit editor) textSaved;
     /// called when a save or a reload changed lines of the issues (#27)
     void delegate() buildIssueLinesChanged;
 

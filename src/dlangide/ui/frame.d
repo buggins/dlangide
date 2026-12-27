@@ -314,6 +314,21 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             _restartTimer = 0;
             return false;
         }
+        if (timerId == _autoBuildTimer) {
+            if (autoBuildWaits())
+                return true;
+            _autoBuildTimer = 0;
+            startAutoBuild();
+            return false;
+        }
+        if (timerId == _autoBuilderTimer) {
+            _autoBuilder.update();
+            if (!_autoBuilder.finished)
+                return true;
+            _autoBuilderTimer = 0;
+            autoBuildEnded();
+            return false;
+        }
         return super.onTimer(timerId);
     }
 
@@ -460,6 +475,13 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     void runWithRdmd(string filename) {
+        if (_autoBuilder) {
+            if (!_afterAutoBuild) {
+                _afterAutoBuild = delegate() { runWithRdmd(filename); };
+                requestActionsUpdate();
+            }
+            return;
+        }
         stopExecution();
 
         string rdmdExecutable = _settings.rdmdExecutable;
@@ -647,6 +669,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 }
                 editor.setBuildIssues(buildIssuesOfFile(filename)); // (#27)
                 rememberTextForBuild(editor); // it can be edited before a running build ends (#785)
+                editor.textSaved = &onTextSaved;
                 editor.buildIssueLinesChanged = delegate() {
                     if (ErrorsWidget panel = cast(ErrorsWidget)_logPanel.getTabs.tabBody(ErrorsWidget.ID))
                         panel.updatePositions();
@@ -1767,7 +1790,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             case IDEActions.ProjectSettings:
             case IDEActions.RevealProjectInExplorer:
                 // enable when project exists
-                if (currentWorkspace && currentWorkspace.startupProject && !_currentBackgroundOperation)
+                if (currentWorkspace && currentWorkspace.startupProject && buildActionsEnabled)
                     a.state = ACTION_STATE_ENABLED;
                 else
                     a.state = ACTION_STATE_DISABLE;
@@ -1788,7 +1811,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 return true;
             case IDEActions.RunWithRdmd:
                 // enable when D source file is in current tab
-                if (currentEditor && !_currentBackgroundOperation && currentEditor.id.endsWith(".d"))
+                if (currentEditor && buildActionsEnabled && currentEditor.id.endsWith(".d"))
                     a.state = ACTION_STATE_ENABLED;
                 else
                     a.state = ACTION_STATE_DISABLE;
@@ -1798,7 +1821,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 return true;
             case IDEActions.DebugStart:
             case IDEActions.DebugStartNoDebug:
-                if (!isExecutionActive && currentWorkspace && currentWorkspace.startupProject && !_currentBackgroundOperation)
+                if (!isExecutionActive && currentWorkspace && currentWorkspace.startupProject && buildActionsEnabled)
                     a.state = ACTION_STATE_ENABLED;
                 else
                     a.state = ACTION_STATE_DISABLE;
@@ -3281,7 +3304,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 return;
             }
         } else if (filename.isProjectFile) { // Open non-DlangIDE project file or DlangIDE project
-            _logPanel.clear();
+            if (!_autoBuilder) // its messages are read from the log when it ends (#784)
+                _logPanel.clear();
             const auto msg = UIString.fromId("MSG_TRY_OPEN_PROJECT"c).value;
             _logPanel.logLine(msg ~ toUTF32(" " ~ filename));
             Project project = new Project(currentWorkspace, filename);
@@ -3339,8 +3363,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         }
     }
 
-    void updateTreeGraph() {
-        _logPanel.logLine(trMsg("MSG_REFRESHING_WORKSPACE"));
+    void updateTreeGraph(bool showLog = true) {
+        _logPanel.appendText(null, trMsg("MSG_REFRESHING_WORKSPACE") ~ "\n", showLog);
         _wsPanel.reloadItems();
         rebindEditorSourceFiles();
         closeRemovedDocuments();
@@ -3421,6 +3445,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         if (old && old !is ws)
             old.save();
         cancelRestart(); // its project is the old workspace's (#728)
+        cancelAutoBuild(); // (#784)
         currentWorkspace = ws;
         _wsPanel.workspace = ws;
         _closedFiles = ws ? ws.closedFiles : null; // File > Recently closed files of this workspace (#331)
@@ -3455,10 +3480,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     }
 
-    void refreshProject(Project project) {
+    /// `showLog`: opens the output panel if it is closed (not after an automatic build, #784)
+    void refreshProject(Project project, bool showLog = true) {
         if (currentWorkspace && project.loadSelections()) {
+            _shownSelections[project.filename] = selectedVersions(project);
             currentWorkspace.cleanupUnusedDependencies();
-            updateTreeGraph();
+            updateTreeGraph(showLog);
             updateBreakpointsPanel(); // the versions of DUB packages in use (after Upgrade)
         }
     }
@@ -3489,10 +3516,31 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             _logPanel.logLine(trMsg("MSG_NO_PROJECT_OPENED"));
             return;
         }
+        if (_afterAutoBuild)
+            return; // another command waits already (its actions are disabled meanwhile)
         _logPanel.activateLogTab();
-        string baseDirectory = project.dir;
-        Log.d("build: base directory is ", baseDirectory);
-        _logPanel.setLogWidgetBaseDirectory(baseDirectory);
+        if (_autoBuilder) {
+            // after the automatic build (#784): two builds at once would write the same files
+            _afterAutoBuild = delegate() { buildProject(buildOp, project, listener); };
+            requestActionsUpdate();
+            return;
+        }
+        if (project is currentWorkspace.startupProject
+                && (buildOp == BuildOperation.Build || buildOp == BuildOperation.Rebuild))
+            dropAutoBuildRequest(); // this build has the saved changes
+        startBuild(buildOp, project, listener, false);
+    }
+
+    /// true if the project's executable exists and can't be written: it runs (Windows)
+    private static bool executableInUse(Project project) {
+        import std.file : exists, isFile;
+        string exeFile = project.executableFileName;
+        return exeFile && exeFile.exists && exeFile.isFile && !canWrite(exeFile);
+    }
+
+    /// `automatic`: a build in the background (#784): it leaves the tabs, the focus and the last build's messages alone
+    /// until its own are known
+    private void startBuild(BuildOperation buildOp, Project project, BuildResultListener listener, bool automatic) {
         if (!listener) {
             if (buildOp == BuildOperation.Upgrade || buildOp == BuildOperation.Build || buildOp == BuildOperation.Rebuild) {
                 listener = delegate(int result) {
@@ -3511,30 +3559,34 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         string dubExecutable = _settings.dubExecutable;
         string dubAdditionalParams = projectSettings.getDubAdditionalParams(_settings);
 
-        string exeFile = project.executableFileName;
-        if (exeFile && (buildOp == BuildOperation.Build || buildOp == BuildOperation.Rebuild || buildOp == BuildOperation.Clean || buildOp == BuildOperation.Run)) {
-            import std.file : isFile, exists;
-            if (exeFile.exists && exeFile.isFile) {
-                if (!canWrite(exeFile)) {
-                    _logPanel.clear();
-                    _logPanel.logLine(trMsg("MSG_EXECUTABLE_IN_USE"));
-                    return;
-                }
+        if ((buildOp == BuildOperation.Build || buildOp == BuildOperation.Rebuild || buildOp == BuildOperation.Clean || buildOp == BuildOperation.Run)
+                && executableInUse(project)) {
+            if (automatic) { // locked since autoBuildWaits() looked: try again
+                _autoBuildTimer = setTimer(AUTO_BUILD_DELAY);
+                return;
             }
+            _logPanel.clear();
+            _logPanel.logLine(trMsg("MSG_EXECUTABLE_IN_USE"));
+            return;
         }
+        string baseDirectory = project.dir;
+        Log.d("build: base directory is ", baseDirectory);
+        _logPanel.setLogWidgetBaseDirectory(baseDirectory); // after the check: the log keeps its messages until then
 
         // build errors / warnings marks in the Workspace Explorer: cleared when a build starts, set from the log when it ends
         if (buildOp == BuildOperation.Build || buildOp == BuildOperation.Rebuild || buildOp == BuildOperation.Run
                 || buildOp == BuildOperation.Clean) {
-            _wsPanel.replaceFileMarks(FileMark.Error | FileMark.Warning, null);
-            setBuildIssues(null); // the Errors tab and the editors' marks (#27)
+            if (!automatic) {
+                _wsPanel.replaceFileMarks(FileMark.Error | FileMark.Warning, null);
+                setBuildIssues(null); // the Errors tab and the editors' marks (#27)
+            }
             _buildChanges.start();
             foreach (ed; allOpenedEditors())
                 rememberTextForBuild(ed);
             if (buildOp != BuildOperation.Clean) {
                 BuildResultListener resultListener = listener;
                 listener = delegate(int result) {
-                    updateBuildIssues(result);
+                    updateBuildIssues(result, !automatic);
                     if (resultListener)
                         resultListener(result);
                 };
@@ -3547,12 +3599,117 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             arch,
             listener);
         op.ended = delegate() { _buildChanges.stop(); }; // also if it was cancelled
-        setBackgroundOperation(op);
+        if (automatic) {
+            // not the frame's background operation: that disables many actions while it runs, also Find
+            op.automatic = true;
+            _autoBuilder = op;
+            _autoBuilderTimer = setTimer(op.updateInterval);
+        } else
+            setBackgroundOperation(op);
     }
-    
+
+    /// Automatic build (#784, `IDESettings.autoBuild`): saved files start `_autoBuildTimer`, again with each save; when
+    /// it fires, the startup project is built, or it goes on while something is in the way (`autoBuildWaits`)
+    private ulong _autoBuildTimer;
+    /// the automatic build that runs, null if none, and the timer of its updates
+    private Builder _autoBuilder;
+    private ulong _autoBuilderTimer;
+    /// the build or run the user started meanwhile: it runs when the automatic build has ended. The actions that would
+    /// start another one are disabled until then (`buildActionsEnabled`), as while a build runs
+    private void delegate() _afterAutoBuild;
+    enum AUTO_BUILD_DELAY = 1000;
+
+    /// the text of an editor was saved: requests an automatic build if the file belongs to the workspace's projects
+    protected void onTextSaved(DSourceEdit editor) {
+        import dlangide.tools.d.dcdreferences : normalizedFileName;
+        import dlangide.ui.renamefolder : isInFolder;
+        import std.algorithm : canFind;
+        if (!_settings.autoBuild || !currentWorkspace || !currentWorkspace.startupProject)
+            return;
+        string filename = normalizedFileName(editor.content.filename);
+        if (!editor.projectSourceFile
+                && !currentWorkspace.projects.canFind!(p => isInFolder(filename, normalizedFileName(p.dir))))
+            return;
+        dropAutoBuildRequest();
+        _autoBuildTimer = setTimer(AUTO_BUILD_DELAY);
+    }
+
+    /// false while a background operation runs, or a build or run waits for the automatic build
+    private bool buildActionsEnabled() {
+        return !_currentBackgroundOperation && !_afterAutoBuild;
+    }
+
+    private void dropAutoBuildRequest() {
+        if (_autoBuildTimer)
+            cancelTimer(_autoBuildTimer);
+        _autoBuildTimer = 0;
+    }
+
+    /// true while a requested automatic build can't start: a build or a program runs (also one not started by the IDE, or
+    /// one that has just ended, if its file is still locked), or a debug session restarts
+    private bool autoBuildWaits() {
+        if (_autoBuilder || _currentBackgroundOperation || isExecutionActive || _restartAfter || _restartProject)
+            return true;
+        Project project = currentWorkspace ? currentWorkspace.startupProject : null;
+        return project && executableInUse(project);
+    }
+
+    private void startAutoBuild() {
+        if (!_settings.autoBuild || !currentWorkspace)
+            return;
+        Project project = currentWorkspace.startupProject;
+        if (!project)
+            return;
+        if (project.filename !in _shownSelections)
+            _shownSelections[project.filename] = selectedVersions(project);
+        startBuild(BuildOperation.Build, project, delegate(int result) {
+            // only if dub changed them, in this build or in a failed one before: this updates the Workspace Explorer's tree
+            if (!result && _shownSelections.get(project.filename, null) != selectedVersions(project))
+                refreshProject(project, false);
+        }, true);
+    }
+
+    /// the text of dub.selections.json the project's dependencies were read from, by project file (for automatic builds)
+    private string[string] _shownSelections;
+
+    /// the text of the project's dub.selections.json, null if it can't be read
+    private static string selectedVersions(Project project) {
+        import std.file : read;
+        import std.path : buildPath;
+        try {
+            return cast(string)read(buildPath(project.dir, "dub.selections.json"));
+        } catch (Exception e) {
+            return null; // a project without dependencies has none
+        }
+    }
+
+    private void autoBuildEnded() {
+        Builder builder = _autoBuilder;
+        _autoBuilder = null;
+        builder.removing();
+        destroy(builder);
+        requestActionsUpdate();
+        if (auto next = _afterAutoBuild) {
+            _afterAutoBuild = null;
+            next();
+        }
+    }
+
+    /// the workspace is closed: no requested build, and nothing more from a running one
+    private void cancelAutoBuild() {
+        dropAutoBuildRequest();
+        _afterAutoBuild = null;
+        _shownSelections = null;
+        if (_autoBuilder) {
+            _autoBuilder.abandon();
+            _buildChanges.stop();
+        }
+    }
+
     /// a build ended with the exit code `result`: shows the messages of the compiler log in the Workspace Explorer
-    /// (marks of files), the Errors tab and the editors (#27); the tab is selected if the build failed with errors
-    protected void updateBuildIssues(int result) {
+    /// (marks of files), the Errors tab and the editors (#27); with `showErrors`, the tab is selected if the build failed
+    /// with errors
+    protected void updateBuildIssues(int result, bool showErrors = true) {
         // first the renames: a file with the old name isn't found any more (#785)
         BuildIssue[] issues = _buildChanges.withCurrentNames(_logPanel.compilerLogIssues(),
                 delegate(string name) => findPrintedFile(name) !is null);
@@ -3564,7 +3721,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         if (!_buildIssues.length)
             return;
         errorsPanel();
-        if (result && _buildIssues.countIssues(BuildIssueKind.error))
+        if (showErrors && result && _buildIssues.countIssues(BuildIssueKind.error))
             _logPanel.getTabs.selectTab(ErrorsWidget.ID);
     }
 
@@ -3869,6 +4026,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _settings.save();
         Log.i("onWindowClose()");
         stopExecution();
+        cancelAutoBuild();
+        if (_autoBuilder)
+            _autoBuilder.kill();
     }
 
     static struct CaretPosition {
