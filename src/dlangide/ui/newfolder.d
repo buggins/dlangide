@@ -69,6 +69,8 @@ class NewFolderDialog : Dialog {
         }
         _edFileName = content.childById!EditLine("fileName");
         _edMakePackage = content.childById!CheckBox("makePackage");
+        // no package outside the source folders, e.g. in a string import folder (#348)
+        _edMakePackage.enabled = getPackageName(buildNormalizedPath(_location, "x"), _project.sourcePaths).length > 0;
         _statusText = content.childById!TextWidget("statusText");
 
         _edFileName.enterKey.connect(&onEnterKey);

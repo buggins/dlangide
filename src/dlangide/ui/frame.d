@@ -553,8 +553,38 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     bool onSourceFileSelected(ProjectSourceFile file, bool activate) {
         Log.d("onSourceFileSelected ", file.filename, " activate=", activate);
         if (activate)
-            return openSourceFile(file.filename, file, activate);
+            return openProjectFile(file);
         return false;
+    }
+
+    /// opens a file of the Workspace Explorer: an image (in string import folders, #348) in the system's program, other
+    /// files in an editor
+    protected bool openProjectFile(ProjectItem file) {
+        if (file.isImageFile)
+            return openInSystemProgram(file.filename);
+        return openSourceFile(file.filename, cast(ProjectSourceFile)file);
+    }
+
+    protected bool openInSystemProgram(string filename) {
+        version (Windows) {
+            return Platform.instance.openURL(filename);
+        } else {
+            // not openURL(): if the program is missing, Phobos' browse() goes on in the forked process, a second IDE
+            import std.process : Config, spawnProcess;
+            version (OSX)
+                enum program = "open";
+            else
+                enum program = "xdg-open";
+            try {
+                spawnProcess([program, filename], null, Config.detached);
+                return true;
+            } catch (Exception e) {
+                // swallowed: reported
+                window.showMessageBox(UIString.fromId("ERROR"c), UIString.fromRaw(
+                        trMsg("MSG_CANNOT_RUN_PROGRAM_ERROR", "file", program, "error", e.msg)));
+                return false;
+            }
+        }
     }
 
     /// returns global IDE settings
@@ -1283,6 +1313,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     */
     protected void workspaceSourceFiles(DSourceEdit ed, out string[] files, out string[] importPaths,
             Project[] projects = null) {
+        import std.algorithm : canFind;
         import dlangide.tools.d.dcdreferences : normalizedFileName, fileKey;
         bool[string] seenFiles;
         bool[string] seenPaths;
@@ -1318,7 +1349,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         if (currentWorkspace) {
             foreach (project; projects.length ? projects : currentWorkspace.projects) {
                 addPaths(project.importPaths(settings));
-                addSourceFiles(project.items);
+                foreach (i; 0 .. project.items.childCount)
+                    if (!project.stringImportPaths.canFind(project.items.child(i).filename)) // no modules (#348)
+                        addSourceFiles(project.items.child(i));
             }
         }
     }
@@ -2010,7 +2043,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 case IDEActions.ProjectFolderOpenItem:
                     ProjectItem item = cast(ProjectItem)a.objectParam;
                     if (item && !item.isFolder) {
-                        openSourceFile(item.filename);
+                        openProjectFile(item);
                     }
                     return true;
                 case StandardAction.OpenUrl:
@@ -2834,6 +2867,14 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         renameSourceFiles(project, files, otherFiles);
         string[] allSourcePaths;
         string[] projectFiles;
+        // a string import folder can't follow either: dub.json or DUB's default name it (#348)
+        foreach (p; currentWorkspace.projects)
+            if (p.allStringImportPaths.canFind!(sp => isInFolder(normalizedFileName(sp),
+                    normalizedFileName(folder.filename)))) {
+                window.showMessageBox(UIString.fromId("RENAME_FOLDER_TITLE"c),
+                        UIString.fromRaw(trMsg("RENAME_FOLDER_STRING_IMPORTS", "name", folder.name)));
+                return;
+            }
         foreach (p; currentWorkspace.projects) {
             allSourcePaths ~= p.sourcePaths;
             projectFiles ~= p.filename;
@@ -2872,7 +2913,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             _wsPanel.folderMoved(oldDir, newDir); // its expanded folders stay expanded
             // every project showing the folder (projects can share a source folder)
             foreach (p; currentWorkspace.projects)
-                if (p is project || p.sourcePaths.canFind!(sp => isInFolder(oldDir, normalizedFileName(sp))))
+                if (p is project || (p.sourcePaths ~ p.stringImportPaths).canFind!(sp =>
+                        isInFolder(oldDir, normalizedFileName(sp))))
                     p.refresh();
             buildIssuesMoved(oldDir, newDir); // (#27)
             foreach (ed; editors)

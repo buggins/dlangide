@@ -219,8 +219,17 @@ class NewFileDlg : Dialog {
 
         if (_currentTemplate.kind == FileKind.MODULE || _currentTemplate.kind == FileKind.PACKAGE) {
             string sourcePath, relativePath;
-            if (!findSource(_sourcePaths, _location, sourcePath, relativePath))
+            if (!findSource(_sourcePaths, _location, sourcePath, relativePath)) {
+                // a .d file in a string import folder is no module: no name, no module declaration (#348)
+                if (_currentTemplate.kind == FileKind.MODULE
+                        && findSource(_project.stringImportPaths, _location, sourcePath, relativePath)) {
+                    _edModuleName.text = "";
+                    _moduleName = "";
+                    _packageName = "";
+                    return true;
+                }
                 return setError("Location is outside of source path");
+            }
             if (!isValidModuleName(filename))
                 return setError("Invalid file name");
             _moduleName = filename; 
@@ -332,10 +341,11 @@ class ProjectTemplate {
     }
 }
 
+/// creates a file; a module or package gets the declaration of `packageName`, a module none if that is empty
 bool createFile(string fullPathName, FileKind fileKind, string packageName, string sourceCode) {
     try {
         if (fileKind == FileKind.MODULE) {
-            string txt = "module " ~ packageName ~ ";\n\n" ~ sourceCode;
+            string txt = (packageName.length ? "module " ~ packageName ~ ";\n\n" : null) ~ sourceCode;
             write(fullPathName, txt);
         } else if (fileKind == FileKind.PACKAGE) {
             string txt = "module " ~ packageName ~ ";\n\n" ~ sourceCode;
