@@ -23,7 +23,7 @@ enum ENABLE_INTERNAL_TERMINAL_TEST = false;
 
 /// event listener to navigate by error/warning position
 interface CompilerLogIssueClickHandler {
-    bool onCompilerLogIssueClick(dstring projectname, dstring filename, int line, int column, bool displayColumn);
+    bool onCompilerLogIssueClick(dstring projectname, dstring filename, int line, int column, ColumnUnit columnUnit);
 }
 
 class ErrorPosition {
@@ -31,14 +31,13 @@ class ErrorPosition {
     dstring filename;
     int line;
     int pos;
-    /// `pos` is a column as displayed, see BuildLogMessage
-    bool displayColumn;
-    this(dstring pname, dstring fn, int l, int p, bool displayed) {
+    ColumnUnit columnUnit;
+    this(dstring pname, dstring fn, int l, int p, ColumnUnit unit) {
         projectname = pname;
         filename = fn;
         line = l;
         pos = p;
-        displayColumn = displayed;
+        columnUnit = unit;
     }
 }
 
@@ -161,7 +160,7 @@ class CompilerLogWidget : LogWidget {
                 resolveRelativePath(fn, line);
                 filename = fn.toUTF32;
             }
-            return new ErrorPosition(projectname, filename, message.line, message.column, message.displayColumn);
+            return new ErrorPosition(projectname, filename, message.line, message.column, message.columnUnit);
         }
     
         return null;
@@ -216,7 +215,7 @@ class CompilerLogWidget : LogWidget {
             if (errorPos) {
                 if (compilerLogIssueClickHandler.assigned) {
                     compilerLogIssueClickHandler(errorPos.projectname, errorPos.filename, errorPos.line, errorPos.pos,
-                            errorPos.displayColumn);
+                            errorPos.columnUnit);
                 }
             }
             return false;
@@ -397,10 +396,10 @@ class OutputPanel : DockWindow {
         _logWidget.text = ""d;
     }
 
-    private bool onIssueClick(dstring projectname, dstring fn, int line, int column, bool displayColumn)
+    private bool onIssueClick(dstring projectname, dstring fn, int line, int column, ColumnUnit columnUnit)
     {
         if (compilerLogIssueClickHandler.assigned) {
-            compilerLogIssueClickHandler(projectname, fn, line, column, displayColumn);
+            compilerLogIssueClickHandler(projectname, fn, line, column, columnUnit);
         }
 
         return true;
