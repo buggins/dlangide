@@ -22,6 +22,7 @@ import dlangide.ui.autobrackets;
 import dlangide.ui.errorspanel : BuildIssue, columnToIndex, ColumnUnit, issuesText, lineAfterEdits, underlinedRange;
 import dlangide.ui.commands;
 import dlangide.ui.settings;
+import dlangide.tools.d.dietsyntax;
 import dlangide.tools.d.dsyntax;
 import dlangide.tools.editortool;
 import ddebug.common.debugger;
@@ -188,6 +189,11 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         setTokenHightlightColor(TokenCategory.Float, style.customColor("syntax_highlight_float", 0x000000));
         setTokenHightlightColor(TokenCategory.String, style.customColor("syntax_highlight_string"));  // brown
         setTokenHightlightColor(TokenCategory.Identifier, style.customColor("syntax_highlight_ident"));
+        // markup (Diet): classes and ids, attribute names; a theme without these colors shows them as identifiers
+        setTokenHightlightColor(TokenCategory.Identifier_Class,
+                style.customColor("syntax_highlight_class", style.customColor("syntax_highlight_ident")));
+        setTokenHightlightColor(TokenCategory.Identifier_Member,
+                style.customColor("syntax_highlight_attribute", style.customColor("syntax_highlight_ident")));
         setTokenHightlightColor(TokenCategory.Character, style.customColor("syntax_highlight_character"));  // brown
         setTokenHightlightColor(TokenCategory.Error, style.customColor("syntax_highlight_error"));  // red
         setTokenHightlightColor(TokenCategory.Comment_Documentation, style.customColor("syntax_highlight_comment_documentation"));
@@ -265,6 +271,11 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         return filename.endsWith(".dml") || filename.endsWith(".DML");
     }
 
+    /// a Diet template (vibe.d)
+    @property bool isDietFile() {
+        return filename.endsWith(".dt") || filename.endsWith(".DT");
+    }
+
     @property bool isXMLFile() {
         return filename.endsWith(".xml") || filename.endsWith(".XML");
     }
@@ -327,6 +338,8 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             return new SimpleDSyntaxSupport(filename);
         if (isJsonFile || isDMLFile)
             return new DMLSyntaxSupport(filename);
+        if (isDietFile)
+            return new DietSyntaxSupport(filename);
         return null;
     }
 

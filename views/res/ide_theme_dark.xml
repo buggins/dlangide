@@ -15,6 +15,8 @@
     <color id="syntax_highlight_integer" value="#FFFFFF"/>
     <color id="syntax_highlight_float" value="#FFFFFF"/>
     <color id="syntax_highlight_ident" value="#C0C0C0"/>
+    <color id="syntax_highlight_class" value="#4EC9B0"/>
+    <color id="syntax_highlight_attribute" value="#9CDCFE"/>
 
     <color id="build_log_filename_color" value="#3030FF"/>
     <color id="build_log_error_color" value="#FF4040"/>
