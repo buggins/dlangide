@@ -18,6 +18,18 @@ import std.utf : toUTF32;
 /// kind of a compiler message
 enum BuildIssueKind { error, warning, deprecation }
 
+/// how a column (0-based) in a line is counted
+enum ColumnUnit {
+    /// no column is known (it is 0)
+    none,
+    /// characters: the index in the line's text
+    character,
+    /// bytes of the UTF-8 file: DMD and LDC
+    utf8,
+    /// as displayed, with tab stops every 8 columns: GDC since version 11 (before, in bytes)
+    displayed
+}
+
 /// a line of the build log with a compiler message at a position in a file
 struct BuildLogMessage {
     /// the file name as printed
@@ -25,8 +37,7 @@ struct BuildLogMessage {
     /// 0-based position; 0 if it isn't given
     int line;
     int column;
-    /// GDC (since version 11; before, in bytes) counts columns as displayed, with tab stops every 8 columns
-    bool displayColumn;
+    ColumnUnit columnUnit;
     BuildIssueKind kind;
     dstring message;
     /// where the kind ("Error") starts in the line
@@ -55,7 +66,7 @@ Nullable!BuildLogMessage parseBuildLogMessage(dstring text) {
     m.filename = match[1].strip;
     m.line = zeroBased(match[2]);
     m.column = zeroBased(match[3]);
-    m.displayColumn = gcc;
+    m.columnUnit = !match[3].length ? ColumnUnit.none : gcc ? ColumnUnit.displayed : ColumnUnit.utf8;
     m.message = match[5].strip;
     if (match[4] == "Warning"d || match[4] == "warning"d)
         // GDC marks deprecations by the option; with -Werror=deprecated (dub's default) they are errors
@@ -67,8 +78,33 @@ Nullable!BuildLogMessage parseBuildLogMessage(dstring text) {
     return res;
 }
 
+/// the index in the text `line` of the 0-based column `column`
+int columnToIndex(int column, ColumnUnit unit, const(dchar)[] line) {
+    import std.algorithm : min;
+    final switch (unit) {
+        case ColumnUnit.none:
+        case ColumnUnit.character:
+            return min(column, cast(int)line.length);
+        case ColumnUnit.utf8:
+            return byteColumnToIndex(column, line);
+        case ColumnUnit.displayed:
+            return displayColumnToIndex(column, line);
+    }
+}
+
+/// the index in the text `line` of the character with the 0-based byte `column` of its UTF-8 text
+private int byteColumnToIndex(int column, const(dchar)[] line) {
+    int bytes;
+    foreach (i, ch; line) {
+        bytes += ch < 0x80 ? 1 : ch < 0x800 ? 2 : ch < 0x10000 ? 3 : 4;
+        if (bytes > column)
+            return cast(int)i;
+    }
+    return cast(int)line.length;
+}
+
 /// the index in the text `line` of the 0-based displayed column `column`, with tab stops every 8 columns
-int displayColumnToIndex(int column, const(dchar)[] line) {
+private int displayColumnToIndex(int column, const(dchar)[] line) {
     import dlangui.graphics.fonts : isWideChar;
     import std.uni : isMark;
     int shown;
@@ -92,8 +128,7 @@ class BuildIssue {
     /// DSourceEdit.setBuildIssues)
     int line;
     int column;
-    /// `column` is one as displayed, see BuildLogMessage
-    bool displayColumn;
+    ColumnUnit columnUnit;
     BuildIssueKind kind;
     dstring message;
     /// its line isn't in the file any more: `line` is the place where it was, and editors don't mark it
@@ -150,6 +185,7 @@ BuildIssue parseBuildIssue(dstring text, string baseDirectory) {
         name = mixed[1];
         line = zeroBased(mixed[2]);
         column = 0;
+        m.columnUnit = ColumnUnit.none;
     }
     immutable string printedName = toUTF8(name);
     string fn = printedName;
@@ -157,7 +193,7 @@ BuildIssue parseBuildIssue(dstring text, string baseDirectory) {
         fn = baseDirectory.length ? absolutePath(fn, absolutePath(baseDirectory)) : absolutePath(fn);
     auto issue = new BuildIssue(buildNormalizedPath(fn), line, column, m.kind, m.message);
     issue.printedName = printedName;
-    issue.displayColumn = m.displayColumn;
+    issue.columnUnit = m.columnUnit;
     return issue;
 }
 
@@ -405,10 +441,11 @@ unittest {
 
     // GDC (#782)
     BuildIssue g = parse("source/app.d:8:5: error: undefined identifier ‘undefinedThing’"d);
-    assert(g.filename == e.filename && g.line == 7 && g.column == 4 && g.isError && g.displayColumn);
+    assert(g.filename == e.filename && g.line == 7 && g.column == 4 && g.isError
+            && g.columnUnit == ColumnUnit.displayed);
     assert(g.message == "undefined identifier ‘undefinedThing’"d);
     g = parse("source/app.d-mixin-10:10:9: error: cannot convert"d);
-    assert(g.filename == e.filename && g.line == 9 && g.column == 0);
+    assert(g.filename == e.filename && g.line == 9 && g.column == 0 && g.columnUnit == ColumnUnit.none);
     assert(parse("w.d:3:5: warning: statement is not reachable"d).kind == BuildIssueKind.warning);
     assert(parse("t.d:3:12: warning: function ‘t.old’ is deprecated [-Wdeprecated]"d).kind == BuildIssueKind.deprecation);
     assert(parse("t.d:3:12: error: function ‘t.old’ is deprecated [-Werror=deprecated]"d).isError);
@@ -428,6 +465,14 @@ unittest {
     assert(drive.filename == `C:\src\a.d`d && drive.line == 2 && withDrive[drive.kindStart .. $] == "error: bad"d);
     dstring dmd = "a.d(1): Error: found ‘Error: x’"d;
     assert(dmd[parseBuildLogMessage(dmd).get.kindStart .. $] == "Error: found ‘Error: x’"d);
+    // DMD and LDC: bytes
+    assert(parse("a.d(3,4): Error: x"d).columnUnit == ColumnUnit.utf8 && parse("a.d(3): Error: x"d).columnUnit == ColumnUnit.none);
+    immutable dstring wide = "\tauto s = \"日本語\"; undefinedX();"d;
+    assert(columnToIndex(23, ColumnUnit.utf8, wide) == 17 && wide[17] == 'u');
+    assert(columnToIndex(29, ColumnUnit.utf8, "    auto t = \"éé\"; int x = \"a\";"d) == 27);
+    assert(columnToIndex(4, ColumnUnit.utf8, "😀x"d) == 1 && columnToIndex(3, ColumnUnit.utf8, "😀x"d) == 0);
+    assert(columnToIndex(50, ColumnUnit.utf8, "é"d) == 1 && columnToIndex(50, ColumnUnit.character, "é"d) == 1);
+    assert(columnToIndex(3, ColumnUnit.character, "ééé("d) == 3 && columnToIndex(27, ColumnUnit.displayed, wide) == 17);
     // tabs
     assert(displayColumnToIndex(8, "\told();"d) == 1 && displayColumnToIndex(11, "\told();"d) == 4);
     assert(displayColumnToIndex(3, "\told();"d) == 0 && displayColumnToIndex(9, "ab\t\tx"d) == 3);
