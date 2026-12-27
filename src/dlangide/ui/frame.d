@@ -444,6 +444,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         string externalConsoleExecutable = null;
         string workingDirectory = project.workingDirectory;
         string tty = _logPanel.terminalDeviceName;
+        _logPanel.resetTerminalMode();
         version(Windows) {
             // mago-mi runs the program in the terminal's pseudo console if it supports it (GDBInterface asks it,
             // #508), else in a console window; without an internal terminal (no pseudo console before Windows 10
@@ -516,6 +517,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         program.setExecutableParams(rdmdExecutable, args, workingDirectory, null);
         // run in the internal terminal (Output panel) like Run project; external terminal only if there is none
         string tty = _logPanel.terminalDeviceName;
+        _logPanel.resetTerminalMode();
         if (!tty.empty) {
             program.setTerminalTty(tty);
             _logPanel.activateTerminalTab(true);
