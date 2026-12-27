@@ -115,12 +115,31 @@ class Builder : BackgroundOperationWatcher {
         }
     }
 
+    /// an automatic build (#784): it doesn't open the log
+    bool automatic;
+
     /// log lines
     void pollText() {
         dstring text = _box.readText();
-        if (text.length) {
-            _log.appendText(null, text);
+        if (text.length && !_abandoned) {
+            _log.appendText(null, text, !automatic);
         }
+    }
+
+    private bool _abandoned;
+    /// the workspace was closed (#784): the build goes on to its end, but nothing is logged or reported. It isn't killed:
+    /// the compiler started by dub would go on, and a next build could write the same files
+    void abandon() {
+        _abandoned = true;
+        _listener = null;
+        ended = null;
+    }
+
+    /// kills dub, without waiting for its end: the IDE closes
+    void kill() {
+        abandon();
+        if (_extprocess)
+            _extprocess.kill();
     }
 
     /// returns description of background operation to show in status line
@@ -132,6 +151,10 @@ class Builder : BackgroundOperationWatcher {
         scope(exit)pollText();
         ExternalProcessState state = _extprocess.state;
         if (state == ExternalProcessState.None) {
+            if (_abandoned) { // before it started
+                _finished = true;
+                return;
+            }
             import dlangui.core.files;
             string exepath = findExecutablePath(_executable);
             if (!exepath) {
