@@ -122,7 +122,7 @@ struct BuildFileChanges {
             return;
         foreach (issue; issues) {
             bool gone;
-            if (issue.line < (*text).length)
+            if (!issue.lineText.length && issue.line < (*text).length) // (a kept message has the text its compiler read)
                 issue.lineText = (*text)[issue.line];
             issue.line = lineAfterEdits(issue.line, *text, current, gone);
             if (gone)

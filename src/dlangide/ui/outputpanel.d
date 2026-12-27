@@ -166,12 +166,28 @@ class CompilerLogWidget : LogWidget {
         return null;
     }
 
-    /// all errors, warnings and deprecations in the log; relative file names are resolved against baseDirectory
-    BuildIssue[] collectIssues() {
+    /// all errors, warnings and deprecations in the log; relative file names are resolved against baseDirectory;
+    /// `targets`: the packages dub names
+    BuildIssue[] collectIssues(out DubTargets targets) {
         BuildIssue[] res;
-        for (int i = 0; i < _content.length; i++)
-            if (BuildIssue issue = parseBuildIssue(_content[i], _baseDirectory))
+        dstring target;
+        for (int i = 0; i < _content.length; i++) {
+            if (BuildIssue issue = parseBuildIssue(_content[i], _baseDirectory)) {
+                if (target.length)
+                    issue.targets = [target];
                 res ~= issue;
+                continue;
+            }
+            DubTargetLine line = parseDubTargetLine(_content[i]);
+            if (!line.target.length)
+                continue;
+            if (line.upToDate) {
+                targets.upToDate ~= line.target;
+            } else {
+                targets.built ~= line.target;
+                target = line.target;
+            }
+        }
         return res;
     }
 
@@ -237,8 +253,8 @@ class OutputPanel : DockWindow {
     @property TabWidget getTabs() { return _tabs;}
 
     /// errors and warnings in the compiler log (see CompilerLogWidget.collectIssues)
-    BuildIssue[] compilerLogIssues() {
-        return _logWidget ? _logWidget.collectIssues() : null;
+    BuildIssue[] compilerLogIssues(out DubTargets targets) {
+        return _logWidget ? _logWidget.collectIssues(targets) : null;
     }
 
     void setLogWidgetBaseDirectory(string baseDir) {
