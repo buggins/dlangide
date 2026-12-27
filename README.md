@@ -21,7 +21,7 @@ Features
   * Run single files with rdmd
 * Debugging with GDB (Linux, macOS) or mago-mi (Windows): breakpoints, stepping, call stack, local variables and function parameters
 * Source editor:
-  * Syntax highlight for D, JSON and DML
+  * Syntax highlight for D, JSON, DML and Diet templates (`.dt`)
   * Autocompletion while typing and by Ctrl+Space or Ctrl+Shift+G (using DCD)
   * Call tips with function signatures (Ctrl+Shift+Space)
   * Go to definition by Ctrl+G or F12, back and forward by Alt+Left and Alt+Right (using DCD)

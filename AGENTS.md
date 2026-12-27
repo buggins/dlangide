@@ -26,7 +26,7 @@ live in the sibling directory `../dlangui` (see `../dlangui/AGENTS.md` for the D
 
 Features:
 - DUB projects (`dub.json`, `dub.sdl`, `package.json`) and multi-project workspaces (`*.dlangidews`)
-- Multi-tab source editor with D, JSON and DML syntax highlighting, smart indent, and line/block comment toggling
+- Multi-tab source editor with D, JSON, DML and Diet (`.dt`) syntax highlighting, smart indent, and line/block comment toggling
 - Build, run, clean, rebuild and upgrade through DUB, with compiler log navigation
 - DCD-based autocompletion, go-to-definition and doc comments on hover. DCD is embedded as a library, not run as a separate process.
 - GDB/MI-based debugger: breakpoints, stack, locals and watch panels. mago-mi on Windows.
@@ -361,6 +361,7 @@ It runs in the internal terminal on posix, or in an external terminal (`terminal
   case), capitals (`STW` for `SourceTabWidget`, `camelCaseMatch`), then substring. In tests on Xvfb, `HOME` set to
   a test directory hides DUB's packages (no dependencies listed): set `DUB_HOME=~/.dub` too.
 - `d/dsyntax.d`: `SimpleDSyntaxSupport : SyntaxSupport`. Token highlighting, bracket matching, smart indent, comment toggling. Uses `ddc.lexer.tokenizer`.
+- `d/dietsyntax.d`: `DietSyntaxSupport : SimpleDSyntaxSupport` for Diet templates (`.dt`, #806). Follows diet-ng's parser line by line; the D code in it (`- `, `=`, `!=`, `#{}`, attribute values) is highlighted by the base class, one piece at a time. Line comments are `//-` (`//` comments get into the generated HTML).
 - `d/dparser.d`: libdparse-based module parser. Compiled only with `version(USE_LIBDPARSE)`, which is off by default.
 - `d/dmdtrace.d`: parser for DMD `trace.log` (profiler), run as a background operation.
 

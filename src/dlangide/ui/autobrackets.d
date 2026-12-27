@@ -5,6 +5,7 @@
 module dlangide.ui.autobrackets;
 
 import dlangui.core.editable;
+import dlangide.tools.d.dietsyntax : DietSyntaxSupport;
 import dlangide.tools.d.dsyntax : SimpleDSyntaxSupport;
 
 /// the closing bracket for `(`, `[` and `{`, or 0
@@ -134,8 +135,10 @@ EditOperation surroundWithBrackets(EditableContent content, TextRange range, dch
 }
 
 /// Enter between `{` and `}`, with nothing or only spaces between them: the brace goes to its own line, and `caret` to an
-/// indented line between them; null if `p` isn't between them
+/// indented line between them; null if `p` isn't between them, or in a Diet template (its code can't span lines, #806)
 EditOperation newLineInBraces(EditableContent content, TextPosition p, out TextPosition caret) {
+    if (cast(DietSyntaxSupport)content.syntaxSupport)
+        return null;
     static bool isSpace(dchar ch) {
         return ch == ' ' || ch == '\t';
     }
@@ -166,6 +169,7 @@ EditOperation deleteEmptyPair(EditableContent content, TextPosition p, ref const
 
 unittest {
     import dlangui.dml.dmlhighlight : DMLSyntaxSupport;
+    import std.utf : toUTF8;
     auto content = new EditableContent(true);
     scope (exit)
         destroy(content);
@@ -196,6 +200,13 @@ unittest {
         assert(!closes(s));
     content.text = "A { b: 'c'"d;
     assert(isCodeBracket(content, content.lineEnd(0), '}', new DMLSyntaxSupport("a.dml")));
+    // in Diet templates: attribute lists and D code, not text (#806)
+    foreach (s; ["p"d, "p #{a"d, "- foo"d, "p= a"d, "a(b=c"d, "a(\n  b=1,\n  c=d"d])
+        assert(code(s, new DietSyntaxSupport("a.dt")), toUTF8(s));
+    foreach (s; ["p a "d, "// a"d, "a(b=\""d, "p.\n  a"d])
+        assert(!code(s, new DietSyntaxSupport("a.dt")), toUTF8(s));
+    content.text = "p #"d;
+    assert(isCodeBracket(content, content.lineEnd(0), '{', new DietSyntaxSupport("a.dt")));
     // what follows doesn't matter
     content.text = "f \"text\nint b;\""d;
     assert(isCodeBracket(content, TextPosition(0, 2), '[', new SimpleDSyntaxSupport("a.d")));
@@ -307,4 +318,10 @@ unittest {
     content.text = "s = \"{}\"; // {}"d;
     assert(newLineInBraces(content, TextPosition(0, 6), caret) is null);
     assert(newLineInBraces(content, TextPosition(0, 14), caret) is null);
+    // not in Diet templates (#806)
+    content.text = "- a {}"d;
+    content.syntaxSupport = new DietSyntaxSupport("a.dt");
+    assert(newLineInBraces(content, TextPosition(0, 5), caret) is null);
+    content.syntaxSupport = new SimpleDSyntaxSupport("a.d");
+    assert(newLineInBraces(content, TextPosition(0, 5), caret) !is null);
 }
