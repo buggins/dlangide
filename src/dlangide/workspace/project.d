@@ -1628,10 +1628,11 @@ unittest {
     // a folder that can't be read
     version (Posix) {
         import core.sys.posix.sys.stat : chmod;
+        import core.sys.posix.sys.types : mode_t; // 16 bits on macOS
         import std.string : toStringz;
         std.file.write(p("views/mail/welcome.dt"), "");
         scope(exit) chmod(p("views/mail").toStringz, octal!755);
-        foreach (mode; [0, octal!444]) { // 444: its files are listed, but not their types
+        foreach (mode; [mode_t(0), mode_t(octal!444)]) { // 444: its files are listed, but not their types
             chmod(p("views/mail").toStringz, mode);
             assert(shown(`{"name": "t"}`) == ["views"]);
         }
