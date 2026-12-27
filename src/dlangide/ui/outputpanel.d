@@ -290,6 +290,14 @@ class OutputPanel : DockWindow {
         return null;
     }
 
+    /// restores the mode of the Console tab's terminal (echo, line editing etc.) before a program starts
+    void resetTerminalMode() {
+        static if (ENABLE_INTERNAL_TERMINAL) {
+            if (_terminalWidget)
+                _terminalWidget.resetMode();
+        }
+    }
+
     void onTabClose(string tabId) {
         Log.d("OutputPanel onTabClose ", tabId);
         // the Breakpoints tab (#78), the Errors tab (#27), the References tab (#747) and the Call Tree tab (#757; their

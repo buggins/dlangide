@@ -646,6 +646,12 @@ class TerminalWidget : WidgetGroup, OnScrollHandler {
     /// returns terminal/tty device (or named pipe for windows) name
     @property string deviceName() { return _device ? _device.deviceName : null; }
 
+    /// restores the mode of the terminal (echo, line editing etc.) before a program starts
+    void resetMode() {
+        if (_device)
+            _device.resetMode();
+    }
+
     void scrollTo(int y) {
         _content.scrollTo(y);
     }
@@ -1359,6 +1365,22 @@ class TerminalDevice : Thread {
     }
     @property string deviceName() { return _name; }
     private string _name;
+
+    version (Posix) {
+        import core.sys.posix.termios : termios;
+        private termios _initialMode; /// echo, line editing etc. of the new terminal
+        private bool _hasInitialMode;
+    }
+
+    /// Restores echo, line editing etc. before a program starts: the previous one may have changed them and then been
+    /// killed, e.g. by Ctrl+C at a password prompt (#821). A new pseudo console on Windows has its own mode.
+    void resetMode() {
+        version (Posix) {
+            import core.sys.posix.termios : tcsetattr, TCSANOW;
+            if (_hasInitialMode && slavefd != -1 && tcsetattr(slavefd, TCSANOW, &_initialMode) != 0)
+                Log.w("cannot reset the mode of terminal ", _name);
+        }
+    }
     private bool started;
     private bool closed;
     private bool connected;
@@ -1508,12 +1530,36 @@ class TerminalDevice : Thread {
                 slavefd = open(s, O_RDWR | O_NOCTTY);
                 if (slavefd == -1)
                     Log.w("cannot open pty slave ", fromStringz(s), " - terminal reader will poll");
+                import core.sys.posix.termios : tcgetattr;
+                _hasInitialMode = slavefd != -1 && tcgetattr(slavefd, &_initialMode) == 0;
             }
             _name = fromStringz(s).dup;
             Log.i("ptty device created: ", _name);
             start();
             return true;
         }
+    }
+}
+
+version (Posix) {
+    /// the terminal's mode is reset for the next program (#821)
+    unittest {
+        import core.sys.posix.termios : ECHO, ICANON, tcgetattr, tcsetattr, TCSANOW, termios;
+        import core.time : msecs;
+        auto device = new TerminalDevice;
+        scope (exit)
+            destroy(device);
+        assert(device.create());
+        while (!device.started) // close() needs the running thread
+            Thread.sleep(1.msecs);
+        termios mode;
+        assert(tcgetattr(device.slavefd, &mode) == 0);
+        assert((mode.c_lflag & (ECHO | ICANON)) == (ECHO | ICANON));
+        mode.c_lflag &= ~(ECHO | ICANON);
+        assert(tcsetattr(device.slavefd, TCSANOW, &mode) == 0);
+        device.resetMode();
+        assert(tcgetattr(device.slavefd, &mode) == 0);
+        assert((mode.c_lflag & (ECHO | ICANON)) == (ECHO | ICANON));
     }
 }
 

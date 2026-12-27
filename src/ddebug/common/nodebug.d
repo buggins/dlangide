@@ -6,6 +6,75 @@ import core.thread;
 import std.process;
 import dlangui.core.logger;
 
+version (linux) {
+    /// Opens the terminal device `path`. Unlike `File(path)`, it never becomes the controlling terminal of the IDE
+    /// (if the IDE is a session leader without one, e.g. started as a systemd unit): Ctrl+C would interrupt the IDE.
+    private auto openTerminalDevice(string path, bool write) {
+        import core.sys.posix.fcntl : open, O_NOCTTY, O_RDONLY, O_WRONLY;
+        import std.exception : errnoEnforce;
+        import std.stdio : File;
+        import std.string : toStringz;
+        immutable int fd = open(path.toStringz, O_NOCTTY | (write ? O_WRONLY : O_RDONLY));
+        errnoEnforce(fd != -1, "Cannot open " ~ path);
+        File res;
+        res.fdopen(fd, write ? "w" : "r");
+        return res;
+    }
+
+    /// Runs in the new process before the program: its standard input becomes the controlling terminal, so Ctrl+C in
+    /// the terminal interrupts the program (#821). If that fails, the program runs without a controlling terminal.
+    // @trusted: system calls with constant arguments; the process has no other threads (after fork)
+    private bool takeTerminal() nothrow @nogc @trusted {
+        import core.stdc.signal : signal, SIGINT, SIG_DFL;
+        import core.sys.posix.signal : SIGQUIT;
+        import core.sys.posix.sys.ioctl : ioctl, TIOCSCTTY;
+        import core.sys.posix.unistd : setsid, STDIN_FILENO;
+        setsid();
+        ioctl(STDIN_FILENO, TIOCSCTTY, 0);
+        // ignored signals stay ignored in the program, e.g. if a script started the IDE in the background
+        signal(SIGINT, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        return true;
+    }
+
+    /// how to start a program whose standard input is a terminal of the IDE
+    private Config terminalConfig() {
+        Config res = Config.none;
+        res.preExecFunction = &takeTerminal;
+        return res;
+    }
+
+    unittest {
+        import core.sys.posix.fcntl : O_NOCTTY, O_RDWR;
+        import core.sys.posix.signal : SIGINT;
+        import core.sys.posix.stdlib : grantpt, posix_openpt, ptsname, unlockpt;
+        import core.sys.posix.unistd : close, write;
+        import core.time : msecs;
+        import std.string : fromStringz;
+        immutable int master = posix_openpt(O_RDWR | O_NOCTTY);
+        assert(master != -1 && grantpt(master) == 0 && unlockpt(master) == 0);
+        scope (exit)
+            close(master);
+        string device = ptsname(master).fromStringz.idup;
+        // the second program: the terminal is free again after the first one
+        foreach (i; 0 .. 2) {
+            auto input = openTerminalDevice(device, false); // spawnProcess closes the files
+            auto output = openTerminalDevice(device, true);
+            Pid pid = spawnProcess("cat", input, output, output, null, terminalConfig());
+            assert(!tryWait(pid).terminated);
+            assert(write(master, "\x03".ptr, 1) == 1);
+            foreach (attempt; 0 .. 500) {
+                if (tryWait(pid).terminated)
+                    break;
+                Thread.sleep(10.msecs);
+            }
+            if (!tryWait(pid).terminated)
+                kill(pid, 9);
+            assert(wait(pid) == -SIGINT);
+        }
+    }
+}
+
 class ProgramExecutionNoDebug : Thread, ProgramExecution {
 
     // parameters
@@ -136,6 +205,7 @@ exit $exit_code
         File newstdin;
         File newstdout;
         File newstderr;
+        Config config = Config.none;
         version (Windows) {
         } else {
             newstdin = stdin;
@@ -144,8 +214,16 @@ exit $exit_code
             // run in the IDE's internal terminal (Output panel) if one is given
             if (!_terminalTty.empty && _terminalTty != "external-console" && _terminalExecutable.empty) {
                 try {
-                    newstdin = File(_terminalTty, "r");
-                    newstdout = File(_terminalTty, "w");
+                    version (linux) {
+                        newstdin = openTerminalDevice(_terminalTty, false);
+                        newstdout = openTerminalDevice(_terminalTty, true);
+                        config = terminalConfig();
+                    } else {
+                        // not on macOS: when a program with a controlling terminal ends, the system revokes the
+                        // terminal, also for the IDE
+                        newstdin = File(_terminalTty, "r");
+                        newstdout = File(_terminalTty, "w");
+                    }
                     newstderr = newstdout;
                 } catch (Exception e) {
                     Log.e("ProgramExecutionNoDebug: cannot open terminal ", _terminalTty, ": ", e.msg);
@@ -176,7 +254,7 @@ exit $exit_code
         }
         if (!started) {
             try {
-                _pid = spawnProcess(params, newstdin, newstdout, newstderr, null, Config.none, _executableWorkingDir);
+                _pid = spawnProcess(params, newstdin, newstdout, newstderr, null, config, _executableWorkingDir);
             } catch (Exception e) {
                 Log.e("ProgramExecutionNoDebug: Failed to spawn process: ", e);
                 _errorMessage = e.msg;
