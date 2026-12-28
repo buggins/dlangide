@@ -5,6 +5,7 @@
 module dlangide.ui.autobrackets;
 
 import dlangui.core.editable;
+import dlangui.core.xmlsyntax : XMLSyntaxSupport;
 import dlangide.tools.d.dietsyntax : DietSyntaxSupport;
 import dlangide.tools.d.dsyntax : SimpleDSyntaxSupport;
 
@@ -95,10 +96,17 @@ bool canCloseBefore(EditableContent content, TextPosition p) {
 }
 
 /// true if `bracket` typed at `p` would be a bracket of the code, not a character of a string, a character literal or a
-/// comment. `syntax`: a new syntax support for the language of `content` (null: none, the result is false)
+/// comment, nor of `<![CDATA[` in XML: that ends with `]]>`, and its `]` are text while it is unfinished.
+/// `syntax`: a new syntax support for the language of `content` (null: none, the result is false)
 bool isCodeBracket(EditableContent content, TextPosition p, dchar bracket, SyntaxSupport syntax) {
     if (!syntax || p.line < 0 || p.line >= content.length || p.pos > content.line(p.line).length)
         return false;
+    if (cast(XMLSyntaxSupport)syntax) {
+        import std.algorithm : endsWith;
+        dstring before = content.line(p.line)[0 .. p.pos];
+        if (bracket == '[' && (before.endsWith("<!"d) || before.endsWith("<![CDATA"d)))
+            return false;
+    }
     // the text up to the bracket is enough: what follows doesn't change what it is
     dstring[] lines = content.lines[0 .. p.line].dup;
     lines ~= content.line(p.line)[0 .. p.pos] ~ bracket;
@@ -120,6 +128,20 @@ bool isCodeBracket(EditableContent content, TextPosition p, dchar bracket, Synta
             return false;
     }
     return tokenCategory(probe.tokenProp(p)) == TokenCategory.Op;
+}
+
+/// CDATA sections in XML (#816)
+unittest {
+    auto content = new EditableContent(true);
+    scope (exit)
+        destroy(content);
+    bool opens(dstring text) {
+        content.text = text;
+        return isCodeBracket(content, content.lineEnd(content.length - 1), '[', new XMLSyntaxSupport());
+    }
+    assert(!opens("<a><!"d));
+    assert(!opens("<a><![CDATA"d));
+    assert(opens("<!DOCTYPE a "d));
 }
 
 /// puts brackets around the text of `range`; `inner` is its place then
