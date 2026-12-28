@@ -248,7 +248,7 @@ Files changed by other programs (#621/#622, #623/#624; dlangui's external change
   - Loads and saves the `*.dlangidews` JSON file (name, description, `projects` map name → `dub.json` path, `includePath`).
   - Picks the startup project.
   - Keeps the breakpoints and bookmarks.
-  - Defines `BuildOperation` (Build, Clean, Rebuild, Run, Upgrade) and `BuildConfiguration` (Debug, Release, Unittest).
+  - Defines `BuildOperation` (Build, Clean, Rebuild, Run, Upgrade, Test) and `BuildConfiguration` (a build type of DUB; names and order in `BUILD_TYPES`).
 - `project.d`: `Project`, `ProjectFolder`, `ProjectSourceFile`. `Project.stringImportPaths` (#348): the folders of
   `stringImportPaths` in dub.json, or DUB's default `views`, shown in the tree after the source folders. They are not in
   `sourcePaths` (DCD, module names), and `.d` files there are no modules (`IDEFrame.workspaceSourceFiles` skips them).
@@ -278,7 +278,7 @@ Files changed by other programs (#621/#622, #623/#624; dlangui's external change
   - Run: `run`, or `test` for library projects
   - Clean: `clean`
   - Upgrade: `upgrade --force-remove`, which first deletes `dub.selections.json`
-  - Most operations also get `--build=debug|release|unittest` and `--config=<name>` when it isn't the default config.
+  - Most operations also get `--build=<type>` and `--config=<name>` when it isn't the default config.
   - Output streams to the `OutputPanel` log.
 - `extprocess.d`: `ExternalProcess` plus background reader threads. It is a custom process wrapper that predates `std.process.pipeProcess` use.
 

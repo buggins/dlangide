@@ -527,18 +527,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 args ~= rdmdAdditionalParams.split();
 
             auto buildConfig = currentWorkspace ? currentWorkspace.buildConfiguration : BuildConfiguration.Debug;
-            switch (buildConfig) {
-                default:
-                case BuildConfiguration.Debug:
-                    args ~= "-debug";
-                    break;
-                case BuildConfiguration.Release:
-                    args ~= "-release";
-                    break;
-                case BuildConfiguration.Unittest:
-                    args ~= "-unittest";
-                    break;
-            }
+            args ~= buildType(buildConfig).rdmdParams;
             args ~= sourceFileName;
         }
         _logPanel.logLine(trMsg("MSG_STARTING_RDMD", "file", sourceFileName));
@@ -1777,11 +1766,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _projectConfigurationCombo.action = ACTION_PROJECT_CONFIGURATIONS;
         tb.addControl(_projectConfigurationCombo);
         
-        _cbBuildConfiguration = new ToolBarComboBox("buildConfig", ["Debug"d, "Release"d, "Unittest"d]);
+        _cbBuildConfiguration = new ToolBarComboBox("buildConfig", buildTypeLabels());
         _cbBuildConfiguration.itemClick = delegate(Widget source, int index) {
-            if (currentWorkspace && index < 3) {
-                currentWorkspace.buildConfiguration = [BuildConfiguration.Debug, BuildConfiguration.Release, BuildConfiguration.Unittest][index];
-            }
+            if (currentWorkspace && index >= 0 && index < BUILD_TYPES.length)
+                currentWorkspace.buildConfiguration = BUILD_TYPES[index].config;
             return true;
         };
         _cbBuildConfiguration.action = ACTION_BUILD_CONFIGURATIONS;
@@ -2070,7 +2058,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                         if (currentWorkspace.buildConfiguration != a.longParam) {
                             currentWorkspace.buildConfiguration = cast(BuildConfiguration)a.longParam;
                             Log.d("Changing build configuration to ", currentWorkspace.buildConfiguration);
-                            _cbBuildConfiguration.selectedItemIndex = currentWorkspace.buildConfiguration;
+                            _cbBuildConfiguration.selectedItemIndex = cast(int)buildTypeIndex(currentWorkspace.buildConfiguration);
                         }
                     }
                     return true;
@@ -3576,7 +3564,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             }
             window.windowCaption(ws.name ~ " - "d ~ frameWindowCaptionSuffix);
             _cbBuildConfiguration.enabled = true;
-            _cbBuildConfiguration.selectedItemIndex = currentWorkspace.buildConfiguration;
+            _cbBuildConfiguration.selectedItemIndex = cast(int)buildTypeIndex(currentWorkspace.buildConfiguration);
             updateProjectConfigurations();
         } else {
             _cbBuildConfiguration.enabled = false;
@@ -4553,6 +4541,14 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     CaretHistory caretHistory;
 }
 
+/// the items of the toolbar's build type box
+private dstring[] buildTypeLabels() {
+    dstring[] res;
+    foreach (ref type; BUILD_TYPES)
+        res ~= type.label;
+    return res;
+}
+
 /// the items of the main menu; `projectConfigurationItem` is the Project configuration submenu, filled when a
 /// project is loaded (a function, so the unittest checks the menus' access keys, #630); `recentWorkspacesItem` is
 /// File > Open recent, filled by `fillRecentWorkspacesMenu` (#119); `closedFilesItem` is File > Recently closed files,
@@ -4608,10 +4604,10 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out 
     Action configs = ACTION_PROJECT_BUILD_CONFIGURATION.clone;
     configs.longParam = -1;
     MenuItem buildConfiguration = new MenuItem(configs);
-    foreach (config; BuildConfiguration.min .. BuildConfiguration.max + 1) {
+    foreach (ref type; BUILD_TYPES) {
         Action a = ACTION_PROJECT_BUILD_CONFIGURATION.clone;
-        a.label = ["Debug"d,"Release"d,"Unittest"d][config];
-        a.longParam = config;
+        a.label = type.label;
+        a.longParam = type.config;
         MenuItem child = new MenuItem(a);
         child.type = MenuItemType.Radio;
         buildConfiguration.add(child);
@@ -4859,7 +4855,7 @@ unittest {
         }
         return res;
     }
-    assert(items(buildType) == ["Debug=0", "Release=1", "Unittest=2"], items(buildType).to!string);
+    assert(items(buildType) == ["Debug=0", "Release=1", "Release-debug=3", "Unittest=2", "Profile=4", "Profile-GC=5"], items(buildType).to!string);
     assert(items(configurations) == ["default=default"], items(configurations).to!string);
     fillProjectConfigurationMenu(configurations, ["application", "library"]);
     assert(items(configurations) == ["application=application", "library=library"]);

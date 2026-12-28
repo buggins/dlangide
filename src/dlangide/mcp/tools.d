@@ -11,7 +11,7 @@ enum string WORKSPACE_INFO_SCHEMA = `{
     "type": "object",
     "properties": {
         "workspace": {"type": "string", "description": "Workspace file; missing if no workspace is open"},
-        "buildType": {"type": "string", "enum": ["debug", "release", "unittest"]},
+        "buildType": {"type": "string", "enum": ["debug", "release", "release-debug", "unittest", "profile", "profile-gc"]},
         "startupProject": {"type": "string", "description": "Name of the project that is built and run by default"},
         "projects": {"type": "array", "items": {
             "type": "object",
@@ -49,22 +49,11 @@ JSONValue workspaceInfo(Workspace workspace) {
     foreach (project; workspace.projects)
         if (!project.isDependency) // DUB packages are in this list too
             projects ~= projectInfo(project);
-    JSONValue res = ["workspace": JSONValue(workspace.filename), "buildType": JSONValue(buildTypeName(workspace.buildConfiguration)),
+    JSONValue res = ["workspace": JSONValue(workspace.filename), "buildType": JSONValue(buildType(workspace.buildConfiguration).dubName),
         "projects": JSONValue(projects)];
     if (workspace.startupProject)
         res["startupProject"] = JSONValue(workspace.startupProject.name8);
     return res;
-}
-
-private string buildTypeName(BuildConfiguration type) {
-    switch (type) with (BuildConfiguration) {
-        case Release:
-            return "release";
-        case Unittest:
-            return "unittest";
-        default: // read from a file: can be any number
-            return "debug";
-    }
 }
 
 private JSONValue projectInfo(Project project) {
