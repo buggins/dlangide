@@ -166,6 +166,8 @@ HINT: Try to open sample project Tetris, from workspaces/tetris with DlangIDE.
 Keyboard shortcut settings
 ==========================
 
+Shortcuts can be changed in Edit > Preferences, on the page "Keyboard shortcuts", or in a file.
+
 For Linux and macOS, keyboard shortcut settings are placed in file
 
     ~/.dlangide/shortcuts.json
@@ -177,7 +179,8 @@ For Windows, in directory like
 If no such file exists, it's being created on DlangIDE start,
 filling with default values to simplify configuration.
 
-Just edit its content to redefine some key bindings.
+Edit its content to redefine some key bindings, and restart DlangIDE. `"none"` removes the shortcut of an action, and
+`"Ctrl+K Ctrl+C"` is a shortcut with two keys pressed one after the other.
 
 File format is simple and intuitive. Example:
 

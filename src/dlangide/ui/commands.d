@@ -322,6 +322,12 @@ const Action ACTION_FIND_TEXT = (new Action(IDEActions.FindInFiles,  "FIND_IN_FI
 const Action ACTION_TOOLS_OPEN_DMD_TRACE_LOG = (new Action(IDEActions.ToolsOpenDMDTraceLog,  "OPEN_DMD_TRACE_LOG"c));
 
 
+/// the actions of the Workspace Explorer that work with their shortcuts while it has the focus
+const Action[] WORKSPACE_EXPLORER_ACTIONS = [
+    ACTION_PROJECT_FOLDER_OPEN_ITEM, ACTION_PROJECT_FOLDER_RENAME_ITEM, ACTION_PROJECT_FOLDER_REMOVE_ITEM,
+    ACTION_PROJECT_FOLDER_REFRESH, ACTION_PROJECT_FOLDER_EXPAND_ALL, ACTION_PROJECT_FOLDER_COLLAPSE_ALL,
+];
+
 const Action[] STD_IDE_ACTIONS = [
     ACTION_EDIT_COPY, ACTION_EDIT_PASTE, ACTION_EDIT_CUT,
     ACTION_EDIT_UNDO, ACTION_EDIT_REDO,
@@ -399,17 +405,26 @@ bool updateShortcutSettings(Setting settings, const(Action)[] actions) {
         const(Accelerator)[] acc = a.accelerators;
         if (!name || !acc.length || settings[name])
             continue;
-        if (acc.length == 1) {
-            settings[name] = acc[0].toString;
-        } else {
-            string[] values;
-            foreach (accel; acc)
-                values ~= accel.toString;
-            settings[name] = values;
-        }
+        writeShortcuts(settings, name, acc);
         changed = true;
     }
     return changed;
+}
+
+/// Writes the shortcuts of an action, at least one, as `shortcuts.json` has them: one as a text, several as an array.
+/// One that is also an old default is written as an array: `updateShortcutSettings()` takes only a text for the default
+/// of that time, and would drop what the user has chosen (#817)
+void writeShortcuts(Setting settings, string name, const(Accelerator)[] shortcuts) {
+    string[] values;
+    foreach (key; shortcuts)
+        values ~= key.toString;
+    bool retired;
+    foreach (r; RETIRED_SHORTCUTS)
+        retired = retired || (r.action == name && values == [r.value]);
+    if (values.length == 1 && !retired)
+        settings[name] = values[0];
+    else
+        settings[name] = values;
 }
 
 // saved shortcuts brought up to date (#731): an old default dropped, user values kept, new actions added
