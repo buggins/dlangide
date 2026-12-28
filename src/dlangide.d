@@ -20,8 +20,64 @@ else
 
 mixin APP_ENTRY_POINT;
 
+/// --log-file and --log-level (#850): returns why the file can't be written, null if there is no problem
+private string startLog(ref IDECommandLine commandLine) {
+    if (commandLine.logFile) {
+        try {
+            Log.setFileLogger(new File(commandLine.logFile, "w"));
+        } catch (Exception e) {
+            return "Can't write the log file: " ~ e.msg;
+        }
+    }
+    if (commandLine.hasLogLevel)
+        Log.setLogLevel(commandLine.logLevel);
+    return null;
+}
+
+/// the log of the DCD library in debug builds: next to the file of --log-file, so that several IDEs don't share it
+debug private string dcdLogFile(ref IDECommandLine commandLine) {
+    return commandLine.logFile ? commandLine.logFile ~ ".dcd.log" : "dcd.log";
+}
+
+/// a workspace file that has to be created (#850)
+private bool isNewWorkspace(string file) {
+    import std.file : exists;
+    return file.isWorkspaceFile && !file.exists;
+}
+
+/// returns why the new workspace `file` can't be created, null if it can or isn't new
+private string checkNewWorkspace(string file) {
+    import std.file : exists, isDir;
+    import std.path : dirName;
+    if (!file || !isNewWorkspace(file))
+        return null;
+    string dir = file.toAbsolutePath.dirName;
+    return dir.exists && dir.isDir ? null : "The folder of the new workspace doesn't exist: " ~ dir;
+}
+
+/// on stderr; on Windows in a message box if there is none: the IDE has no console there
+private void reportCommandLineError(string text) {
+    version (Windows) {
+        import core.sys.windows.windows : GetStdHandle, INVALID_HANDLE_VALUE, MB_ICONERROR, MB_OK, MessageBoxW, STD_ERROR_HANDLE;
+        import std.utf : toUTF16z;
+        auto handle = GetStdHandle(STD_ERROR_HANDLE);
+        if (!handle || handle == INVALID_HANDLE_VALUE) {
+            MessageBoxW(null, text.toUTF16z, "DlangIDE", MB_OK | MB_ICONERROR);
+            return;
+        }
+    }
+    stderr.writeln(text);
+}
+
 /// entry point for dlangui based application
 extern (C) int UIAppMain(string[] args) {
+    version (Windows) {
+        // not as dlangui splits it: see splitWindowsCommandLine()
+        import core.sys.windows.winbase : GetCommandLineW;
+        import std.string : fromStringz;
+        import std.utf : toUTF8;
+        args = splitWindowsCommandLine(GetCommandLineW().fromStringz.toUTF8);
+    }
     IDECommandLine commandLine = parseCommandLine(args.length ? args[1 .. $] : null);
     McpStreams mcpStreams;
     if (!commandLine.error && commandLine.mcp) {
@@ -35,8 +91,14 @@ extern (C) int UIAppMain(string[] args) {
             }
         }
     }
+    if (!commandLine.error)
+        commandLine.error = startLog(commandLine);
+    if (!commandLine.error)
+        commandLine.error = checkNewWorkspace(commandLine.workspace);
     if (commandLine.error) {
-        stderr.writeln("dlangide: ", commandLine.error);
+        static if (BACKEND_CONSOLE)
+            Platform.setInstance(null); // restores the terminal, which clears it
+        reportCommandLineError("dlangide: " ~ commandLine.error ~ "\n\n" ~ COMMAND_LINE_HELP);
         return 2;
     }
 
@@ -55,7 +117,7 @@ extern (C) int UIAppMain(string[] args) {
 
     static if(__VERSION__ > 2100) {
         debug {
-            sharedLog = cast(shared)new FileLogger("dcd.log");
+            sharedLog = cast(shared)new FileLogger(dcdLogFile(commandLine));
         } else {
             sharedLog = cast(shared)new NullLogger();
         }
@@ -63,7 +125,7 @@ extern (C) int UIAppMain(string[] args) {
     else
     {
         debug {
-            sharedLog = new FileLogger("dcd.log");
+            sharedLog = new FileLogger(dcdLogFile(commandLine));
         } else {
             sharedLog = new NullLogger();
         }
@@ -130,9 +192,14 @@ extern (C) int UIAppMain(string[] args) {
         // Open project, if it specified in command line
         if (commandLine.workspace)
         {
-            Action a = ACTION_FILE_OPEN_WORKSPACE.clone();
-            a.stringParam = commandLine.workspace.toAbsolutePath;
-            frame.handleAction(a);
+            string file = commandLine.workspace.toAbsolutePath;
+            if (isNewWorkspace(file)) {
+                frame.createWorkspaceFile(file);
+            } else {
+                Action a = ACTION_FILE_OPEN_WORKSPACE.clone();
+                a.stringParam = file;
+                frame.handleAction(a);
+            }
             // Mark that workspace opened to prevent auto open
             frame.isOpenedWorkspace(true);
         }

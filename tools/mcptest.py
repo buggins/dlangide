@@ -21,11 +21,12 @@ MODERN = "2026-07-28"
 
 class Server:
     def __init__(self, program, *args):
+        """`program`: also a list, or on Windows a command line, with all arguments"""
         # a home directory of its own: settings and recent files of the user aren't touched
         self.home = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         env = dict(os.environ, HOME=self.home.name, APPDATA=self.home.name, LOCALAPPDATA=self.home.name)
         self.log = tempfile.TemporaryFile()
-        self.process = subprocess.Popen([program, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.process = subprocess.Popen([program, *args] if args else program, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=self.log, env=env, cwd=self.home.name)
         self.lines = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
@@ -480,9 +481,72 @@ def test_refused(program):
     assert result.returncode == 2 and result.stdout == b"" and b"--mcp=http" in result.stderr, result
 
 
+def test_command_line(program):
+    def refused(*args):
+        result = subprocess.run([program, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                timeout=TIMEOUT)
+        assert result.returncode == 2 and result.stdout == b"" and b"Usage: dlangide" in result.stderr, result
+        return result.stderr.decode()
+
+    def workspace(server):
+        return server.request("tools/call", {"name": "workspace_info", "arguments": {}})["result"]["structuredContent"]
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        assert "--what" in refused("--what")
+        assert "log file" in refused("--log-file=" + os.path.join(directory, "missing", "a.log"))
+        assert "missing" in refused(os.path.join(directory, "missing", "a.dlangidews"))
+
+        # a project that can't be read: no empty workspace instead
+        broken = os.path.join(directory, "broken")
+        os.mkdir(broken)
+        with open(os.path.join(broken, "dub.json"), "w") as f:
+            f.write("{")
+        # the settings of a workspace whose file is gone are kept; quotes inside an argument, and other letters
+        old = os.path.join(directory, "old \u043f\u0440")
+        os.mkdir(old)
+        settings = os.path.join(old, "w.dlangidews.wssettings")
+        with open(settings, "w") as f:
+            f.write('{"marker": 1}')
+        for folder, created in (broken, False), (old, True):
+            log = os.path.join(folder, "a b.log")
+            file = os.path.join(folder, "w.dlangidews")
+            args = [program, "--mcp", "--log-file=" + log, file]
+            if os.name == "nt":
+                args = '"%s" --mcp --log-file="%s" "%s"' % (program, log, file)
+            server = Server(args)
+            initialize(server)
+            assert ("workspace" in workspace(server)) == created
+            assert os.path.exists(file) == created and os.path.getsize(log) > 0, os.listdir(folder)
+            server.process.kill()  # a message box is open
+            server.process.wait(timeout=TIMEOUT)
+        with open(settings + ".bak") as f:
+            assert "marker" in f.read()
+
+        make_project(directory)
+        if os.name == "nt":  # as Explorer passes the folder of a drive: the backslash isn't part of the quote
+            server = Server('"%s" "%s\\" --mcp' % (program, directory))
+            initialize(server)
+            assert os.path.samefile(os.path.dirname(workspace(server)["workspace"]), directory)
+            server.close()
+
+        # two IDEs at the same time: new workspace files, with and without a project, and a log each
+        empty = os.path.join(directory, "empty")
+        os.mkdir(empty)
+        files = [os.path.join(directory, "agent.dlangidews"), os.path.join(empty, "other.dlangidews")]
+        servers = [Server(program, "--mcp", "--log-level=trace", "--log-file=" + f + ".log", f) for f in files]
+        for server, file, names in zip(servers, files, (["mcptest", "mcptest:sub"], [])):
+            initialize(server)
+            info = workspace(server)
+            assert os.path.samefile(info["workspace"], file), info
+            assert [p["name"] for p in info["projects"]] == names, info
+            server.close()
+            with open(file + ".log", errors="replace") as f:
+                assert len(f.read()) > 1000, file
+
+
 def main():
     program = os.path.abspath(sys.argv[1])
-    for test in test_refused, test_handshake, test_modern, test_build, test_build_options, test_symbols, test_run_tests:
+    for test in test_refused, test_handshake, test_modern, test_build, test_build_options, test_symbols, test_run_tests, test_command_line:
         test(program)
         print(test.__name__, "ok", flush=True)
 
