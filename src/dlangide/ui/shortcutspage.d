@@ -7,18 +7,22 @@ import dlangui.dialogs.settingsdialog : SettingsPage;
 import dlangui.widgets.grid : GridWidgetBase;
 import dlangui.widgets.treegrid;
 import dlangide.ui.shortcutmodel;
+import dlangide.ui.shortcutpresets;
 
 /// the page of the settings dialog; the changes are in `model` until the dialog's result is applied
 class ShortcutsPage : SettingsPage {
     private ShortcutModel _model;
+    private string _presetDir;
 
-    this(string id, UIString label, ShortcutModel model) {
+    /// `presetDir`: the folder of the user's presets
+    this(string id, UIString label, ShortcutModel model, string presetDir) {
         super(id, label);
         _model = model;
+        _presetDir = presetDir;
     }
 
     override Widget createWidget(Setting settings) {
-        return new ShortcutsWidget(_id, _label, _model);
+        return new ShortcutsWidget(_id, _label, _model, builtInShortcutPresets() ~ userShortcutPresets(_presetDir));
     }
 }
 
@@ -94,16 +98,37 @@ private class ShortcutsWidget : VerticalLayout {
     private enum NO_MESSAGE = " "d; // keeps the line's height, so that nothing moves when a message appears
     private ShortcutEntry[string] _shown; // by tree item id
     private int _columns; // for shortcuts, one each
+    private ComboBox _presetList; // the default, then `_presets`
+    private ShortcutPreset[] _presets;
     private uint _gridKey; // the key held in the grid, 0 if it was the mouse last
 
-    this(string id, UIString caption, ShortcutModel model) {
+    this(string id, UIString caption, ShortcutModel model, ShortcutPreset[] presets) {
         super(id);
         _model = model;
+        _presets = presets;
         layoutWidth(FILL_PARENT).layoutHeight(FILL_PARENT);
         auto title = new TextWidget(null, caption);
         title.styleId = STYLE_SETTINGS_PAGE_TITLE;
         title.layoutWidth = FILL_PARENT;
         addChild(title);
+
+        auto presetRow = new HorizontalLayout();
+        presetRow.layoutWidth = FILL_PARENT;
+        presetRow.addChild(new TextWidget(null, UIString.fromId("SHORTCUTS_PRESET"c)));
+        dstring[] names = [UIString.fromId("SHORTCUTS_DEFAULT"c).value];
+        foreach (preset; presets)
+            names ~= preset.name.toUTF32;
+        _presetList = new ComboBox("shortcuts-preset", names);
+        _presetList.selectedItemIndex = 0;
+        _presetList.layoutWidth = FILL_PARENT;
+        presetRow.addChild(_presetList);
+        auto usePresetButton = new Button("shortcuts-use-preset", UIString.fromId("SHORTCUTS_USE_PRESET"c));
+        usePresetButton.click = delegate(Widget source) {
+            usePreset();
+            return true;
+        };
+        presetRow.addChild(usePresetButton);
+        addChild(presetRow);
 
         auto filterRow = new HorizontalLayout();
         filterRow.layoutWidth = FILL_PARENT;
@@ -114,21 +139,11 @@ private class ShortcutsWidget : VerticalLayout {
         filterRow.addChild(_filter);
         addChild(filterRow);
 
-        _columns = 3;
-        foreach (e; model.entries) {
-            if (e.keys.length > _columns)
-                _columns = cast(int)e.keys.length;
-        }
         _grid = new TreeGridWidget("shortcuts-grid");
         _grid.layoutWidth(FILL_PARENT).layoutHeight(FILL_PARENT);
         _grid.minHeight = makePointSize(150);
         _grid.minVisibleCols = 3;
-        _grid.resize(1 + _columns, 0);
-        _grid.setColTitle(0, UIString.fromId("SHORTCUTS_COL_ACTION"c));
-        foreach (i; 0 .. _columns) {
-            _grid.setColTitle(1 + i, UIString.fromId(i ? "SHORTCUTS_COL_OTHER"c : "SHORTCUTS_COL_SHORTCUT"c));
-            _grid.setColWidth(1 + i, pointsToPixels(100));
-        }
+        updateColumns();
         _grid.keyEvent = delegate(Widget source, KeyEvent event) {
             _gridKey = event.action == KeyAction.KeyDown ? event.keyCode : 0;
             return false;
@@ -169,6 +184,56 @@ private class ShortcutsWidget : VerticalLayout {
         _message = new TextWidget("shortcuts-message", NO_MESSAGE);
         _message.layoutWidth = FILL_PARENT;
         addChild(_message);
+        fill();
+    }
+
+    /// columns for all shortcuts of an action
+    private void updateColumns() {
+        int columns = 3;
+        foreach (e; _model.entries) {
+            if (e.keys.length > columns)
+                columns = cast(int)e.keys.length;
+        }
+        if (columns <= _columns)
+            return;
+        _columns = columns;
+        _grid.resize(1 + _columns, 0);
+        _grid.setColTitle(0, UIString.fromId("SHORTCUTS_COL_ACTION"c));
+        foreach (i; 0 .. _columns) {
+            _grid.setColTitle(1 + i, UIString.fromId(i ? "SHORTCUTS_COL_OTHER"c : "SHORTCUTS_COL_SHORTCUT"c));
+            _grid.setColWidth(1 + i, pointsToPixels(100));
+        }
+    }
+
+    /// Only the page changes: the dialog saves it, or not. Asks first if shortcuts of the user get lost
+    private void usePreset() {
+        import std.array : replace;
+        _message.text = NO_MESSAGE;
+        immutable int index = _presetList.selectedItemIndex;
+        if (!_model.customized) {
+            usePreset(index);
+            return;
+        }
+        immutable dstring name = index > 0 ? _presets[index - 1].name.toUTF32 : UIString.fromId("SHORTCUTS_DEFAULT"c).value;
+        window.showMessageBox(UIString.fromId("OPTION_SHORTCUTS"c),
+            UIString.fromRaw(UIString.fromId("SHORTCUTS_PRESET_QUESTION"c).value.replace("%s"d, name)),
+            [ACTION_YES, ACTION_NO], 1, delegate bool(const Action result) {
+                if (result.id == ACTION_YES.id)
+                    usePreset(index);
+                return true;
+            });
+    }
+
+    private void usePreset(int index) {
+        import std.array : join, replace;
+        if (index <= 0) {
+            _model.resetAll();
+        } else {
+            dstring[] skipped = _model.applyPreset(_presets[index - 1]);
+            if (skipped.length)
+                _message.text = UIString.fromId("SHORTCUTS_PRESET_SKIPPED"c).value.replace("%s"d, skipped.join(", "d));
+        }
+        updateColumns();
         fill();
     }
 

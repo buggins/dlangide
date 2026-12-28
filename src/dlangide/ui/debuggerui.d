@@ -449,6 +449,7 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
                 }
                 return true;
             case IDEActions.DebugContinue:
+            case IDEActions.DebugStartOrContinue:
                 if (_state == DebuggingState.paused) {
                     _currentThreadId = 0;
                     _instructionStep = false; // a failed instruction step doesn't open the tab at the next stop
@@ -524,6 +525,7 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
                     a.state = ACTION_STATE_DISABLE;
                 return true;
             case IDEActions.DebugContinue:
+            case IDEActions.DebugStartOrContinue:
             case IDEActions.DebugStepInto:
             case IDEActions.DebugStepOver:
             case IDEActions.DebugStepOut:

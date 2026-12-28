@@ -1,0 +1,33 @@
+{
+    "name": "Eclipse",
+    "shortcuts": {
+        "IDEActions.BuildWorkspace": "Ctrl+B",
+        "IDEActions.DebugStartNoDebug": "Ctrl+F11",
+        "IDEActions.DebugStart": "F11",
+        "IDEActions.DebugContinue": "F8",
+        "IDEActions.DebugStop": "Ctrl+F2",
+        "IDEActions.DebugStepInto": "F5",
+        "IDEActions.DebugStepOver": "F6",
+        "IDEActions.DebugStepOut": "F7",
+        "IDEActions.DebugRunToCursor": "Ctrl+R",
+        "IDEActions.DebugToggleBreakpoint": "Ctrl+Shift+B",
+        "IDEActions.GoToDefinition": "F3",
+        "IDEActions.FindReferences": "Ctrl+Shift+G",
+        "IDEActions.RenameSymbol": "Alt+Shift+R",
+        "IDEActions.QuickOutline": "Ctrl+O",
+        "IDEActions.GetCompletionSuggestions": "Ctrl+Space",
+        "IDEActions.GotoLine": "Ctrl+L",
+        "IDEActions.GotoNextError": "Ctrl+.",
+        "IDEActions.GotoPrevError": "Ctrl+,",
+        "IDEActions.ProjectSettings": "Alt+Enter",
+        "IDEActions.WindowCloseDocument": ["Ctrl+W", "Ctrl+F4"],
+        "IDEActions.WindowCloseAllDocuments": "Ctrl+Shift+W",
+        "IDEActions.WindowShowErrors": "Alt+Shift+Q X",
+        "IDEActions.WindowShowOutline": "Alt+Shift+Q O",
+        "EditorActions.DeleteLine": "Ctrl+D",
+        "EditorActions.AppendNewLine": "Shift+Enter",
+        "EditorActions.ToggleLineComment": ["Ctrl+/", "Ctrl+Shift+C"],
+        "EditorActions.FindNext": "Ctrl+K",
+        "EditorActions.FindPrev": "Ctrl+Shift+K"
+    }
+}

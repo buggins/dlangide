@@ -40,6 +40,7 @@ enum IDEActions : int {
     DebugRestart,
     DebugStartNoDebug,
     DebugContinue,
+    DebugStartOrContinue,
     DebugStop,
     DebugPause,
     DebugToggleBreakpoint,
@@ -201,6 +202,9 @@ const Action ACTION_DEBUG_START = new Action(IDEActions.DebugStart, "MENU_DEBUG_
 const Action ACTION_DEBUG_START_NO_DEBUG = new Action(IDEActions.DebugStartNoDebug, "MENU_DEBUG_START_NO_DEBUGGING"c, "run-project"c, KeyCode.F5, KeyFlag.Control);
 /// F5 as in Visual Studio (#728)
 const Action ACTION_DEBUG_CONTINUE = new Action(IDEActions.DebugContinue, "MENU_DEBUG_CONTINUE"c, "debug-continue", KeyCode.F5, 0);
+/// F5 as in Visual Studio, for its preset of shortcuts (#818): starts with the debugger, which `ACTION_DEBUG_CONTINUE`
+/// doesn't. In no menu, and without a shortcut by default
+const Action ACTION_DEBUG_START_OR_CONTINUE = new Action(IDEActions.DebugStartOrContinue, "ACTION_DEBUG_START_OR_CONTINUE"c);
 const Action ACTION_DEBUG_STOP = (new Action(IDEActions.DebugStop, "MENU_DEBUG_STOP"c, "debug-stop")).disableByDefault();
 const Action ACTION_DEBUG_PAUSE = (new Action(IDEActions.DebugPause, "MENU_DEBUG_PAUSE"c, "debug-pause")).disableByDefault();
 /// no shortcut (#728): Ctrl+Shift+F5 (Visual Studio's) is Start debugging's, and the first action with a shortcut
@@ -340,6 +344,7 @@ const Action[] STD_IDE_ACTIONS = [
     ACTION_PROJECT_SETTINGS, ACTION_WORKSPACE_BUILD, ACTION_WORKSPACE_REBUILD, ACTION_WORKSPACE_CLEAN,
     ACTION_PROJECT_BUILD, ACTION_PROJECT_REBUILD, ACTION_PROJECT_CLEAN, ACTION_RUN_WITH_RDMD,
     ACTION_DEBUG_START, ACTION_DEBUG_START_NO_DEBUG, ACTION_DEBUG_CONTINUE, ACTION_DEBUG_STOP, ACTION_DEBUG_PAUSE,
+    ACTION_DEBUG_START_OR_CONTINUE,
     ACTION_DEBUG_RESTART,
     ACTION_DEBUG_STEP_INTO,
     ACTION_DEBUG_STEP_OVER,
