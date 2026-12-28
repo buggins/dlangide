@@ -168,6 +168,21 @@ Keyboard shortcut settings
 
 Shortcuts can be changed in Edit > Preferences, on the page "Keyboard shortcuts", or in a file.
 
+The page has presets with the shortcuts of Eclipse, IntelliJ IDEA, Qt Creator and Visual Studio. Select one, press
+"Use preset", then "Apply". Own presets are `*.json` files in the folder `shortcuts` next to `shortcuts.json`; they list
+only what differs from the default (on macOS, a shortcut with Ctrl works with Command, too):
+
+```json
+{
+    "name": "My shortcuts",
+    "shortcuts": {
+        "IDEActions.GotoLine": "Ctrl+L",
+        "EditorActions.DeleteLine": ["Ctrl+D", "Ctrl+K Ctrl+D"],
+        "IDEActions.FileExit": "none"
+    }
+}
+```
+
 For Linux and macOS, keyboard shortcut settings are placed in file
 
     ~/.dlangide/shortcuts.json

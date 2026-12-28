@@ -8,6 +8,7 @@ import dlangui.widgets.appframe : NO_SHORTCUT;
 import dlangui.widgets.editors : STD_EDITOR_ACTIONS, EditorActions;
 import dlangui.widgets.menu : MenuItem, MenuItemType;
 import dlangide.ui.commands;
+import dlangide.ui.shortcutpresets : ShortcutPreset;
 
 /// Where the keys of an action count
 enum ShortcutScope {
@@ -44,6 +45,7 @@ class ShortcutEntry {
     /// the action's own shortcuts
     const Accelerator[] defaults;
     private Accelerator[] _keys;
+    private Accelerator[] _base; // the default, or those of the preset used last
     private Accelerator[] _saved; // as they were when the model was made, or applied last
 
     private this(const Action a, dstring group, dstring label, ShortcutScope where) {
@@ -54,6 +56,7 @@ class ShortcutEntry {
         this.where = where;
         defaults = a.defaultAccelerators.dup;
         _keys = a.accelerators.dup;
+        _base = defaults.dup;
         _saved = a.accelerators.dup;
     }
 
@@ -174,6 +177,30 @@ private bool typesWithAltGr(uint keyCode, uint flags) {
         }
     }
     return false;
+}
+
+/// `key` with Command instead of Ctrl; without a key code if it has no Ctrl, or macOS uses one of its keys with Command:
+/// Q (quit, log out), Space (Spotlight), H (hide) and M (minimize)
+private Accelerator commandVariant(const Accelerator key) {
+    static uint command(uint flags) {
+        return flags & KeyFlag.Control ? (flags & ~KeyFlag.Control) | KeyFlag.Command : flags;
+    }
+    static bool isReserved(uint keyCode, uint flags) {
+        if (!(flags & KeyFlag.Control))
+            return false;
+        switch (keyCode) {
+            case KeyCode.KEY_Q:
+                return true;
+            case KeyCode.SPACE, KeyCode.KEY_H, KeyCode.KEY_M:
+                return !(flags & KeyFlag.Shift);
+            default:
+                return false;
+        }
+    }
+    if (!((key.keyFlags | key.secondKeyFlags) & KeyFlag.Control) || isReserved(key.keyCode, key.keyFlags)
+            || isReserved(key.secondKeyCode, key.secondKeyFlags))
+        return Accelerator.init;
+    return Accelerator(key.keyCode, command(key.keyFlags), key.secondKeyCode, command(key.secondKeyFlags));
 }
 
 /// the key with the letter `ch` (upper case) of a menu's access key, 0 if it isn't known; Cyrillic letters: the Russian
@@ -317,6 +344,12 @@ class ShortcutModel {
     private ShortcutEntry[] _entries;
     private uint[] _menuKeys; // they open a menu with Alt
 
+    /// `applyPreset()` adds shortcuts with Command to those with Ctrl, as dlangui does for the defaults on macOS
+    version (OSX)
+        bool commandKeys = true;
+    else
+        bool commandKeys = false;
+
     /// the actions, those of a group one after the other
     @property inout(ShortcutEntry)[] entries() inout { return _entries; }
 
@@ -350,6 +383,16 @@ class ShortcutModel {
         if (!actionIdToName(a.id) || !label.length || find(a.id))
             return;
         _entries ~= new ShortcutEntry(a, group, label, where);
+    }
+
+    /// Adds an action that is in no menu, in the group of the listed action `id` and behind it
+    void addAfter(int id, const Action a, dstring label) {
+        foreach (i, e; _entries) {
+            if (e.id == id && actionIdToName(a.id) && !find(a.id)) {
+                _entries = _entries[0 .. i + 1] ~ new ShortcutEntry(a, e.group, label, e.where) ~ _entries[i + 1 .. $];
+                return;
+            }
+        }
     }
 
     /// the entry of an action, null if it isn't listed
@@ -451,8 +494,95 @@ class ShortcutModel {
 
     /// Gives all actions their own shortcuts back
     void resetAll() {
-        foreach (e; _entries)
+        foreach (e; _entries) {
             e._keys = e.defaults.dup;
+            e._base = e.defaults.dup;
+        }
+    }
+
+    /// true if shortcuts were changed other than with a preset, or were not the default when the model was made
+    @property bool customized() const {
+        foreach (e; _entries) {
+            if (e._keys != e._base)
+                return true;
+        }
+        return false;
+    }
+
+    /**
+        Gives all actions the shortcuts of `preset`: those it lists, else their own ones that it doesn't use for
+        something else. An action keeps its own ones, too, if none of those listed can be used.
+
+        Returns: what can't be used here, for the user: unknown actions, shortcuts that `check()` refuses, e.g. because
+        the keyboard layout types a character with them, and those that conflict with one listed before
+    */
+    dstring[] applyPreset(const ShortcutPreset preset) {
+        import std.algorithm.searching : any, canFind;
+        import std.conv : to;
+        dstring[] skipped;
+        ShortcutEntry[] listed;
+        Accelerator[][] keys;
+        resetAll();
+        foreach (item; preset.items) {
+            ShortcutEntry entry = find(actionNameToId(item.action));
+            if (!entry) {
+                skipped ~= item.action.to!dstring;
+                continue;
+            }
+            Accelerator[] usable;
+            foreach (text; item.keys) {
+                Accelerator key;
+                if (key.parse(text) && check(entry, key) == ShortcutCheck.ok)
+                    usable ~= key;
+                else
+                    skipped ~= text.to!dstring ~ " ("d ~ entry.label ~ ")"d;
+            }
+            if (item.keys.length && !usable.length)
+                continue;
+            listed ~= entry;
+            keys ~= usable;
+        }
+        foreach (entry; listed)
+            entry._keys = null;
+        // `others`: the actions that have their shortcuts already
+        bool isTaken(ShortcutEntry entry, const Accelerator key, ShortcutEntry[] others) {
+            return entry._keys.any!(own => sameShortcut(own, key) || hidesShortcut(own, key))
+                || conflicts(entry, key).any!(e => others.canFind!(other => other is e));
+        }
+        foreach (i, entry; listed) {
+            foreach (key; keys[i]) {
+                if (isTaken(entry, key, listed[0 .. i]))
+                    skipped ~= key.label ~ " ("d ~ entry.label ~ ")"d;
+                else
+                    set(entry, entry._keys.length, key);
+            }
+        }
+        if (commandKeys) { // after all listed ones, which may have Command themselves
+            foreach (entry; listed) {
+                Accelerator[] ordered;
+                foreach (key; entry._keys.dup) {
+                    immutable Accelerator command = commandVariant(key);
+                    if (command.keyCode && check(entry, command) == ShortcutCheck.ok && !isTaken(entry, command, listed)) {
+                        set(entry, entry._keys.length, command);
+                        ordered ~= command; // the first one is in the menu, as for the defaults
+                    }
+                    ordered ~= key;
+                }
+                entry._keys = ordered;
+            }
+        }
+        foreach (i, entry; listed) { // all listed keys were taken: the default, where it is free, also
+            // from the variants with Command
+            if (entry._keys.length || !keys[i].length)
+                continue;
+            foreach (key; entry.defaults) {
+                if (!isTaken(entry, key, _entries))
+                    set(entry, entry._keys.length, key);
+            }
+        }
+        foreach (e; _entries)
+            e._base = e._keys.dup;
+        return skipped;
     }
 
     /// Makes the changes work and writes them to `settings` (`shortcuts.json`); what the model doesn't list stays.
@@ -505,6 +635,7 @@ ShortcutModel createShortcutModel(MenuItem mainMenu) {
     import std.conv : to;
     auto model = new ShortcutModel();
     addMenu(model, mainMenu, null);
+    model.addAfter(IDEActions.DebugContinue, ACTION_DEBUG_START_OR_CONTINUE, plainLabel(ACTION_DEBUG_START_OR_CONTINUE.label));
     foreach (i; 0 .. mainMenu.subitemCount)
         model.addMenuAccessLetter(mainMenu.subitem(i).getHotkey());
     immutable dstring tabs = UIString.fromId("SHORTCUTS_GROUP_TABS"c).value;
@@ -541,6 +672,7 @@ version (unittest) {
     /// actions with the ids of existing ones, for the tests below
     private ShortcutModel testModel() {
         auto model = new ShortcutModel();
+        model.commandKeys = false; // the same on all platforms
         enum ctrl = KeyFlag.Control;
         // addAccelerator(): the constructor adds a second one with Cmd on macOS
         auto open = (new Action(IDEActions.FileOpen, "o"d)).addAccelerator(KeyCode.KEY_O, ctrl);
@@ -697,6 +829,82 @@ unittest {
     }
     assert(check(KeyCode.KEY_X) == ShortcutCheck.ok && check(KeyCode.F6) == ShortcutCheck.ok);
     assert(check(0x106DE) == ShortcutCheck.notAllowed && check(0x10021) == ShortcutCheck.notAllowed);
+}
+
+/// Presets
+unittest {
+    import dlangide.ui.shortcutpresets : ShortcutPresetItem;
+    auto model = testModel();
+    auto open = model.find(IDEActions.FileOpen), save = model.find(IDEActions.FileSave), stop = model.find(IDEActions.DebugStop);
+    enum ctrl = KeyFlag.Control;
+    immutable f2 = Accelerator(KeyCode.F2, 0), ctrlO = Accelerator(KeyCode.KEY_O, ctrl);
+    model.set(save, 0, Accelerator(KeyCode.F6, 0)); // a preset starts from the defaults
+    // Open and Save swap a key; Stop comes first and takes nothing from them
+    auto skipped = model.applyPreset(ShortcutPreset("p", [
+        ShortcutPresetItem("IDEActions.DebugStop", ["Ctrl+K Ctrl+S", "F7"]),
+        ShortcutPresetItem("IDEActions.FileOpen", ["Ctrl+S"]),
+        ShortcutPresetItem("IDEActions.FileSave", ["Ctrl+O"]),
+    ]));
+    assert(skipped == []);
+    assert(open.keys == [Accelerator(KeyCode.KEY_S, ctrl)] && save.keys == [ctrlO]);
+    assert(stop.keys == [Accelerator(KeyCode.KEY_K, ctrl, KeyCode.KEY_S, ctrl), Accelerator(KeyCode.F7, 0)]);
+    // an action that isn't listed loses a key; the Workspace Explorer keeps the same one
+    skipped = model.applyPreset(ShortcutPreset("p", [
+        ShortcutPresetItem("IDEActions.DebugStop", ["F2", "Tab", "what"]), ShortcutPresetItem("IDEActions.FileOpen", null),
+        ShortcutPresetItem("Unknown", ["F9"]),
+    ]));
+    assert(skipped == ["Tab (Stop)"d, "what (Stop)"d, "Unknown"d]);
+    assert(stop.keys == [f2] && open.keys == [] && save.keys == [Accelerator(KeyCode.KEY_S, ctrl)]);
+    assert(model.find(IDEActions.ProjectFolderRenameItem).keys == [f2]);
+    // nothing usable is listed: the default stays; of two that conflict the first one is used
+    skipped = model.applyPreset(ShortcutPreset("p", [
+        ShortcutPresetItem("IDEActions.DebugStop", ["Ctrl+K", "Ctrl+K Ctrl+C", "F8"]),
+        ShortcutPresetItem("IDEActions.FileOpen", ["Ctr+L"]), ShortcutPresetItem("IDEActions.FileSave", ["Ctrl+K Ctrl+S", "F6"]),
+    ]));
+    assert(skipped.length == 3 && skipped[0] == "Ctr+L (Open file)");
+    assert(stop.keys == [Accelerator(KeyCode.KEY_K, ctrl), Accelerator(KeyCode.F8, 0)]);
+    assert(open.keys == [ctrlO] && save.keys == [Accelerator(KeyCode.F6, 0)]);
+    // all listed ones are taken: the default, if it is free
+    skipped = model.applyPreset(ShortcutPreset("p", [
+        ShortcutPresetItem("IDEActions.DebugStop", ["F9", "Ctrl+S"]), ShortcutPresetItem("IDEActions.FileOpen", ["F9"]),
+        ShortcutPresetItem("IDEActions.FileSave", ["F9"]),
+    ]));
+    assert(skipped.length == 2 && open.keys == [ctrlO] && save.keys == [f2]);
+    // changes after the preset
+    assert(!model.customized);
+    model.remove(open, 0);
+    assert(model.customized);
+    model.resetAll();
+    assert(!model.customized);
+}
+
+/// Presets on macOS
+unittest {
+    import dlangide.ui.shortcutpresets : ShortcutPresetItem;
+    enum ctrl = KeyFlag.Control, command = KeyFlag.Command;
+    auto model = testModel();
+    model.commandKeys = true;
+    auto stop = model.find(IDEActions.DebugStop);
+    model.applyPreset(ShortcutPreset("p", [ShortcutPresetItem("IDEActions.DebugStop", ["Ctrl+K Ctrl+C", "F8", "Ctrl+Space"])]));
+    assert(stop.keys == [Accelerator(KeyCode.KEY_K, command, KeyCode.KEY_C, command), Accelerator(KeyCode.KEY_K, ctrl, KeyCode.KEY_C, ctrl),
+        Accelerator(KeyCode.F8, 0), Accelerator(KeyCode.SPACE, ctrl)]);
+    // one that is listed with Command goes before a variant; neither key may be one that macOS uses
+    auto skipped = model.applyPreset(ShortcutPreset("p", [
+        ShortcutPresetItem("IDEActions.DebugStop", ["Ctrl+L", "Ctrl+K Ctrl+Q", "Ctrl+Shift+Q"]),
+        ShortcutPresetItem("IDEActions.FileOpen", [Accelerator(KeyCode.KEY_L, command).toString]),
+    ]));
+    assert(skipped == [] && model.find(IDEActions.FileOpen).keys == [Accelerator(KeyCode.KEY_L, command)]);
+    assert(stop.keys == [Accelerator(KeyCode.KEY_L, ctrl), Accelerator(KeyCode.KEY_K, ctrl, KeyCode.KEY_Q, ctrl),
+        Accelerator(KeyCode.KEY_Q, ctrl | KeyFlag.Shift)]);
+    // a default with Command doesn't come back if its key with Ctrl went to another action
+    auto both = (new Action(IDEActions.FileSaveAll, "a"d)).addAccelerator(KeyCode.KEY_E, command).addAccelerator(KeyCode.KEY_E, ctrl);
+    model.add(both, "File"d, "Save all"d);
+    model.applyPreset(ShortcutPreset("p", [
+        ShortcutPresetItem("IDEActions.DebugStop", ["F9"]), ShortcutPresetItem("IDEActions.FileSaveAll", ["F9"]),
+        ShortcutPresetItem("IDEActions.FileOpen", ["Ctrl+E"]),
+    ]));
+    assert(model.find(IDEActions.FileSaveAll).keys == []);
+    assert(model.find(IDEActions.FileOpen).keys == [Accelerator(KeyCode.KEY_E, command), Accelerator(KeyCode.KEY_E, ctrl)]);
 }
 
 /// The keys of menus, and an action's own keys

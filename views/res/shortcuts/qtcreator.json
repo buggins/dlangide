@@ -1,0 +1,28 @@
+{
+    "name": "Qt Creator",
+    "shortcuts": {
+        "IDEActions.FileNewProject": "Ctrl+Shift+N",
+        "IDEActions.FileExit": "Ctrl+Q",
+        "IDEActions.BuildProject": "Ctrl+B",
+        "IDEActions.BuildWorkspace": "Ctrl+Shift+B",
+        "IDEActions.DebugStartNoDebug": "Ctrl+R",
+        "IDEActions.DebugStartOrContinue": "F5",
+        "IDEActions.DebugStop": "Shift+F5",
+        "IDEActions.DebugRunToCursor": "Ctrl+F10",
+        "IDEActions.GoToDefinition": "F2",
+        "IDEActions.FindReferences": "Ctrl+Shift+U",
+        "IDEActions.RenameSymbol": "Ctrl+Shift+R",
+        "IDEActions.GetCompletionSuggestions": "Ctrl+Space",
+        "IDEActions.GetParenCompletion": "Ctrl+Shift+D",
+        "IDEActions.GotoLine": "Ctrl+L",
+        "IDEActions.GotoNextError": "F6",
+        "IDEActions.GotoPrevError": "Shift+F6",
+        "IDEActions.WindowCloseAllDocuments": "Ctrl+Shift+W",
+        "IDEActions.WindowShowWorkspaceExplorer": "Alt+X",
+        "IDEActions.WindowShowErrors": "Alt+1",
+        "IDEActions.WindowShowLogWindow": "Alt+4",
+        "EditorActions.ToggleBookmark": "Ctrl+M",
+        "EditorActions.GoToNextBookmark": "Ctrl+.",
+        "EditorActions.GoToPreviousBookmark": "Ctrl+,"
+    }
+}

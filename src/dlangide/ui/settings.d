@@ -63,7 +63,7 @@ StringListValue[] createIntValueList(int[] values, dstring suffix = ""d) {
 }
 
 /// create DlangIDE settings pages tree; `shortcuts`: the shortcuts to edit
-SettingsPage createSettingsPages(ShortcutModel shortcuts) {
+SettingsPage createSettingsPages(ShortcutModel shortcuts, string shortcutPresetDir) {
     import std.conv : to;
     // Root page
     SettingsPage res = new SettingsPage("", UIString.fromRaw(""d));
@@ -166,7 +166,7 @@ SettingsPage createSettingsPages(ShortcutModel shortcuts) {
     common.addNumberEdit("common/closedFilesCount", UIString.fromId("OPTION_CLOSED_FILES_COUNT"c), 0,
         MAX_CLOSED_FILES_COUNT, DEFAULT_CLOSED_FILES_COUNT);
 
-    res.addChild(new ShortcutsPage("shortcuts", UIString.fromId("OPTION_SHORTCUTS"c), shortcuts));
+    res.addChild(new ShortcutsPage("shortcuts", UIString.fromId("OPTION_SHORTCUTS"c), shortcuts, shortcutPresetDir));
 
     SettingsPage dlang = res.addChild("dlang", UIString.fromRaw("D"d));
     SettingsPage dub = dlang.addChild("dlang/dub", UIString.fromRaw("DUB"d));

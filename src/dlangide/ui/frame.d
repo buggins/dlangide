@@ -1739,6 +1739,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         }
         // not in the main menu, so here: after the saved shortcuts are applied, the map is keyed by them (#141)
         acceleratorMap.add(ACTION_WINDOW_SELECT_TABS);
+        acceleratorMap.add([ACTION_DEBUG_START_OR_CONTINUE]); // in no menu either
     }
 
     private ToolBarComboBox _cbBuildConfiguration;
@@ -1867,6 +1868,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             case IDEActions.DebugStop:
                 a.state = isExecutionActive ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
                 return true;
+            case IDEActions.DebugStartOrContinue:
+                if (_debugHandler)
+                    return _debugHandler.handleActionStateRequest(a);
+                goto case;
             case IDEActions.DebugStart:
             case IDEActions.DebugStartNoDebug:
                 if (!isExecutionActive && currentWorkspace && currentWorkspace.startupProject && buildActionsEnabled)
@@ -2128,6 +2133,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 case IDEActions.DebugStartNoDebug:
                     buildAndRunProject(cast(Project)a.objectParam);
                     return true;
+                case IDEActions.DebugStartOrContinue:
+                    if (_debugHandler)
+                        return _debugHandler.handleAction(a);
+                    goto case;
                 case IDEActions.DebugStart:
                     buildAndDebugProject(cast(Project)a.objectParam);
                     return true;
@@ -3127,7 +3136,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         Setting s = _settings.copySettings();
         //Log.d("settings after copy:\n", s.toJSON(true));
         ShortcutModel shortcuts = createShortcutModel(mainMenuItems);
-        SettingsDialog dlg = new SettingsDialog(UIString.fromId("HEADER_SETTINGS"c), window, s, createSettingsPages(shortcuts));
+        SettingsDialog dlg = new SettingsDialog(UIString.fromId("HEADER_SETTINGS"c), window, s,
+            createSettingsPages(shortcuts, buildNormalizedPath(settingsDir, "shortcuts")));
         dlg.dialogResult = delegate(Dialog dlg, const Action result) {
             if (result.id == ACTION_APPLY.id) {
                 //Log.d("settings after edit:\n", s.toJSON(true));
@@ -4669,6 +4679,41 @@ unittest {
             assert(checkShortcut(key, e.where) == ShortcutCheck.ok || key.keyCode == KeyCode.TAB, e.name ~ ": " ~ key.toString);
         }
     }
+}
+
+/// The presets of shortcuts (#818): all their actions exist, the page would accept all keys, and none is used twice
+unittest {
+    import dlangide.ui.shortcutpresets : builtInShortcutPresets;
+    import dlangui.widgets.editors : initStandardEditorActions;
+    import std.algorithm.iteration : map;
+    import std.array : array;
+    initStandardEditorActions();
+    MenuItem configurations, recent, closed;
+    auto model = createShortcutModel(createMainMenuItems(configurations, recent, closed));
+    auto presets = builtInShortcutPresets();
+    assert(presets.map!(p => p.name).array == ["Eclipse", "IntelliJ IDEA", "Qt Creator", "Visual Studio"]);
+    void checkConflicts(string preset) {
+        foreach (e; model.entries) {
+            foreach (key; e.keys)
+                assert(model.conflicts(e, key) == [], preset ~ ": " ~ e.name ~ " " ~ key.toString);
+        }
+    }
+    foreach (preset; presets) {
+        model.commandKeys = true; // macOS
+        assert(model.applyPreset(preset) == [], preset.name);
+        checkConflicts(preset.name);
+        model.commandKeys = false;
+        assert(model.applyPreset(preset) == [], preset.name);
+        checkConflicts(preset.name);
+        foreach (item; preset.items) {
+            auto entry = model.find(actionNameToId(item.action));
+            // nothing was taken by another action of the preset
+            assert(entry.keys.map!(key => key.toString).array == item.keys, preset.name ~ ": " ~ item.action);
+            assert(entry.keys != entry.defaults, preset.name ~ " lists a default: " ~ item.action);
+        }
+    }
+    model.resetAll();
+    assert(!model.changed);
 }
 
 /// within each menu (the main menu, its submenus and the context menus) no two items have the same access letter in

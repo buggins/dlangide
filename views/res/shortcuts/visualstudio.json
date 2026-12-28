@@ -1,0 +1,33 @@
+{
+    "name": "Visual Studio",
+    "shortcuts": {
+        "IDEActions.FileNewProject": "Ctrl+Shift+N",
+        "IDEActions.BuildProject": "Ctrl+B",
+        "IDEActions.BuildWorkspace": "Ctrl+Shift+B",
+        "IDEActions.DebugStartOrContinue": "F5",
+        "IDEActions.DebugStop": "Shift+F5",
+        "IDEActions.DebugRestart": "Ctrl+Shift+F5",
+        "IDEActions.DebugRunToCursor": "Ctrl+F10",
+        "IDEActions.GoToDefinition": "F12",
+        "IDEActions.RenameSymbol": "Ctrl+R Ctrl+R",
+        "IDEActions.OpenType": ["Ctrl+T", "Ctrl+,"],
+        "IDEActions.CallTree": "Ctrl+K Ctrl+T",
+        "IDEActions.GetDocComments": "Ctrl+K Ctrl+I",
+        "IDEActions.GetCompletionSuggestions": ["Ctrl+Space", "Ctrl+J"],
+        "IDEActions.GotoLine": "Ctrl+G",
+        "IDEActions.GotoPrevPosition": "Ctrl+-",
+        "IDEActions.GotoNextPosition": "Ctrl+Shift+-",
+        "IDEActions.WindowCloseDocument": ["Ctrl+F4", "Ctrl+W"],
+        "IDEActions.WindowShowWorkspaceExplorer": "Ctrl+Alt+L",
+        "IDEActions.WindowShowErrors": ["Ctrl+\\ E", "Ctrl+\\ Ctrl+E"],
+        "IDEActions.WindowShowLogWindow": "Ctrl+Alt+O",
+        "IDEActions.WindowShowBreakpoints": "Ctrl+Alt+B",
+        "EditorActions.DeleteLine": "Ctrl+L",
+        "EditorActions.PrependNewLine": "Ctrl+Enter",
+        "EditorActions.AppendNewLine": "Ctrl+Shift+Enter",
+        "EditorActions.ToggleLineComment": ["Ctrl+/", "Ctrl+K Ctrl+/"],
+        "EditorActions.ToggleBookmark": "Ctrl+K Ctrl+K",
+        "EditorActions.GoToNextBookmark": "Ctrl+K Ctrl+N",
+        "EditorActions.GoToPreviousBookmark": "Ctrl+K Ctrl+P"
+    }
+}
