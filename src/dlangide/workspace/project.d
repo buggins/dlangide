@@ -1556,18 +1556,18 @@ string[] detectImportPathsForCompiler(string compiler) {
     string[] res;
     import std.process : pipeProcess, Redirect, wait;
     import std.string : startsWith, indexOf;
-    import std.path : buildNormalizedPath;
-    import std.file : write, remove;
-    import dlangui.core.files;
+    import std.conv : text;
+    import std.random : uniform;
     try {
-        string sourcefilename = appDataPath(".dlangide") ~ PATH_DELIMITER ~ "tmp_dummy_file_to_get_import_paths.d";
+        // a name of its own: several IDEs can do this at the same time (#850); only characters of a module name
+        string sourcefilename = buildPath(tempDir, text("dlangide_import_paths_", thisProcessID, "_", uniform!ulong, ".d"));
+        scope(exit) if (sourcefilename.exists) remove(sourcefilename);
         write(sourcefilename, "import module_that_does_not_exist;\n");
         auto pipes = pipeProcess([compiler, sourcefilename], Redirect.stdin | Redirect.stdout | Redirect.stderrToStdout, null, Config.suppressConsole);
         char[4096] buffer;
         char[] s = pipes.stdout.rawRead(buffer);
         wait(pipes.pid);
         //auto ls = execute([compiler, sourcefilename]);
-        remove(sourcefilename);
         //string s = ls.output;
         string[] lines = splitByLines(cast(string)s);
         debug Log.d("compiler output:\n", s);

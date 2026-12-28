@@ -8,6 +8,7 @@ immutable string COMMAND_LINE_HELP = "Usage: dlangide [options] [workspace, proj
     ~ "  --mcp               serve an AI agent on stdin and stdout\n"
     ~ "  --log-file=<file>   write the log to this file\n"
     ~ "  --log-level=<level> error, warn, info, debug or trace\n"
+    ~ "  --settings-dir=<folder> use the settings in this folder; one without settings gets a copy of yours\n"
     ~ "A workspace file (.dlangidews) that doesn't exist is created.";
 
 ///
@@ -16,6 +17,8 @@ struct IDECommandLine {
     string workspace;
     /// serve an AI agent on stdin and stdout (#807)
     bool mcp;
+    /// null: the user's settings
+    string settingsDir;
     /// null: the default log
     string logFile;
     /// used if `hasLogLevel`
@@ -83,6 +86,12 @@ IDECommandLine parseCommandLine(const(string)[] args) {
                 else
                     res.error = "The file is missing: --log-file=<file>";
                 break;
+            case "--settings-dir":
+                if (value.length)
+                    res.settingsDir = value;
+                else
+                    res.error = "The folder is missing: --settings-dir=<folder>";
+                break;
             case "--log-level":
                 res.hasLogLevel = readLogLevel(value, res.logLevel);
                 if (!res.hasLogLevel)
@@ -123,12 +132,13 @@ unittest {
     assert(parseCommandLine(["--mcp=stdio", "dir"]) == line("dir", true));
     assert(parseCommandLine(["dir", "--mcp"]) == line("dir", true));
     assert(parseCommandLine(["-psn_0_12345", "dir"]) == line("dir"));
-    foreach (wrong; ["--mcp=http", "--mcp=", "--mcpx", "--log-file", "--log-file=", "--log-level", "--log-level=loud", "-x", "--help"]) {
+    foreach (wrong; ["--mcp=http", "--mcp=", "--mcpx", "--log-file", "--log-file=", "--log-level", "--log-level=loud", "--settings-dir=", "-x", "--help"]) {
         IDECommandLine res = parseCommandLine([wrong, "dir"]);
         assert(res.error.length && !res.mcp && !res.hasLogLevel, wrong);
     }
     assert(parseCommandLine(["--what"]).error.canFind("--what"));
 
+    assert(parseCommandLine(["--settings-dir=s", "dir"]).settingsDir == "s");
     IDECommandLine log = parseCommandLine(["--log-file=a=b.log", "--log-level=trace", "dir"]);
     assert(!log.error && log.logFile == "a=b.log" && log.hasLogLevel && log.logLevel == LogLevel.Trace && log.workspace == "dir");
 }

@@ -7,6 +7,7 @@ import dlangide.ui.frame;
 import dlangide.ui.commands;
 import dlangide.workspace.workspace;
 import dlangide.commandline;
+import dlangide.workspace.settingsmerge : lockSettingsFile;
 import dlangide.mcp.stdio;
 
 static if(__VERSION__ > 2100)
@@ -32,6 +33,51 @@ private string startLog(ref IDECommandLine commandLine) {
     if (commandLine.hasLogLevel)
         Log.setLogLevel(commandLine.logLevel);
     return null;
+}
+
+/// --settings-dir (#850): a folder without settings gets a copy of the user's, so that paths of compilers are known; returns what
+/// is wrong with it, null if nothing is
+private string prepareSettingsDir(ref string dir) {
+    import std.file : dirEntries, exists, isDir, isFile, mkdirRecurse, SpanMode;
+    import std.path : baseName, buildPath;
+    dir = dir.toAbsolutePath;
+    try {
+        if (dir.exists && !dir.isDir)
+            return "Not a folder: " ~ dir;
+        mkdirRecurse(dir);
+        if (buildPath(dir, "settings.json").exists)
+            return null;
+        // another IDE may do the same at this moment: it must not replace the settings after they were used here
+        bool free;
+        auto _ = lockSettingsFile(buildPath(dir, "settings.json"), true, free);
+        string from = appDataPath(".dlangide");
+        string presets = buildPath(from, "shortcuts");
+        if (presets.exists && presets.isDir) {
+            mkdirRecurse(buildPath(dir, "shortcuts"));
+            foreach (e; dirEntries(presets, SpanMode.shallow))
+                if (e.isFile)
+                    copyNewFile(e.name, buildPath(dir, "shortcuts", e.name.baseName));
+        }
+        // settings.json last: without it, the next start goes on with an interrupted copy
+        foreach (name; ["shortcuts.json", "settings.json"])
+            copyNewFile(buildPath(from, name), buildPath(dir, name));
+    } catch (Exception e) {
+        return "Can't use the settings folder: " ~ e.msg;
+    }
+    return null;
+}
+
+/// a complete copy or none; nothing if there is no such file, or `to` exists
+private void copyNewFile(string from, string to) {
+    import std.conv : text;
+    import std.file : copy, exists, remove, rename;
+    import std.process : thisProcessID;
+    if (!from.exists || to.exists)
+        return;
+    string part = text(to, ".", thisProcessID, ".tmp");
+    scope(failure) if (part.exists) remove(part);
+    copy(from, part);
+    rename(part, to);
 }
 
 /// the log of the DCD library in debug builds: next to the file of --log-file, so that several IDEs don't share it
@@ -91,6 +137,8 @@ extern (C) int UIAppMain(string[] args) {
             }
         }
     }
+    if (!commandLine.error && commandLine.settingsDir) // before the log, which can be in this folder
+        commandLine.error = prepareSettingsDir(commandLine.settingsDir);
     if (!commandLine.error)
         commandLine.error = startLog(commandLine);
     if (!commandLine.error)
@@ -181,7 +229,7 @@ extern (C) int UIAppMain(string[] args) {
         //Widget w = new Widget();
         //pragma(msg, w.click.return_t, "", w.click.params_t);
 
-        IDEFrame frame = new IDEFrame(window);
+        IDEFrame frame = new IDEFrame(window, commandLine.settingsDir);
         static if (BACKEND_GUI) {
             // the smallest window size the IDE is usable at, without window scrollbars for the toolbar row (#573):
             // dlangui limits a resizable window to the main widget's min size; in points, so it scales with the DPI

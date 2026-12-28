@@ -1,7 +1,9 @@
 module dlangide.workspace.idesettings;
 
+import dlangide.workspace.settingsmerge;
 import dlangui.core.settings;
 import dlangui.core.i18n;
+import dlangui.core.logger;
 import dlangui.graphics.fonts;
 import dlangui.widgets.editors : ExternalChangeMode;
 
@@ -17,11 +19,77 @@ enum MAX_CLOSED_FILES_COUNT = 30;
 
 class IDESettings : SettingsFile {
 
+    /// the settings as they were loaded or last saved: save() writes the differences
+    private Setting _saved;
+
     this(string filename) {
         super(filename);
     }
 
+    /// the last load() couldn't read the file, or there was none
+    private bool _loadFailed;
+    /// the lock of lockFile() is held
+    private bool _locked;
+    /// the lock wasn't free in time: the next saves, e.g. while the IDE is closed, don't wait again
+    private bool _lockTimedOut;
+
+    override bool load(string filename = null) {
+        immutable bool res = super.load(filename);
+        _loadFailed = !res;
+        _saved = _setting.clone();
+        return res;
+    }
+
+    /// Writes what was changed in this IDE; what another one has saved in the meantime stays (#850). It isn't used here before
+    /// the next start
+    override bool save(string filename = null, bool pretty = true) {
+        if (filename !is null)
+            _filename = filename;
+        auto _ = lockFile();
+        auto file = new SettingsFile(_filename);
+        if (file.loaded && _saved)
+            mergeChanges(_saved, _setting, file.setting);
+        else // there is no file, or it can't be read: then save() keeps a copy of it
+            file.replaceSetting(_setting.clone());
+        if (!file.save(null, pretty))
+            return false;
+        _saved = _setting.clone();
+        updateModificationTime();
+        afterSave();
+        return true;
+    }
+
+    /// keeps other IDEs from saving until the result is destroyed, see lockSettingsFile(); waits for them only once
+    private auto lockFile() {
+        import std.stdio : File;
+
+        static struct Lock {
+            private File _file;
+            private IDESettings _owner;
+            @disable this(this);
+            ~this() {
+                if (_owner)
+                    _owner._locked = false;
+            }
+        }
+        if (_locked) // on Posix, closing a second File would unlock the first one
+            return Lock();
+        bool free;
+        File file = lockSettingsFile(_filename, !_lockTimedOut, free);
+        _lockTimedOut = !free;
+        _locked = true;
+        return Lock(file, this);
+    }
+
     override void updateDefaults() {
+        setDefaults();
+        // not changes of the user: if the file is there later, save() must not replace its settings with them
+        if (_loadFailed)
+            _saved = _setting.clone();
+        _loadFailed = false;
+    }
+
+    private void setDefaults() {
         Setting ed = editorSettings();
         ed.setBooleanDef("useSpacesForTabs", true);
         ed.setIntegerDef("tabSize", 4);
@@ -349,17 +417,29 @@ class IDESettings : SettingsFile {
         return res;
     }
 
+    /// the workspaces of the file or of this IDE, also those that don't exist
+    private static string[] recentWorkspaceList(Setting settings) {
+        return settings.objectByPath("history", true).getStringArray("recentWorkspaces");
+    }
+
     void updateRecentWorkspace(string ws) {
-        import std.file;
-        string[] list;
-        list ~= ws;
-        string[] existing = recentWorkspaces;
-        foreach(fn; existing) {
-            if (exists(fn) && isFile(fn) && !ws.equal(fn))
+        import std.algorithm.searching : canFind;
+        import std.file : exists, isFile;
+        // before the lock: this can take long for a folder in the network
+        bool[string] missing;
+        foreach (fn; recentWorkspaceList(new SettingsFile(_filename).setting) ~ recentWorkspaceList(_setting))
+            if (fn !in missing)
+                missing[fn] = !(exists(fn) && isFile(fn));
+
+        auto _ = lockFile();
+        string[] list = [ws];
+        // also those that other IDEs have added; the file may be unreadable
+        foreach (fn; recentWorkspaceList(new SettingsFile(_filename).setting) ~ recentWorkspaceList(_setting))
+            if (!missing.get(fn, false) && !list.canFind(fn))
                 list ~= fn;
-        }
-        Setting obj = _setting.objectByPath("history", true);
-        obj["recentWorkspaces"] = list;
+        _setting.objectByPath("history", true)["recentWorkspaces"] = list;
+        // written also if it is the list that this IDE knew: another one may have changed the order
+        _saved.objectByPath("history", true).remove("recentWorkspaces");
         save();
     }
 
@@ -400,3 +480,69 @@ class IDESettings : SettingsFile {
     }
 }
 
+// several IDEs with the same file (#850)
+unittest {
+    import std.conv : to;
+    import std.file : exists, mkdirRecurse, readText, remove, rmdirRecurse, tempDir, write;
+    import std.path : buildPath;
+    import std.uuid : randomUUID;
+    string dir = buildPath(tempDir, "dlangide-settings-" ~ randomUUID.to!string);
+    mkdirRecurse(dir);
+    scope(exit) rmdirRecurse(dir);
+    string fn = buildPath(dir, "settings.json");
+    string[] ws;
+    foreach (name; ["a", "b", "c"]) {
+        ws ~= buildPath(dir, name);
+        write(ws[$ - 1], "");
+    }
+    static IDESettings start(string fn) {
+        auto res = new IDESettings(fn);
+        res.updateDefaults();
+        res.save();
+        return res;
+    }
+    IDESettings first = start(fn);
+    IDESettings second = start(fn);
+    second.uiLanguage = "ru";
+    first.editorSettings.setInteger("tabSize", 7); // not the default
+    second.updateRecentWorkspace(ws[1]);
+    first.autoOpenLastProject = true;
+    first.updateRecentWorkspace(ws[0]);
+    assert(!first._locked);
+    second.save();
+    IDESettings read = new IDESettings(fn);
+    assert(read.uiLanguage == "ru" && read.autoOpenLastProject && read.recentWorkspaces == [ws[0], ws[1]]);
+    // opened again: first, though this IDE knew the same order
+    second.updateRecentWorkspace(ws[1]);
+    first.updateRecentWorkspace(ws[0]);
+    assert(new IDESettings(fn).recentWorkspaces == [ws[0], ws[1]]);
+    // the file is gone: the list of this IDE is kept
+    remove(fn);
+    first.updateRecentWorkspace(ws[2]);
+    assert(new IDESettings(fn).recentWorkspaces == [ws[2], ws[0], ws[1]]);
+
+    // unreadable at the start, readable later: its settings stay, with what the user has changed since
+    string good = readText(fn);
+    write(fn, "{ broken");
+    IDESettings third = new IDESettings(fn);
+    third.updateDefaults();
+    write(fn, good);
+    third.uiLanguage = "de";
+    assert(third.save());
+    read = new IDESettings(fn);
+    assert(read.autoOpenLastProject && read.uiLanguage == "de" && read.editorSettings.getInteger("tabSize") == 7 && read.recentWorkspaces.length == 3);
+    // missing at the start, there when it is saved
+    good = readText(fn);
+    remove(fn);
+    third = new IDESettings(fn);
+    third.updateDefaults();
+    write(fn, good);
+    third.save();
+    assert(new IDESettings(fn).editorSettings.getInteger("tabSize") == 7);
+    // still unreadable when it is saved: a copy is kept
+    write(fn, "{ broken");
+    IDESettings fourth = new IDESettings(fn);
+    fourth.updateDefaults();
+    assert(!exists(fn ~ ".bak") && fourth.save());
+    assert(readText(fn ~ ".bak") == "{ broken" && new IDESettings(fn).loaded);
+}
