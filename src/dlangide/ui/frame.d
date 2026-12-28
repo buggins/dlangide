@@ -3141,8 +3141,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     if (!file.loaded)
                         file.replaceSetting(shortcutSettings.setting);
                     shortcuts.apply(file.setting);
-                    if (!file.save())
+                    if (!file.save()) {
                         Log.e("Cannot save the shortcuts to ", file.filename);
+                        import std.array : replace;
+                        dstring message = UIString.fromId("SHORTCUTS_SAVE_FAILED"c).value.replace("{file}"d, file.filename.toUTF32);
+                        window.showMessageBox(UIString.fromId("ERROR_CANNOT_SAVE_FILE"c), UIString.fromRaw(message));
+                    }
                     shortcutSettings.replaceSetting(file.setting);
                 }
             }
@@ -4661,7 +4665,8 @@ unittest {
         }
         foreach (key; e.defaults) {
             assert(model.conflicts(e, key) == [], e.name ~ ": " ~ key.toString);
-            assert(checkShortcut(key, e.where) == ShortcutCheck.ok, e.name ~ ": " ~ key.toString);
+            // Tab is the editors' key, and allowed only for its own actions
+            assert(checkShortcut(key, e.where) == ShortcutCheck.ok || key.keyCode == KeyCode.TAB, e.name ~ ": " ~ key.toString);
         }
     }
 }

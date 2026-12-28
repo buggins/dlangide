@@ -23,6 +23,10 @@ enum ShortcutCheck {
     ok,
     /// typing, moving or deleting in an editor or switching the tabs needs it, or it has no name to save it with
     notAllowed,
+    /// Alt with the access letter of a menu
+    menuKey,
+    /// Windows: the keyboard layout has a character on the key with AltGr, which is Ctrl+Alt
+    typesCharacter,
 }
 
 /// An action with its shortcuts
@@ -110,13 +114,16 @@ private bool isEditingKey(uint keyCode, uint flags, ShortcutScope where) {
         enum uint editorFlags = KeyFlag.Control | KeyFlag.Menu; // dlangui adds a Cmd variant to each Ctrl shortcut
     else
         enum uint editorFlags = KeyFlag.Control;
-    if (where == ShortcutScope.window && (flags & editorFlags) && !(flags & (KeyFlag.Alt | KeyFlag.Menu) & ~editorFlags)) {
+    if ((flags & editorFlags) && !(flags & (KeyFlag.Alt | KeyFlag.Menu) & ~editorFlags)) {
+        immutable bool inWindow = where == ShortcutScope.window;
         switch (keyCode) {
             case KeyCode.LEFT, KeyCode.RIGHT, KeyCode.UP, KeyCode.DOWN, KeyCode.HOME, KeyCode.END, KeyCode.PAGEUP,
-                    KeyCode.PAGEDOWN, KeyCode.TAB:
-                return true;
+                    KeyCode.PAGEDOWN:
+                return inWindow || !(flags & KeyFlag.Shift); // the tree of the Workspace Explorer scrolls with Ctrl
+            case KeyCode.TAB:
+                return inWindow;
             case KeyCode.BACK, KeyCode.DEL:
-                return !(flags & KeyFlag.Shift);
+                return inWindow && !(flags & KeyFlag.Shift);
             default:
                 break;
         }
@@ -127,7 +134,7 @@ private bool isEditingKey(uint keyCode, uint flags, ShortcutScope where) {
         case KeyCode.ESCAPE, KeyCode.LEFT, KeyCode.RIGHT, KeyCode.UP, KeyCode.DOWN, KeyCode.HOME, KeyCode.END,
                 KeyCode.PAGEUP, KeyCode.PAGEDOWN:
             return true;
-        case KeyCode.BACK:
+        case KeyCode.BACK, KeyCode.TAB: // Tab: only Indent and Unindent have it, see ShortcutModel.check()
             return where == ShortcutScope.window;
         case KeyCode.DEL: // Shift+Del is Cut
             return where == ShortcutScope.window && !(flags & KeyFlag.Shift);
@@ -143,52 +150,164 @@ private bool isEditingKey(uint keyCode, uint flags, ShortcutScope where) {
     return keyCode == KeyCode.DECIMAL || (keyCode & 0xFFFF_0000) == 0x1_0000 || keyName(keyCode).length == 1;
 }
 
-/// Checks whether `key` can be a shortcut of an action
+/// Windows: true if the current keyboard layout has a character or an accent on the key with AltGr. AltGr is Ctrl+Alt
+/// there, so typing it would run the shortcut, too
+private bool typesWithAltGr(uint keyCode, uint flags) {
+    version (Windows) {
+        import core.sys.windows.winuser : ToUnicode, VK_CONTROL, VK_MENU, VK_SHIFT;
+        enum ctrlAlt = KeyFlag.Control | KeyFlag.Alt;
+        if ((flags & ctrlAlt) != ctrlAlt)
+            return false;
+        ubyte[256] state;
+        state[VK_CONTROL] = 0x80;
+        state[VK_MENU] = 0x80;
+        if (flags & KeyFlag.Shift)
+            state[VK_SHIFT] = 0x80;
+        foreach (uint vk; 0x20 .. 0xFF) {
+            if (keyCodeOfVirtualKey(vk) != keyCode)
+                continue;
+            wchar[8] text = 0;
+            // 4: don't change the state of the keyboard (Windows 10 1607 and newer)
+            immutable int length = ToUnicode(vk, 0, state.ptr, text.ptr, cast(int)text.length, 4);
+            if (length < 0 || (length > 0 && text[0] >= ' ')) // < 0: an accent
+                return true;
+        }
+    }
+    return false;
+}
+
+/// the key with the letter `ch` (upper case) of a menu's access key, 0 if it isn't known; Cyrillic letters: the Russian
+/// layout
+private uint keyCodeOfAccessLetter(dchar ch) {
+    import std.string : indexOf;
+    if (ch >= 'A' && ch <= 'Z')
+        return KeyCode.KEY_A + (ch - 'A');
+    immutable ptrdiff_t index = "ЙЦУКЕНГШЩЗФЫВАПРОЛДЯЧСМИТЬ"d.indexOf(ch);
+    return index >= 0 ? KeyCode.KEY_A + ("QWERTYUIOPASDFGHJKLZXCVBNM"d[index] - 'A') : 0;
+}
+
+/// Checks whether `key` can be a shortcut of an action; see also `ShortcutModel.check()`
 ShortcutCheck checkShortcut(const Accelerator key, ShortcutScope where) {
     if (!key.keyCode || isModifierKey(key.keyCode) || isEditingKey(key.keyCode, key.keyFlags, where))
         return ShortcutCheck.notAllowed;
+    if (typesWithAltGr(key.keyCode, key.keyFlags))
+        return ShortcutCheck.typesCharacter;
     if (key.hasSecondStep && (isModifierKey(key.secondKeyCode) || key.secondKeyCode == KeyCode.ESCAPE))
+        return ShortcutCheck.notAllowed;
+    // X11 character without a KeyCode, e.g. a Cyrillic letter or '!': it is recorded from the release of the key, and the
+    // press of a second key has another code, so the shortcut wouldn't work (buggins/dlangui#1499)
+    if (key.hasSecondStep && key.secondKeyCode > 0x10000 && key.secondKeyCode < 0x1FE00)
         return ShortcutCheck.notAllowed;
     Accelerator saved;
     return saved.parse(key.toString) && saved == key ? ShortcutCheck.ok : ShortcutCheck.notAllowed;
 }
 
-/// Records the keys pressed for a shortcut; a key is taken when it is released, so that nobody else gets its release
+/// Records the keys pressed for a shortcut; a key is taken when it is released, so that nobody else gets its release.
+/// If another key is pressed before that, the later one counts
 struct ShortcutRecorder {
     /// two keys, one after the other
     bool twoSteps;
     /// the keys so far
     Accelerator keys;
-    private uint _down; // the key held now
-    private bool _escape; // it is Esc alone
+    private Accelerator _first; // the first key, when it is released
+    private uint[] _held; // pressed and not released yet
+    private uint _down; // the last one of them, taken when it is released
+    private uint _early; // a digit taken before its release, which may still come
+    private bool _shift; // Shift is held
+    private bool _textSeen; // a text came since the last release
+    private bool _textShift; // Shift was held when it came
     private bool _done;
     private bool _cancelled;
 
+    /// `heldKey`: the key that started the recording, if it was one: its repeats and its release are skipped
+    this(bool twoSteps, uint heldKey = 0) {
+        this.twoSteps = twoSteps;
+        if (heldKey)
+            _held = [heldKey];
+    }
+
     /// all keys were pressed and released
-    @property bool done() const { return _done; }
+    @property bool done() const { return _done && !dialogKeyHeld; }
     /// Esc was pressed and released
-    @property bool cancelled() const { return _cancelled; }
+    @property bool cancelled() const { return _cancelled && !dialogKeyHeld; }
+
+    /// a dialog closes when Esc or Enter is released: the recording lasts until then
+    private @property bool dialogKeyHeld() const {
+        import std.algorithm.searching : canFind;
+        return _held.canFind(cast(uint)KeyCode.ESCAPE) || _held.canFind(cast(uint)KeyCode.RETURN);
+    }
+
     /// Processes a key event
     void onKey(KeyAction action, uint keyCode, uint flags) {
-        if (_done || _cancelled || !keyCode || isModifierKey(keyCode))
+        import std.algorithm.mutation : remove;
+        import std.algorithm.searching : canFind, countUntil;
+        if (_done || _cancelled) { // only the releases of the held keys count
+            if (action == KeyAction.KeyUp)
+                _held = _held.remove!(k => k == keyCode);
             return;
+        }
+        if (action == KeyAction.Text && !_textSeen) { // not a repeat
+            _textSeen = true;
+            _textShift = _shift;
+        }
+        if (!keyCode)
+            return;
+        if (isModifierKey(keyCode)) {
+            if (keyCode == KeyCode.SHIFT || keyCode == KeyCode.LSHIFT || keyCode == KeyCode.RSHIFT)
+                _shift = action == KeyAction.KeyDown;
+            if (action == KeyAction.KeyDown && _early) { // its release didn't come
+                immutable key = _early;
+                _held = _held.remove!(k => k == key);
+                _early = 0;
+            }
+            // SDL doesn't send the release of a key of the number pad after the one of Ctrl or Alt, with NumLock: the
+            // key is a text then. It stays in `_held`, as other backends send its release
+            if (action == KeyAction.KeyUp && ((_down >= KeyCode.NUM_0 && _down <= KeyCode.NUM_9) || _down == KeyCode.DECIMAL)
+                    && (keys.hasSecondStep ? keys.secondKeyFlags : keys.keyFlags)) {
+                _early = _down;
+                take();
+            }
+            return;
+        }
         if (action == KeyAction.KeyDown) {
-            if (_down) // held: repeats; or a second key together with the first
+            if (_held.canFind(keyCode)) // repeats
                 return;
-            _down = keyCode;
-            _escape = keyCode == KeyCode.ESCAPE && !plainKeyFlags(flags);
-            if (_escape)
-                return;
-            if (!keys.keyCode)
-                keys = Accelerator(keyCode, plainKeyFlags(flags));
-            else
-                keys = Accelerator(keys.keyCode, keys.keyFlags, keyCode, plainKeyFlags(flags));
-        } else if (action == KeyAction.KeyUp && keyCode == _down) {
-            _down = 0;
-            if (_escape)
-                _cancelled = true;
-            else
-                _done = !twoSteps || keys.hasSecondStep;
+            _held ~= keyCode;
+            press(keyCode, flags);
+        } else if (action == KeyAction.KeyUp) {
+            immutable ptrdiff_t index = _held.countUntil(keyCode);
+            if (index >= 0)
+                _held = _held.remove(index);
+            else if (_first.keyCode && !_down) // X11 sends only a text for the press of a key with a character
+                press(keyCode, _textSeen && _textShift ? flags | KeyFlag.Shift : flags);
+            _textSeen = false;
+            if (keyCode == _early)
+                _early = 0;
+            if (keyCode == _down)
+                take();
+        }
+    }
+
+    private void press(uint keyCode, uint flags) {
+        _down = keyCode;
+        flags = plainKeyFlags(flags);
+        if (keyCode == KeyCode.ESCAPE && !flags)
+            return;
+        keys = _first.keyCode ? Accelerator(_first.keyCode, _first.keyFlags, keyCode, flags) : Accelerator(keyCode, flags);
+    }
+
+    /// the last pressed key is released
+    private void take() {
+        // Esc alone doesn't change `keys`
+        immutable uint last = keys.hasSecondStep ? keys.secondKeyCode : keys.keyCode;
+        immutable bool escape = _down == KeyCode.ESCAPE && (last != KeyCode.ESCAPE || (_first.keyCode && !keys.hasSecondStep));
+        _down = 0;
+        if (escape) {
+            _cancelled = true;
+        } else if (twoSteps && !_first.keyCode) {
+            _first = keys;
+        } else {
+            _done = true;
         }
     }
 }
@@ -196,6 +315,7 @@ struct ShortcutRecorder {
 /// The actions of the IDE with their shortcuts. Changes are kept here until `apply()`
 class ShortcutModel {
     private ShortcutEntry[] _entries;
+    private uint[] _menuKeys; // they open a menu with Alt
 
     /// the actions, those of a group one after the other
     @property inout(ShortcutEntry)[] entries() inout { return _entries; }
@@ -207,6 +327,22 @@ class ShortcutModel {
                 return true;
         }
         return false;
+    }
+
+    /// Alt with the letter `ch` (upper case) opens a menu
+    void addMenuAccessLetter(dchar ch) {
+        if (uint keyCode = keyCodeOfAccessLetter(ch))
+            _menuKeys ~= keyCode;
+    }
+
+    /// Checks whether `key` can be a shortcut of `entry`; its own ones always can
+    ShortcutCheck check(const ShortcutEntry entry, const Accelerator key) const {
+        import std.algorithm.searching : canFind;
+        if (entry.defaults.canFind!(own => sameShortcut(own, key)))
+            return ShortcutCheck.ok;
+        if (plainKeyFlags(key.keyFlags) == KeyFlag.Alt && _menuKeys.canFind(key.keyCode))
+            return ShortcutCheck.menuKey;
+        return checkShortcut(key, entry.where);
     }
 
     /// Adds an action, once per scope; without a name or text (submenus with other items) it is left out
@@ -369,6 +505,8 @@ ShortcutModel createShortcutModel(MenuItem mainMenu) {
     import std.conv : to;
     auto model = new ShortcutModel();
     addMenu(model, mainMenu, null);
+    foreach (i; 0 .. mainMenu.subitemCount)
+        model.addMenuAccessLetter(mainMenu.subitem(i).getHotkey());
     immutable dstring tabs = UIString.fromId("SHORTCUTS_GROUP_TABS"c).value;
     foreach (i, a; ACTION_WINDOW_SELECT_TABS) {
         model.add(a, tabs, i + 1 < ACTION_WINDOW_SELECT_TABS.length
@@ -528,24 +666,54 @@ unittest {
     enum ctrl = KeyFlag.Control, shift = KeyFlag.Shift, alt = KeyFlag.Alt;
     // the defaults
     assert(ok(KeyCode.F5, 0) && ok(KeyCode.KEY_C, ctrl) && ok(KeyCode.DEL, shift) && ok(KeyCode.LEFT, alt)
-        && ok(KeyCode.TAB, 0) && ok(KeyCode.RETURN, shift) && ok(KeyCode.INS, 0) && ok(KeyCode.SPACE, ctrl));
+        && ok(KeyCode.RETURN, shift) && ok(KeyCode.INS, 0) && ok(KeyCode.SPACE, ctrl));
     // typing and moving
     assert(!ok(KeyCode.KEY_G, 0) && !ok(KeyCode.KEY_G, shift) && !ok(KeyCode.KEY_1, 0) && !ok(KeyCode.SPACE, 0)
         && !ok(KeyCode.KEY_COMMA, shift) && !ok(KeyCode.NUM_5, 0) && !ok(KeyCode.LEFT, 0) && !ok(KeyCode.END, shift)
         && !ok(KeyCode.ESCAPE, 0) && !ok(KeyCode.BACK, 0) && !ok(0x1_0444, shift));
     assert(!ok(KeyCode.DEL, 0) && ok(KeyCode.DEL, 0, ShortcutScope.workspaceExplorer));
     assert(!ok(0, ctrl) && !ok(KeyCode.LCONTROL, ctrl));
-    // the editors' own keys with Ctrl, and Ctrl+Tab; the Workspace Explorer doesn't need them
+    // the editors' own keys with Ctrl, and Ctrl+Tab
+    enum explorer = ShortcutScope.workspaceExplorer;
     foreach (keyCode; [KeyCode.LEFT, KeyCode.UP, KeyCode.HOME, KeyCode.PAGEDOWN, KeyCode.TAB]) {
         assert(!ok(keyCode, ctrl) && !ok(keyCode, ctrl | shift) && ok(keyCode, ctrl | alt));
-        assert(ok(keyCode, ctrl, ShortcutScope.workspaceExplorer));
+        // its tree scrolls with Ctrl and these keys
+        assert(ok(keyCode, ctrl, explorer) == (keyCode == KeyCode.TAB) && ok(keyCode, ctrl | shift, explorer));
     }
+    assert(!ok(KeyCode.TAB, 0) && !ok(KeyCode.TAB, shift));
     assert(!ok(KeyCode.BACK, ctrl) && !ok(KeyCode.DEL, ctrl) && ok(KeyCode.DEL, ctrl | shift));
     // the second key can be any but Esc, which ends the waiting
     bool ok2(uint keyCode) {
         return checkShortcut(Accelerator(KeyCode.KEY_K, ctrl, keyCode, 0), ShortcutScope.window) == ShortcutCheck.ok;
     }
     assert(ok2(KeyCode.KEY_X) && ok2(KeyCode.LEFT) && !ok2(KeyCode.ESCAPE) && !ok2(KeyCode.LSHIFT));
+}
+
+/// X11 characters without a KeyCode as the second key
+unittest {
+    enum ctrl = KeyFlag.Control;
+    ShortcutCheck check(uint second) {
+        return checkShortcut(Accelerator(KeyCode.KEY_K, ctrl, second, 0), ShortcutScope.window);
+    }
+    assert(check(KeyCode.KEY_X) == ShortcutCheck.ok && check(KeyCode.F6) == ShortcutCheck.ok);
+    assert(check(0x106DE) == ShortcutCheck.notAllowed && check(0x10021) == ShortcutCheck.notAllowed);
+}
+
+/// The keys of menus, and an action's own keys
+unittest {
+    auto model = testModel();
+    auto open = model.find(IDEActions.FileOpen);
+    immutable altB = Accelerator(KeyCode.KEY_B, KeyFlag.Alt), altF = Accelerator(KeyCode.KEY_F, KeyFlag.Alt);
+    assert(model.check(open, altB) == ShortcutCheck.ok);
+    model.addMenuAccessLetter('B');
+    model.addMenuAccessLetter('А'); // Cyrillic, on the key of F
+    model.addMenuAccessLetter(0);
+    assert(model.check(open, altB) == ShortcutCheck.menuKey && model.check(open, altF) == ShortcutCheck.menuKey);
+    assert(model.check(open, Accelerator(KeyCode.KEY_B, KeyFlag.Alt | KeyFlag.Shift)) == ShortcutCheck.ok);
+    assert(model.check(open, Accelerator(KeyCode.KEY_B, KeyFlag.Alt, KeyCode.KEY_C, 0)) == ShortcutCheck.menuKey);
+    assert(model.check(open, Accelerator(KeyCode.TAB, 0)) == ShortcutCheck.notAllowed);
+    model.add((new Action(IDEActions.CallTree, "i"d)).addAccelerator(KeyCode.TAB, 0), "Edit"d, "Has Tab"d);
+    assert(model.check(model.find(IDEActions.CallTree), Accelerator(KeyCode.TAB, 0)) == ShortcutCheck.ok);
 }
 
 /// Recording
@@ -577,4 +745,76 @@ unittest {
     r = ShortcutRecorder();
     press(r, KeyCode.ESCAPE, KeyFlag.Alt);
     assert(r.done && !r.cancelled);
+
+    // the key that started it, held: its repeats don't count, its next press does
+    r = ShortcutRecorder(false, KeyCode.RETURN);
+    r.onKey(KeyAction.KeyDown, KeyCode.RETURN, 0);
+    r.onKey(KeyAction.KeyUp, KeyCode.RETURN, 0);
+    assert(!r.done && !r.keys.keyCode);
+    press(r, KeyCode.RETURN, 0);
+    assert(r.done && r.keys == Accelerator(KeyCode.RETURN, 0));
+
+    // two keys held: the later one counts, the release of the other one isn't a second step
+    r = ShortcutRecorder(true);
+    r.onKey(KeyAction.KeyDown, KeyCode.KEY_J, ctrl);
+    r.onKey(KeyAction.KeyDown, KeyCode.KEY_K, ctrl);
+    r.onKey(KeyAction.KeyUp, KeyCode.KEY_K, ctrl);
+    r.onKey(KeyAction.KeyUp, KeyCode.KEY_J, ctrl);
+    assert(!r.done && r.keys == Accelerator(KeyCode.KEY_K, ctrl));
+    // X11: the press of a key with a character comes as a text only
+    r.onKey(KeyAction.Text, 0, 0);
+    r.onKey(KeyAction.KeyUp, KeyCode.KEY_X, 0);
+    assert(r.done && r.keys == Accelerator(KeyCode.KEY_K, ctrl, KeyCode.KEY_X, 0));
+
+    // SDL with NumLock: Ctrl is released first, the release of the digit doesn't come
+    r = ShortcutRecorder();
+    r.onKey(KeyAction.KeyDown, KeyCode.LCONTROL, ctrl);
+    r.onKey(KeyAction.KeyDown, KeyCode.NUM_5, ctrl);
+    r.onKey(KeyAction.KeyUp, KeyCode.LCONTROL, 0);
+    assert(r.done && r.keys == Accelerator(KeyCode.NUM_5, ctrl));
+    // a release that never comes: Esc still cancels
+    r = ShortcutRecorder();
+    r.onKey(KeyAction.KeyDown, KeyCode.F5, 0);
+    press(r, KeyCode.ESCAPE, 0);
+    assert(r.cancelled);
+
+    // other backends send the release of the digit: it isn't the second key, nor are its repeats
+    r = ShortcutRecorder(true);
+    r.onKey(KeyAction.KeyDown, KeyCode.LCONTROL, ctrl);
+    r.onKey(KeyAction.KeyDown, KeyCode.NUM_5, ctrl);
+    r.onKey(KeyAction.KeyUp, KeyCode.LCONTROL, 0);
+    r.onKey(KeyAction.KeyDown, KeyCode.NUM_5, 0);
+    r.onKey(KeyAction.KeyUp, KeyCode.NUM_5, 0);
+    assert(!r.done && r.keys == Accelerator(KeyCode.NUM_5, ctrl));
+    // the decimal key, without a release; the digit can be the second key, too
+    r.onKey(KeyAction.KeyDown, KeyCode.LCONTROL, ctrl);
+    r.onKey(KeyAction.KeyDown, KeyCode.DECIMAL, ctrl);
+    r.onKey(KeyAction.KeyUp, KeyCode.LCONTROL, 0);
+    assert(r.done && r.keys == Accelerator(KeyCode.NUM_5, ctrl, KeyCode.DECIMAL, ctrl));
+    r = ShortcutRecorder(true);
+    foreach (i; 0 .. 2) {
+        assert(!r.done);
+        r.onKey(KeyAction.KeyDown, KeyCode.LCONTROL, ctrl);
+        r.onKey(KeyAction.KeyDown, KeyCode.NUM_5, ctrl);
+        r.onKey(KeyAction.KeyUp, KeyCode.LCONTROL, 0);
+    }
+    assert(r.done && r.keys == Accelerator(KeyCode.NUM_5, ctrl, KeyCode.NUM_5, ctrl));
+
+    // X11: Shift is released before the key with a character
+    r = ShortcutRecorder(true);
+    press(r, KeyCode.KEY_K, ctrl);
+    r.onKey(KeyAction.KeyDown, KeyCode.LSHIFT, KeyFlag.Shift);
+    r.onKey(KeyAction.Text, 0, KeyFlag.Shift);
+    r.onKey(KeyAction.KeyUp, KeyCode.LSHIFT, 0);
+    r.onKey(KeyAction.Text, 0, 0); // repeat
+    r.onKey(KeyAction.KeyUp, KeyCode.KEY_X, 0);
+    assert(r.done && r.keys == Accelerator(KeyCode.KEY_K, ctrl, KeyCode.KEY_X, KeyFlag.Shift));
+
+    // another key while Esc is held: the dialog must not get the release of Esc
+    r = ShortcutRecorder();
+    r.onKey(KeyAction.KeyDown, KeyCode.ESCAPE, 0);
+    press(r, KeyCode.F6, 0);
+    assert(!r.done && !r.cancelled);
+    r.onKey(KeyAction.KeyUp, KeyCode.ESCAPE, 0);
+    assert(r.done && !r.cancelled && r.keys == Accelerator(KeyCode.F6, 0));
 }
