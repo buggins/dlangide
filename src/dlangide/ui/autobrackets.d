@@ -7,6 +7,7 @@ module dlangide.ui.autobrackets;
 import dlangui.core.editable;
 import dlangui.core.xmlsyntax : XMLSyntaxSupport;
 import dlangide.tools.d.dietsyntax : DietSyntaxSupport;
+import dlangide.tools.sdlsyntax : SdlSyntaxSupport;
 import dlangide.tools.d.dsyntax : SimpleDSyntaxSupport;
 
 /// the closing bracket for `(`, `[` and `{`, or 0
@@ -107,6 +108,8 @@ bool isCodeBracket(EditableContent content, TextPosition p, dchar bracket, Synta
         if (bracket == '[' && (before.endsWith("<!"d) || before.endsWith("<![CDATA"d)))
             return false;
     }
+    if (auto sdl = cast(SdlSyntaxSupport)syntax)
+        sdl.textIsCut = true;
     // the text up to the bracket is enough: what follows doesn't change what it is
     dstring[] lines = content.lines[0 .. p.line].dup;
     lines ~= content.line(p.line)[0 .. p.pos] ~ bracket;
@@ -142,6 +145,20 @@ unittest {
     assert(!opens("<a><!"d));
     assert(!opens("<a><![CDATA"d));
     assert(opens("<!DOCTYPE a "d));
+}
+
+/// raw strings with more than one line in dub.sdl
+unittest {
+    auto content = new EditableContent(true);
+    scope (exit)
+        destroy(content);
+    bool opens(dstring text) {
+        content.text = text;
+        return isCodeBracket(content, content.lineEnd(1), '{', new SdlSyntaxSupport());
+    }
+    assert(!opens("a `b\nforeach (c; d) \n`"d));
+    assert(!opens("a `b\nforeach (c; d) "d));
+    assert(opens("a `b`\nconfiguration \"c\" \n"d));
 }
 
 /// puts brackets around the text of `range`; `inner` is its place then

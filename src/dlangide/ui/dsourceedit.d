@@ -11,6 +11,8 @@ import dlangui.widgets.popup;
 import dlangui.widgets.controls;
 import dlangui.widgets.scroll;
 import dlangui.core.xmlsyntax : XMLSyntaxSupport;
+import dlangide.tools.inisyntax : IniSyntaxSupport;
+import dlangide.tools.sdlsyntax : SdlSyntaxSupport;
 import dlangui.dml.dmlhighlight;
 
 import ddc.lexer.textsource;
@@ -293,6 +295,32 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         }
     }
 
+    /// SDLang: dub.sdl
+    @property bool isSDLFile() {
+        return filename.endsWith(".sdl") || filename.endsWith(".SDL");
+    }
+
+    @property bool isIniFile() {
+        return isIniFileName(filename);
+    }
+
+    /// INI, and files of other names with the same syntax
+    static bool isIniFileName(string filename) {
+        import std.path : baseName, extension;
+        import std.uni : toLower;
+        switch (filename.baseName) {
+            case ".editorconfig", ".gitconfig", ".gitmodules":
+                return true;
+            default:
+                return filename.extension.toLower == ".ini";
+        }
+    }
+
+    unittest {
+        assert(isIniFileName("res/i18n/en.ini") && isIniFileName("A.INI") && isIniFileName("/a/.editorconfig"));
+        assert(!isIniFileName("ini") && !isIniFileName("a.ini.d") && !isIniFileName("a.editorconfig") && !isIniFileName(null));
+    }
+
     unittest {
         assert(hasXMLExtension("res/theme.xml") && hasXMLExtension("ICON.SVG") && hasXMLExtension("a.b.visualdproj"));
         assert(!hasXMLExtension("xml") && !hasXMLExtension("a.xml.d") && !hasXMLExtension(null));
@@ -360,6 +388,10 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             return new DietSyntaxSupport(filename);
         if (isXMLFile)
             return new XMLSyntaxSupport();
+        if (isSDLFile)
+            return new SdlSyntaxSupport();
+        if (isIniFile)
+            return new IniSyntaxSupport();
         return null;
     }
 
