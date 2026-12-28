@@ -152,6 +152,7 @@ src/dlangide/
   workspace/             workspace/project model, DUB project parsing, settings files
   builders/              DUB build runner, external process wrapper
   tools/                 editor tools: DCD interface, D syntax support, dmd trace parser, (disabled) libdparse parser
+  mcp/                   MCP server for AI agents (#807)
 src/ddebug/              debugger abstraction + GDB/MI implementation (independent of dlangide.*, uses dlangui logger)
 src/ddc/lexer/           old hand-written D tokenizer/lexer (used by syntax highlighting / smart indent)
 views/
@@ -164,6 +165,7 @@ windows/                 dlangide.ico + dlangide.res (exe icon, sourceFiles-wind
                          `dub run --single windows/makeicon.d`; package.ps1 + dlangide.iss: CI packaging (zip, Inno Setup installer)
 workspaces/              sample workspaces: sample1 (2 projects), tetris; rdmd test files
 tools/disowntty/         helper used to run debuggee in an external terminal (GDB on posix)
+tools/mcptest.py         starts the IDE with `--mcp` and checks every line on its stdout (CI: Linux, Windows)
 libs/windows/x86_64/     mago-mi.exe + MagoRemote.exe (Windows debugger, 64-bit build; README with sources)
 libs/windows/x86/        mago-mi.exe + MagoRemote.exe (32-bit build)
 lib/win32/               old FreeImage.dll / SDL2.dll (legacy)
@@ -303,6 +305,24 @@ It runs in the internal terminal on posix, or in an external terminal (`terminal
   - D values are shown as lldb sees them (`{length = 5, ptr = ...}` for strings): lldb has no D formatters.
 - Running lldb-mi on Ubuntu (LLDB 18): unset `DEBUGINFOD_URLS` (lldb hangs at `run` while it is set) and set `LLDB_DEBUGSERVER_PATH=/usr/lib/llvm-18/bin/lldb-server`. A wrapper script as the debugger executable can do both; keep `lldb-mi` in its name, so it is recognized.
 - The frame always creates a `GDBInterface` (in `frame.d`). There is no Windows-native debugger. Old `USE_WIN_DEBUG` code is commented out.
+
+### MCP server (`src/dlangide/mcp/`, #807)
+
+`dlangide --mcp [workspace]` (`commandline.d`): an AI agent starts the IDE and talks to it over stdin and stdout; the
+window opens as usual. Not in the console version.
+
+- `stdio.d`: `takeStdio()` runs first in `UIAppMain`: it keeps the real stdin and stdout for the server and gives the
+  program and its child processes an empty stdin and stderr as stdout (Windows: `NUL`). So a stray `writeln` can't break
+  the protocol. `McpStdio`: a reader and a writer thread; a client that is gone is a write error, not a `SIGPIPE` (a handler:
+  child processes would inherit `SIG_IGN`). `leaveClientsStderr()`: the IDE can outlive the client, whose stderr pipe would then make
+  each log line throw. `surviveTermination()`: while it stays open for unsaved changes, the client's SIGTERM is ignored.
+- `server.d`: the protocol without threads or IDE: 2026-07-28 (no handshake, version in each request's `_meta`) and
+  2025-11-25/2025-06-18 (`initialize`). A tool gets an `McpCall` and answers it with `succeed` or `fail`, at once or
+  later; nothing is sent for a cancelled call.
+- `session.d`: messages are handled in the UI thread; the tools are added here. The IDE side is `McpHost` (`IDEFrame`).
+- `tools.d`: results and output schemas. `Workspace.projects` contains the DUB packages too (`isDependency`).
+- When the client closes the connection, the IDE closes, but stays open with unsaved changes. It waits for an open modal dialog.
+- Test: `tools/mcptest.py bin/dlangide` (own home directory; on Linux without a display with `xvfb-run -a`).
 
 ### D language tooling (`src/dlangide/tools/`)
 

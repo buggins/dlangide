@@ -467,6 +467,7 @@ class Project : WorkspaceItem {
     protected bool _isSubproject;
     protected bool _isEmbeddedSubproject;
     protected dstring _baseProjectName;
+    protected string _baseProjectFile;
     protected string _dependencyVersion;
 
     protected string[] _sourcePaths;
@@ -529,6 +530,7 @@ class Project : WorkspaceItem {
             _isDependency = p._isDependency;
             _isPathDependency = p._isPathDependency;
             _baseProjectName = p._originalName;
+            _baseProjectFile = p.packageFile;
             _dependencyVersion = p._dependencyVersion;
         } else {
             _isSubproject = false;
@@ -555,6 +557,11 @@ class Project : WorkspaceItem {
     }
 
     @property bool isDependency() { return _isDependency; }
+    /// a DUB subpackage
+    @property bool isSubproject() { return _isSubproject; }
+    /// the project file on disk; `filename` of a subpackage defined in the file of its main package is made up
+    /// (`dub.json@sub`)
+    @property string packageFile() { return _isEmbeddedSubproject ? _baseProjectFile : _filename; }
     /// the name without a dependency's version (`foo`, `base:sub` for `foo-1.2.3`, `base:sub-1.2.3`): the same after
     /// `dub upgrade` changed the version, and the same as a workspace project's name can be; a workspace project's
     /// name (#700)

@@ -56,6 +56,8 @@ import std.algorithm : equal, endsWith;
 import std.array : empty;
 import std.string : split;
 import std.path;
+import dlangide.mcp.session;
+import dlangide.mcp.stdio : McpStreams, surviveTermination;
 
 // TODO: get version from GIT commit
 //version is now stored in file views/VERSION
@@ -91,7 +93,8 @@ class BackgroundOperationWatcherTest : BackgroundOperationWatcher {
 }
 
 /// DIDE app frame
-class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeListener, BookmarkListChangeListener {
+class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeListener, BookmarkListChangeListener,
+        McpHost {
 
     private ToolBarComboBox _projectConfigurationCombo;
     
@@ -322,6 +325,11 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             if (tryStartRestart())
                 return true;
             _restartTimer = 0;
+            return false;
+        }
+        if (timerId == _mcpCloseTimer) {
+            _mcpCloseTimer = 0;
+            onMcpClientGone();
             return false;
         }
         if (timerId == _autoBuildTimer) {
@@ -4163,6 +4171,29 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             state.setInteger(DOCK_RIGHT_PERCENT, right);
     }
 
+    private McpSession _mcpSession;
+    private ulong _mcpCloseTimer;
+    /// serves an AI agent on the program's stdin and stdout (#807)
+    void startMcpServer(McpStreams streams) {
+        _mcpSession = new McpSession(streams, this, window, to!string(DLANGIDE_VERSION));
+        _mcpSession.start();
+        _logPanel.logLine(trMsg("MSG_MCP_STARTED"));
+    }
+
+    @property Workspace mcpWorkspace() { return currentWorkspace; }
+
+    /// the agent is gone: the IDE it started closes, but not with unsaved changes
+    void onMcpClientGone() {
+        if (window.hasModalWindowsAbove()) { // first the user closes the dialog, e.g. Preferences
+            surviveTermination();
+            _mcpCloseTimer = setTimer(500);
+        } else if (hasUnsavedEdits()) {
+            surviveTermination();
+            _logPanel.logLine(trMsg("MSG_MCP_CLOSED_UNSAVED"));
+        } else if (onCanClose())
+            window.close();
+    }
+
     /// return false to prevent closing
     bool onCanClose() {
         askForUnsavedEdits(delegate() {
@@ -4180,6 +4211,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         window.saveWindowState(_settings.uiState);
         _settings.save();
         Log.i("onWindowClose()");
+        if (_mcpSession)
+            _mcpSession.stop();
         stopExecution();
         cancelAutoBuild();
         if (_autoBuilder)

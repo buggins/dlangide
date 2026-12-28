@@ -69,13 +69,26 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y zlib1g-dev libx11-dev libgl-dev
+          sudo apt-get install -y zlib1g-dev libx11-dev libgl-dev xvfb libsdl2-2.0-0 libfreetype6
 
       - name: Unit tests
         run: dub test
 
       - name: Build (default configuration)
         run: dub build
+
+      # starts the IDE as an AI agent does and checks what it writes to stdout (#807)
+      - name: MCP server test (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python3 tools/mcptest.py bin/dlangide
+
+      # built without OpenGL: these machines have only OpenGL 1.1, where dlangui 0.32.0 crashes instead of using
+      # software rendering
+      - name: MCP server test (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          dub build -c minimal
+          python tools/mcptest.py bin/dlangide.exe
 
       - name: Build (console configuration)
         run: dub build -c console
