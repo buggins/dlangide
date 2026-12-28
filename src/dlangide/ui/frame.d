@@ -60,6 +60,7 @@ import std.path;
 import dlangide.mcp.buildoptions : BuildChoice, BuildOptions, CompilerInfo, resolve;
 import dlangide.mcp.server : emptyJsonObject, McpCall;
 import dlangide.mcp.session;
+import dlangide.ui.mcpstatus : McpStatusPanel;
 import dlangide.mcp.stdio : McpStreams, surviveTermination;
 import dlangide.mcp.tools : buildResult, endOfLog, testResult;
 import std.json : JSONValue;
@@ -4319,11 +4320,20 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     private McpSession _mcpSession;
+    private McpStatusPanel _mcpStatus;
+
+    void mcpStateChanged(string client, string tool, bool busy) {
+        if (_mcpStatus)
+            _mcpStatus.setState(client, tool, busy);
+    }
+
     private ulong _mcpCloseTimer;
     /// serves an AI agent on the program's stdin and stdout (#807)
     void startMcpServer(McpStreams streams) {
         _mcpSession = new McpSession(streams, this, window, to!string(DLANGIDE_VERSION));
         _mcpSession.start();
+        _mcpStatus = new McpStatusPanel();
+        _statusLine.insertChild(_mcpStatus, _statusLine.childCount - 1); // before the caret's position
         _logPanel.logLine(trMsg("MSG_MCP_STARTED"));
     }
 
@@ -4606,6 +4616,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     private bool _mcpWaitsForEnd;
     /// the agent is gone: the IDE it started closes, but not with unsaved changes, and not while a program or task runs
     void onMcpClientGone() {
+        _mcpStatus.visibility = Visibility.Gone;
         // also between the two sessions of Debug > Restart, and with a command that waits for the automatic build
         immutable bool running = isExecutionActive || _currentBackgroundOperation || _restartAfter || _restartProject
             || _afterAutoBuild;

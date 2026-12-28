@@ -340,6 +340,8 @@ window opens as usual. Not in the console version.
   editors' text, and only files under the projects' folders and import paths. A symbol is given by file, line and name
   (`tools/d/symbollookup.d`): agents count columns badly. Links are followed before the folder check (`tools/realpath.d`).
   `readChangedFiles` in `DCDInterface`: DCD itself doesn't notice changes of modules that are imported only indirectly.
+- `ui/mcpstatus.d`: the icon in the status line (#843), green while a call runs and for half a second after it. The tooltip has the
+  client's name (`McpServer.onChange`) and the last tool.
 - When the client closes the connection, the IDE closes, but stays open with unsaved changes. It waits for an open modal
   dialog, a running program or debug session, and a background operation such as a build.
 - Test: `tools/mcptest.py bin/dlangide` (own home directory; on Linux without a display with `xvfb-run -a`).

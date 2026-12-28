@@ -136,6 +136,38 @@ final class McpServer {
     private McpCall[] _calls;
     /// `initialize` was answered: requests without a protocol version are fine
     private bool _initialized;
+    private string _clientName;
+    private string _lastTool;
+    /// the client gave its name, or a call began or ended
+    void delegate() onChange;
+
+    /// as the client gives it, null if it doesn't: for the user
+    @property string clientName() const { return _clientName; }
+    /// the tool called last, null if there was none
+    @property string lastTool() const { return _lastTool; }
+    /// true while a call isn't answered
+    @property bool busy() const { return _calls.length > 0; }
+
+    private void changed() {
+        if (onChange)
+            onChange();
+    }
+
+    private void readClientInfo(const(JSONValue)* info) {
+        if (!info || info.type != JSONType.object)
+            return;
+        foreach (key; ["title", "name"]) {
+            if (const(JSONValue)* name = key in *info) {
+                if (name.type == JSONType.string && name.str.length) {
+                    if (_clientName != name.str) {
+                        _clientName = name.str;
+                        changed();
+                    }
+                    return;
+                }
+            }
+        }
+    }
 
     /// `send` gets each message, one line without the line end
     this(string name, string version_, string instructions, void delegate(string line) send) {
@@ -200,6 +232,7 @@ final class McpServer {
         _calls = null;
         foreach (call; calls)
             call.cancel();
+        changed();
     }
 
     private void handleNotification(string method, JSONValue params) {
@@ -247,6 +280,8 @@ final class McpServer {
                     ~ " in _meta, and the connection wasn't started with initialize");
             return;
         }
+        if (modern)
+            readClientInfo("io.modelcontextprotocol/clientInfo" in *meta);
         if (method == "server/discover" && modern) {
             JSONValue result = ["supportedVersions": JSONValue(MCP_VERSIONS ~ MCP_HANDSHAKE_VERSIONS),
                 "capabilities": capabilitiesJson(), "instructions": JSONValue(_instructions)];
@@ -273,6 +308,7 @@ final class McpServer {
         // a client that doesn't know the version offered instead disconnects
         string protocol = MCP_HANDSHAKE_VERSIONS.canFind(requested.str) ? requested.str : MCP_HANDSHAKE_VERSIONS[0];
         _initialized = true;
+        readClientInfo("clientInfo" in params);
         sendResult(id, false, JSONValue(["protocolVersion": JSONValue(protocol), "capabilities": capabilitiesJson(),
             "serverInfo": serverInfoJson(), "instructions": JSONValue(_instructions)]));
     }
@@ -317,6 +353,8 @@ final class McpServer {
                         progressToken = *token;
             McpCall call = new McpCall(this, id, modern, arguments, progressToken);
             _calls ~= call;
+            _lastTool = tool.name;
+            changed();
             try {
                 tool.run(call);
             } catch (Exception e) { // the agent gets the message, the connection goes on
@@ -331,6 +369,7 @@ final class McpServer {
         import std.algorithm : filter;
         import std.array : array;
         _calls = _calls.filter!(c => c !is call).array;
+        changed();
     }
 
     private JSONValue capabilitiesJson() {
@@ -421,6 +460,17 @@ unittest {
     assert(r["result"]["resultType"].str == "complete");
     assert(r["result"]["ttlMs"].integer > 0 && r["result"]["cacheScope"].str == "public");
     assert(r["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"].str == "Test");
+
+    assert(client.server.clientName is null && client.server.lastTool is null);
+    int changes;
+    client.server.onChange = () { changes++; };
+    client.ask(`{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "later", "_meta": {`
+        ~ `"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {},`
+        ~ ` "io.modelcontextprotocol/clientInfo": {"name": "n", "title": "An agent", "version": "1"}}}}`);
+    assert(client.server.clientName == "An agent" && client.server.lastTool == "later" && client.server.busy && changes == 2);
+    client.lastCall.succeed(emptyJsonObject());
+    assert(!client.server.busy && changes == 3);
+    client.server.onChange = null;
 
     r = client.askModern("tools/list");
     assert(r["result"]["tools"].array.length == 3);

@@ -263,6 +263,9 @@ Other programs have a configuration file, often in this form:
 | `find_type` | types by name, also in libraries |
 | `file_outline` | the declarations of a file |
 
+An icon in the status line shows that an agent can use the IDE. It is green while the agent does something; its tooltip has the
+agent's name.
+
 No tool edits files. `build` and `run_tests` save all files that are open in the IDE first, unless one was changed on disk too, and
 run the commands in the project's `dub.json`. `set_build_options` changes the selection in the menu and the toolbar.
 The other tools change nothing. The IDE closes when the agent does, but stays open with
