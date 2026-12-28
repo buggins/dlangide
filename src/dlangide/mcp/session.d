@@ -6,11 +6,16 @@ import dlangide.mcp.stdio;
 import dlangide.mcp.tools;
 import dlangide.workspace.workspace;
 import dlangui.core.events : CustomEventTarget;
+import std.json;
 
 /// what the server needs from the IDE; called in the UI thread
 interface McpHost {
     /// the open workspace, null if there is none
     @property Workspace mcpWorkspace();
+    /// builds a project (null: the startup project) and answers the call when the build has ended
+    void mcpBuild(McpCall call, string projectName, bool rebuild);
+    /// the result of the last build
+    JSONValue mcpLastBuild();
     /// the client closed the connection
     void onMcpClientGone();
 }
@@ -71,5 +76,48 @@ final class McpSession {
         };
         info.run = (McpCall call) { call.succeed(workspaceInfo(_host.mcpWorkspace)); };
         _server.addTool(info);
+
+        McpTool build = {
+            name: "build",
+            title: "Build",
+            description: "Builds a project of the workspace with DUB in DlangIDE, with the configuration and build type selected"
+                ~ " there, and returns the errors, warnings and deprecations with their places in the files. Unsaved changes of the"
+                ~ " user are saved first. Runs the commands in the project's dub.json, if any.",
+            inputSchema: BUILD_INPUT_SCHEMA,
+            outputSchema: BUILD_SCHEMA
+        };
+        build.run = &runBuild;
+        _server.addTool(build);
+
+        McpTool errors = {
+            name: "get_errors",
+            title: "Errors of the last build",
+            description: "The errors, warnings and deprecations of the last build in DlangIDE, also of one the user started, without"
+                ~ " building. The lines follow changes saved in DlangIDE since then.",
+            outputSchema: LAST_BUILD_SCHEMA,
+            readOnly: true
+        };
+        errors.run = (McpCall call) { call.succeed(_host.mcpLastBuild()); };
+        _server.addTool(errors);
+    }
+
+    private void runBuild(McpCall call) {
+        string project;
+        bool rebuild;
+        if (JSONValue* p = "project" in call.arguments) {
+            if (p.type != JSONType.string) {
+                call.fail("project must be a string: the name of a project");
+                return;
+            }
+            project = p.str;
+        }
+        if (JSONValue* r = "rebuild" in call.arguments) {
+            if (r.type != JSONType.true_ && r.type != JSONType.false_) {
+                call.fail("rebuild must be true or false");
+                return;
+            }
+            rebuild = r.type == JSONType.true_;
+        }
+        _host.mcpBuild(call, project, rebuild);
     }
 }

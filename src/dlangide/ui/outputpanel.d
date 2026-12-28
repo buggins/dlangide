@@ -257,6 +257,11 @@ class OutputPanel : DockWindow {
         return _logWidget ? _logWidget.collectIssues(targets) : null;
     }
 
+    /// the text of the compiler log
+    @property dstring compilerLogText() {
+        return _logWidget ? _logWidget.text : null;
+    }
+
     void setLogWidgetBaseDirectory(string baseDir) {
         _logWidget.baseDirectory = baseDir;
     }

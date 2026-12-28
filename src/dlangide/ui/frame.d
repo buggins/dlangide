@@ -56,8 +56,11 @@ import std.algorithm : equal, endsWith;
 import std.array : empty;
 import std.string : split;
 import std.path;
+import dlangide.mcp.server : emptyJsonObject, McpCall;
 import dlangide.mcp.session;
 import dlangide.mcp.stdio : McpStreams, surviveTermination;
+import dlangide.mcp.tools : buildResult, endOfLog;
+import std.json : JSONValue;
 
 // TODO: get version from GIT commit
 //version is now stored in file views/VERSION
@@ -332,6 +335,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             onMcpClientGone();
             return false;
         }
+        if (timerId == _mcpBuildTimer) {
+            if (updateMcpBuilds())
+                return true;
+            _mcpBuildTimer = 0;
+            return false;
+        }
         if (timerId == _autoBuildTimer) {
             if (autoBuildWaits())
                 return true;
@@ -494,6 +503,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     void runWithRdmd(string filename) {
+        if (!savedBeforeBuild(delegate() { runWithRdmd(filename); }))
+            return;
         if (_autoBuilder) {
             if (!_afterAutoBuild) {
                 _afterAutoBuild = delegate() { runWithRdmd(filename); };
@@ -3546,6 +3557,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         updateClosedFilesMenu();
         updateBreakpointsPanel();
         setBuildIssues(null); // (#27)
+        _lastBuiltProject = null;
         requestActionsUpdate();
         // Open main file for project
         if (ws && ws.startupProject && ws.startupProject.mainSourceFile 
@@ -3612,6 +3624,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         }
         if (_afterAutoBuild)
             return; // another command waits already (its actions are disabled meanwhile)
+        if ((buildOp == BuildOperation.Build || buildOp == BuildOperation.Rebuild || buildOp == BuildOperation.Run)
+                && !savedBeforeBuild(delegate() { buildProject(buildOp, project, listener); }))
+            return;
         _logPanel.activateLogTab();
         if (_autoBuilder) {
             // after the automatic build (#784): two builds at once would write the same files
@@ -3625,6 +3640,39 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         startBuild(buildOp, project, listener, false);
     }
 
+    /// `IDESettings.saveBeforeBuild`: saves all files; false if one couldn't be saved. If it was changed on disk too, its
+    /// editor asks what to do, and `afterQuestion` runs after Overwrite and Reload
+    private bool savedBeforeBuild(void delegate() afterQuestion) {
+        if (!_settings.saveBeforeBuild && !_mcpSession)
+            return true;
+        string failed = saveAllForBuild(delegate() {
+            if (buildActionsEnabled) // the question can be answered while another task runs: two would write the same files
+                afterQuestion();
+        });
+        if (!failed)
+            return true;
+        _logPanel.logLine(trMsg("MSG_BUILD_NOT_SAVED", "file", failed));
+        return false;
+    }
+
+    /// saves the modified files up to the first one that can't be saved; returns its name, null if all are saved
+    private string saveAllForBuild(void delegate() afterQuestion) {
+        foreach (ed; allOpenedEditors())
+            // with external changes ignored in Preferences saveDocument() would overwrite them
+            if (ed.content.modified && ((_settings.externalChangeMode == ExternalChangeMode.ignore && ed.changedOnDisk())
+                    || !saveDocument(ed, afterQuestion)))
+                return ed.filename;
+        return null;
+    }
+
+    /// ditto, without questions and message boxes: for a build of an AI agent
+    private string saveAllForAgent() {
+        foreach (ed; allOpenedEditors())
+            if (ed.content.modified && !ed.saveQuietly())
+                return ed.filename;
+        return null;
+    }
+
     /// true if the project's executable exists and can't be written: it runs (Windows)
     private static bool executableInUse(Project project) {
         import std.file : exists, isFile;
@@ -3633,8 +3681,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     /// `automatic`: a build in the background (#784): it leaves the tabs, the focus and the last build's messages alone
-    /// until its own are known
-    private void startBuild(BuildOperation buildOp, Project project, BuildResultListener listener, bool automatic) {
+    /// until its own are known. `ended` is called with dub's exit code when the build is over, int.min if it was cancelled
+    /// or dub didn't start. Returns false if the build isn't started
+    private bool startBuild(BuildOperation buildOp, Project project, BuildResultListener listener, bool automatic,
+            void delegate(int exitCode) ended = null) {
         if (!listener) {
             if (buildOp == BuildOperation.Upgrade || buildOp == BuildOperation.Build || buildOp == BuildOperation.Rebuild) {
                 listener = delegate(int result) {
@@ -3657,11 +3707,11 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 && executableInUse(project)) {
             if (automatic) { // locked since autoBuildWaits() looked: try again
                 _autoBuildTimer = setTimer(AUTO_BUILD_DELAY);
-                return;
+                return false;
             }
             _logPanel.clear();
             _logPanel.logLine(trMsg("MSG_EXECUTABLE_IN_USE"));
-            return;
+            return false;
         }
         string baseDirectory = project.dir;
         Log.d("build: base directory is ", baseDirectory);
@@ -3690,14 +3740,18 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 _wsPanel.replaceFileMarks(FileMark.Error | FileMark.Warning, null);
                 setBuildIssues(null); // the Errors tab and the editors' marks (#27)
             }
+            Workspace workspace = currentWorkspace;
             _buildChanges.start();
             foreach (ed; allOpenedEditors())
                 rememberTextForBuild(ed);
             if (buildOp != BuildOperation.Clean) {
                 BuildResultListener resultListener = listener;
                 listener = delegate(int result) {
-                    updateBuildIssues(result, previous, started, !automatic);
-                    _buildIssueSettings = buildSettings();
+                    if (currentWorkspace is workspace) { // a folder dropped on the window can open another one
+                        updateBuildIssues(result, previous, started, !automatic);
+                        _lastBuiltProject = project.name8;
+                        _buildIssueSettings = buildSettings();
+                    }
                     if (resultListener)
                         resultListener(result);
                 };
@@ -3720,10 +3774,17 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 issuesListener(result);
             };
             immutable bool succeeded = _buildSucceeded;
-            Workspace workspace = currentWorkspace;
+            immutable string lastProject = _lastBuiltProject;
+            if (!automatic)
+                _lastBuiltProject = null;
             restoreIssues = delegate() {
-                if (!resultShown && !automatic && shown.length && currentWorkspace is workspace)
-                    showBuildIssues(null, shown, succeeded);
+                if (!resultShown && !automatic && currentWorkspace is workspace) {
+                    if (shown.length)
+                        showBuildIssues(null, shown, succeeded);
+                    else
+                        _buildSucceeded = succeeded;
+                    _lastBuiltProject = lastProject;
+                }
             };
         }
 
@@ -3736,6 +3797,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             if (restoreIssues)
                 restoreIssues();
             _buildChanges.stop();
+            if (ended)
+                ended(op.exitCode);
         };
         if (automatic) {
             // not the frame's background operation: that disables many actions while it runs, also Find
@@ -3744,7 +3807,11 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             _autoBuilderTimer = setTimer(op.updateInterval);
         } else
             setBackgroundOperation(op);
+        return true;
     }
+
+    /// the project `_buildIssues` and `_buildSucceeded` are of; null: there was no build yet, or one runs
+    private string _lastBuiltProject;
 
     /// Automatic build (#784, `IDESettings.autoBuild`): saved files start `_autoBuildTimer`, again with each save; when
     /// it fires, the startup project is built, or it goes on while something is in the way (`autoBuildWaits`)
@@ -4182,10 +4249,141 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     @property Workspace mcpWorkspace() { return currentWorkspace; }
 
-    /// the agent is gone: the IDE it started closes, but not with unsaved changes
+    /// a build requested by the agent
+    private static struct McpBuild {
+        McpCall call;
+        string projectName;
+        bool rebuild;
+    }
+    /// in their order; `_mcpBuilder` builds the first one if it isn't null
+    private McpBuild[] _mcpBuilds;
+    private BackgroundOperationWatcher _mcpBuilder;
+    private ulong _mcpBuildTimer;
+    private string _mcpProgress;
+
+    void mcpBuild(McpCall call, string projectName, bool rebuild) {
+        call.onCancel = delegate() {
+            if (_mcpBuilder && _mcpBuilds[0].call is call)
+                _mcpBuilder.cancel();
+        };
+        _mcpBuilds ~= McpBuild(call, projectName, rebuild);
+        if (!_mcpBuildTimer)
+            _mcpBuildTimer = setTimer(200);
+    }
+
+    /// starts the next build when nothing else runs; returns false if there are no more
+    private bool updateMcpBuilds() {
+        import std.algorithm : canFind;
+        if (_mcpBuilder) {
+            string text = lastLogLine();
+            if (text != _mcpProgress) {
+                _mcpProgress = text;
+                _mcpBuilds[0].call.progress(text);
+            }
+            return true;
+        }
+        while (_mcpBuilds.length && _mcpBuilds[0].call.done) // cancelled
+            _mcpBuilds = _mcpBuilds[1 .. $];
+        if (!_mcpBuilds.length)
+            return false;
+        McpBuild build = _mcpBuilds[0];
+        // a dialog can ask about unsaved changes, which the build would save
+        immutable bool dialog = window.hasModalWindowsAbove();
+        if (dialog || _autoBuilder || _currentBackgroundOperation || _afterAutoBuild || _restartAfter || _restartProject) {
+            string text = dialog ? "Waiting: a dialog is open in DlangIDE" : "Waiting for another task in DlangIDE";
+            if (text != _mcpProgress) {
+                _mcpProgress = text;
+                build.call.progress(text);
+            }
+            return true;
+        }
+        if (string error = startMcpBuild(build)) {
+            _mcpBuilds = _mcpBuilds[1 .. $];
+            build.call.fail(error);
+        }
+        return true;
+    }
+
+    /// returns why it can't be started
+    private string startMcpBuild(McpBuild build) {
+        if (!currentWorkspace)
+            return "No workspace is open in DlangIDE";
+        if (_debugHandler)
+            return "Not built: a program is being debugged in DlangIDE. The user has to end the debug session first.";
+        Project project = build.projectName.length ? null : currentWorkspace.startupProject;
+        string names;
+        foreach (p; currentWorkspace.projects) {
+            if (p.isDependency)
+                continue;
+            names ~= (names.length ? ", " : "") ~ p.name8;
+            if (build.projectName.length && p.name8 == build.projectName)
+                project = p;
+        }
+        if (!project)
+            return (build.projectName.length ? "There is no project " ~ build.projectName : "There is no startup project")
+                ~ " in the workspace. Projects: " ~ names;
+        if (string file = saveAllForAgent()) {
+            _logPanel.logLine(trMsg("MSG_BUILD_NOT_SAVED", "file", file));
+            return "Not built: " ~ file ~ " has unsaved changes in DlangIDE that couldn't be saved. If the file was changed on"
+                ~ " disk as well, the user has to choose a version in DlangIDE.";
+        }
+        if (project is currentWorkspace.startupProject)
+            dropAutoBuildRequest(); // this build has the saved changes
+        _logPanel.activateLogTab();
+        Workspace workspace = currentWorkspace;
+        bool started = startBuild(build.rebuild ? BuildOperation.Rebuild : BuildOperation.Build, project,
+            delegate(int result) {
+                if (!result)
+                    refreshProject(project); // as after the user's builds; a failed one doesn't move the user's caret
+            }, false, delegate(int exitCode) { mcpBuildEnded(workspace, project, exitCode); });
+        if (!started)
+            return "Not built: the program that would be built is running";
+        _mcpBuilder = _currentBackgroundOperation;
+        _mcpProgress = null;
+        return null;
+    }
+
+    private void mcpBuildEnded(Workspace workspace, Project project, int exitCode) {
+        McpCall call = _mcpBuilds[0].call;
+        _mcpBuilds = _mcpBuilds[1 .. $];
+        _mcpBuilder = null;
+        if (currentWorkspace !is workspace) {
+            call.fail("Another workspace was opened in DlangIDE while the build ran");
+            return;
+        }
+        if (exitCode == int.min) {
+            call.fail("The build was cancelled in DlangIDE, or DUB couldn't be started: " ~ lastLogLine());
+            return;
+        }
+        JSONValue result = buildResult(project.name8, exitCode == 0, _buildIssues);
+        if (exitCode && !_buildIssues.countIssues(BuildIssueKind.error))
+            result["log"] = JSONValue(endOfLog(to!string(_logPanel.compilerLogText)));
+        call.succeed(result);
+    }
+
+    private string lastLogLine() {
+        import std.string : lastIndexOf, strip;
+        dstring text = _logPanel.compilerLogText.strip;
+        return to!string(text[text.lastIndexOf('\n') + 1 .. $]);
+    }
+
+    JSONValue mcpLastBuild() {
+        JSONValue res = _lastBuiltProject ? buildResult(_lastBuiltProject, _buildSucceeded, _buildIssues) : emptyJsonObject();
+        res["building"] = JSONValue(_autoBuilder !is null || cast(Builder)_currentBackgroundOperation !is null);
+        return res;
+    }
+
+    private bool _mcpWaitsForEnd;
+    /// the agent is gone: the IDE it started closes, but not with unsaved changes, and not while a program or task runs
     void onMcpClientGone() {
-        if (window.hasModalWindowsAbove()) { // first the user closes the dialog, e.g. Preferences
+        // also between the two sessions of Debug > Restart, and with a command that waits for the automatic build
+        immutable bool running = isExecutionActive || _currentBackgroundOperation || _restartAfter || _restartProject
+            || _afterAutoBuild;
+        if (window.hasModalWindowsAbove() || running) { // first the user closes the dialog, e.g. Preferences
             surviveTermination();
+            if (running && !_mcpWaitsForEnd)
+                _logPanel.logLine(trMsg("MSG_MCP_CLOSED_RUNNING"));
+            _mcpWaitsForEnd = running;
             _mcpCloseTimer = setTimer(500);
         } else if (hasUnsavedEdits()) {
             surviveTermination();

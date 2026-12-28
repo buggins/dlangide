@@ -126,6 +126,9 @@ class Builder : BackgroundOperationWatcher {
         }
     }
 
+    /// the exit code of dub; int.min if it was cancelled or didn't start
+    @property int exitCode() const { return _exitCode; }
+
     private bool _abandoned;
     /// the workspace was closed (#784): the build goes on to its end, but nothing is logged or reported. It isn't killed:
     /// the compiler started by dub would go on, and a next build could write the same files
@@ -151,7 +154,7 @@ class Builder : BackgroundOperationWatcher {
         scope(exit)pollText();
         ExternalProcessState state = _extprocess.state;
         if (state == ExternalProcessState.None) {
-            if (_abandoned) { // before it started
+            if (_abandoned || _cancelRequested) { // before it started
                 _finished = true;
                 return;
             }
@@ -203,6 +206,8 @@ class Builder : BackgroundOperationWatcher {
                 }
 
                 if (_buildOp != BuildOperation.Clean && _buildOp != BuildOperation.Upgrade) {
+                    if (string name = _project.embeddedSubpackageName) // else dub takes the main package of the folder
+                        params ~= (":" ~ name).dup;
                     switch (_buildConfig) {
                         default:
                         case BuildConfiguration.Debug:
@@ -234,16 +239,19 @@ class Builder : BackgroundOperationWatcher {
                 return;
             }
         }
+        if (_cancelRequested) {
+            // the compiler started by dub goes on: until it ends, a next build could write the same files. Waiting for it
+            // here would block the UI (#807)
+            _extprocess.kill();
+            _finished = _extprocess.hasFinished();
+            if (!_finished)
+                super.update();
+            return;
+        }
         state = _extprocess.poll();
         if (state == ExternalProcessState.Stopped) {
             _exitCode = _extprocess.result;
             _box.writeText(trMsg("MSG_BUILDER_FINISHED", "code", _extprocess.result) ~ "\n"d);
-            _finished = true;
-            return;
-        }
-        if (_cancelRequested) {
-            _extprocess.kill();
-            _extprocess.wait();
             _finished = true;
             return;
         }

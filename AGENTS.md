@@ -318,10 +318,17 @@ window opens as usual. Not in the console version.
   each log line throw. `surviveTermination()`: while it stays open for unsaved changes, the client's SIGTERM is ignored.
 - `server.d`: the protocol without threads or IDE: 2026-07-28 (no handshake, version in each request's `_meta`) and
   2025-11-25/2025-06-18 (`initialize`). A tool gets an `McpCall` and answers it with `succeed` or `fail`, at once or
-  later; nothing is sent for a cancelled call.
+  later; nothing is sent for a cancelled call. `progress` sends only if the client gave a progress token.
 - `session.d`: messages are handled in the UI thread; the tools are added here. The IDE side is `McpHost` (`IDEFrame`).
 - `tools.d`: results and output schemas. `Workspace.projects` contains the DUB packages too (`isDependency`).
-- When the client closes the connection, the IDE closes, but stays open with unsaved changes. It waits for an open modal dialog.
+- `build` (`IDEFrame.mcpBuild`): calls wait in `_mcpBuilds` until no other build or task runs, one at a time. It saves all
+  files first (`saveAllForAgent`: no questions or message boxes) and fails if one was changed on disk too, or during a debug
+  session. A cancelled build stays the background operation until the compiler dub started has ended. The user sees it as a build of their own, but a failed
+  one doesn't move their caret. `get_errors`: the issues of the Errors tab; `_lastBuiltProject` is null before the first build
+  and while one runs.
+- Setting `common/saveBeforeBuild` (off; always on with `--mcp`): `savedBeforeBuild()` before builds and runs the user starts.
+- When the client closes the connection, the IDE closes, but stays open with unsaved changes. It waits for an open modal
+  dialog, a running program or debug session, and a background operation such as a build.
 - Test: `tools/mcptest.py bin/dlangide` (own home directory; on Linux without a display with `xvfb-run -a`).
 
 ### D language tooling (`src/dlangide/tools/`)

@@ -51,10 +51,15 @@ final class McpCall {
     private JSONValue _id;
     private bool _modern;
     private bool _done;
+    private JSONValue _progressToken;
+    private int _progress;
     /// always an object
     JSONValue arguments;
+    /// called when the client cancels the call or is gone
+    void delegate() onCancel;
 
-    private this(McpServer server, JSONValue id, bool modern, JSONValue arguments) {
+    private this(McpServer server, JSONValue id, bool modern, JSONValue arguments, JSONValue progressToken) {
+        _progressToken = progressToken;
         _server = server;
         _id = id;
         _modern = modern;
@@ -80,9 +85,24 @@ final class McpCall {
 
     /// the tool failed: `message` tells the agent why
     void fail(string message) {
-        import std.array : array;
-        import std.utf : byUTF;
-        finish(message.byUTF!dchar.byUTF!char.array.idup, true, null); // invalid UTF-8 is replaced
+        finish(validText(message), true, null);
+    }
+
+    /// tells a client that asked for it that the call goes on
+    void progress(string message) {
+        if (_done || _progressToken.isNull)
+            return;
+        _progress++; // has to grow; how much there is to do isn't known
+        JSONValue params = ["progressToken": _progressToken, "progress": JSONValue(_progress),
+            "message": JSONValue(validText(message))];
+        _server.send(JSONValue(["jsonrpc": JSONValue("2.0"), "method": JSONValue("notifications/progress"),
+            "params": params]));
+    }
+
+    private void cancel() {
+        _done = true;
+        if (onCancel)
+            onCancel();
     }
 
     private void finish(string text, bool isError, JSONValue* structured) {
@@ -97,6 +117,13 @@ final class McpCall {
             result["structuredContent"] = *structured;
         _server.sendResult(_id, _modern, result);
     }
+}
+
+/// `text` with invalid UTF-8 replaced
+string validText(string text) {
+    import std.array : array;
+    import std.utf : byUTF;
+    return text.byUTF!dchar.byUTF!char.array.idup;
 }
 
 /// handles the messages of one client; not thread safe
@@ -169,9 +196,10 @@ final class McpServer {
 
     /// the client is gone: running calls aren't answered
     void close() {
-        foreach (call; _calls)
-            call._done = true;
+        McpCall[] calls = _calls;
         _calls = null;
+        foreach (call; calls)
+            call.cancel();
     }
 
     private void handleNotification(string method, JSONValue params) {
@@ -180,8 +208,8 @@ final class McpServer {
         if (JSONValue* id = "requestId" in params) {
             foreach (call; _calls) {
                 if (call._id == *id) {
-                    call._done = true;
                     removeCall(call);
+                    call.cancel();
                     return;
                 }
             }
@@ -282,7 +310,12 @@ final class McpServer {
         foreach (ref tool; _tools) {
             if (tool.name != name.str)
                 continue;
-            McpCall call = new McpCall(this, id, modern, arguments);
+            JSONValue progressToken = JSONValue(null);
+            if (JSONValue* meta = "_meta" in params)
+                if (meta.type == JSONType.object)
+                    if (JSONValue* token = "progressToken" in *meta)
+                        progressToken = *token;
+            McpCall call = new McpCall(this, id, modern, arguments, progressToken);
             _calls ~= call;
             try {
                 tool.run(call);
@@ -462,8 +495,11 @@ unittest {
     client.askModern("tools/call", LATER);
     client.ask(`{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 8}}`);
     assert(!client.lastCall.done);
+    int cancelled;
+    client.lastCall.onCancel = () { cancelled++; };
+    client.lastCall.progress("not asked for");
     client.ask(`{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}}`);
-    assert(client.lastCall.done);
+    assert(client.lastCall.done && cancelled == 1);
     client.lastCall.succeed(emptyJsonObject());
     assert(client.lines.length == 1);
 
@@ -474,9 +510,21 @@ unittest {
     client.lastCall.fail("bad \xFF");
     assert(parseJSON(client.lines[2])["result"]["content"][0]["text"].str == "bad \uFFFD");
 
-    client.askModern("tools/call", LATER);
+    client.ask(`{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}`);
+    client.ask(`{"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "later", "_meta": {"progressToken": "t"}}}`);
+    client.lastCall.progress("one");
+    client.lastCall.progress("two");
+    r = parseJSON(client.lines[$ - 1]);
+    assert(r["method"].str == "notifications/progress" && !("id" in r));
+    assert(r["params"]["progressToken"].str == "t" && r["params"]["message"].str == "two");
+    assert(r["params"]["progress"].integer > parseJSON(client.lines[$ - 2])["params"]["progress"].integer);
+
+    client.lastCall.onCancel = () { cancelled++; };
     client.server.close();
-    assert(client.lastCall.done);
+    assert(client.lastCall.done && cancelled == 2);
+    size_t sent = client.lines.length;
+    client.lastCall.progress("three");
+    assert(client.lines.length == sent);
 
     r = client.askModern("tools/call", `"name": "broken"`);
     assert(r["result"]["isError"].boolean);

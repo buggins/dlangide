@@ -37,6 +37,7 @@ class IDESettings : SettingsFile {
         ed.setBooleanDef("atomicSave", true);
         _setting.objectByPath("common", true).setBooleanDef("watchProjectFolders", true);
         _setting.objectByPath("common", true).setBooleanDef("autoBuild", false);
+        _setting.objectByPath("common", true).setBooleanDef("saveBeforeBuild", false);
         _setting.objectByPath("common", true).setIntegerDef("closedFilesCount", DEFAULT_CLOSED_FILES_COUNT);
         Setting ui = uiSettings();
         ui.setStringDef("theme", "ide_theme_default");
@@ -370,6 +371,11 @@ class IDESettings : SettingsFile {
     /// build the startup project in the background when a file of the workspace's projects is saved (#784)
     @property bool autoBuild() {
         return _setting.objectByPath("common", true).getBoolean("autoBuild", false);
+    }
+
+    /// save all files before a build the user or an AI agent starts; always on for an IDE started by an agent (#807)
+    @property bool saveBeforeBuild() {
+        return _setting.objectByPath("common", true).getBoolean("saveBeforeBuild", false);
     }
 
     /// how many recently closed files File > Recently closed files keeps, 0 to 30; 0 turns it off (#331)

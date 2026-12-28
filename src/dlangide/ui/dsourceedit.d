@@ -418,6 +418,18 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         return reportSaveResult(_content.save(), filename);
     }
 
+    /// true if another program changed or deleted the file since it was loaded or saved, whatever Preferences say about
+    /// external changes
+    bool changedOnDisk() {
+        return _content.fileState.path.length && _content.checkExternalChange() != FileChangeKind.unchanged;
+    }
+
+    /// saves without asking the user or showing an error; false if it fails or the file was changed on disk. An open save
+    /// question stays as it is
+    bool saveQuietly() {
+        return !changedOnDisk() && _content.save();
+    }
+
     /// runs when the save question is answered and nothing is left to save (see saveChecked)
     protected void delegate() _afterSaveQuestion;
 

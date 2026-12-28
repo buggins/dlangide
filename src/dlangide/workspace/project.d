@@ -537,6 +537,20 @@ class Project : WorkspaceItem {
         }
     }
 
+    /// a project loaded as a path dependency of another one is also in the workspace itself: with its subpackages, it gets
+    /// the name, and reads the dependencies, it would have without the other project
+    void becomeWorkspaceProject() {
+        if (!_isDependency)
+            return;
+        _isDependency = false;
+        _isPathDependency = false;
+        _dependencyVersion = null;
+        _name = _packageName;
+        loadSelections();
+        foreach (p; _subPackages)
+            p.becomeWorkspaceProject();
+    }
+
     void setSubprojectJson(Setting s) {
         if (!_projectFile)
             _projectFile = new SettingsFile();
@@ -562,6 +576,8 @@ class Project : WorkspaceItem {
     /// the project file on disk; `filename` of a subpackage defined in the file of its main package is made up
     /// (`dub.json@sub`)
     @property string packageFile() { return _isEmbeddedSubproject ? _baseProjectFile : _filename; }
+    /// the name, without the main package's, of a subpackage defined in the main package's file; null for other projects
+    @property string embeddedSubpackageName() { return _isEmbeddedSubproject ? toUTF8(_originalName) : null; }
     /// the name without a dependency's version (`foo`, `base:sub` for `foo-1.2.3`, `base:sub-1.2.3`): the same after
     /// `dub upgrade` changed the version, and the same as a workspace project's name can be; a workspace project's
     /// name (#700)
@@ -575,8 +591,23 @@ class Project : WorkspaceItem {
 
     /// names of the DUB packages in the "dependencies" of the project file (a sub-package as its package name)
     @property string[] directDependencyNames() {
+        return dependencyNames(_projectFile.setting);
+    }
+
+    /// ditto, those in its configurations
+    @property string[] configurationDependencyNames() {
         string[] res;
-        Setting deps = _projectFile.setting.objectByPath("dependencies");
+        Setting configs = _projectFile.setting.objectByPath("configurations");
+        if (configs && configs.isArray)
+            foreach (i; 0 .. cast(int)configs.length)
+                if (configs[i] && configs[i].isObject)
+                    res ~= dependencyNames(configs[i]);
+        return res;
+    }
+
+    private static string[] dependencyNames(Setting settings) {
+        string[] res;
+        Setting deps = settings.objectByPath("dependencies");
         if (deps && deps.isObject) {
             foreach (string key, Setting value; deps) {
                 import std.string : indexOf;
