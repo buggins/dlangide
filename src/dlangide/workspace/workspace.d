@@ -83,7 +83,8 @@ class Workspace : WorkspaceItem {
 
     protected IDEFrame _frame;
 
-    this(IDEFrame frame, string fname = WORKSPACE_EXTENSION) {
+    /// `fname`: null if the workspace has no file until load() or save(): nothing is read or written before
+    this(IDEFrame frame, string fname = null) {
         super(fname);
         _workspaceFile = new SettingsFile(fname);
         _settings = new WorkspaceSettings(fname ? fname ~ WORKSPACE_SETTINGS_EXTENSION : null);
@@ -1134,4 +1135,41 @@ unittest {
     ws.setFileBreakpoints(app, ws.findSourceFileItem(app), null);
     ws.setFileBookmarks(app, ws.findSourceFileItem(app), null);
     assert(ws.getBreakpoints().length == 3 && ws.getBookmarks() == [depMark]);
+}
+
+/// a new workspace without a file neither reads nor writes files in the current directory
+unittest {
+    import std.file : chdir, getcwd, mkdirRecurse, rmdirRecurse, tempDir, write;
+    import std.process : thisProcessID;
+    string dir = buildPath(tempDir, "dlangide_newws_" ~ thisProcessID.to!string);
+    mkdirRecurse(buildPath(dir, "current"));
+    string before = getcwd();
+    scope (exit) {
+        chdir(before);
+        rmdirRecurse(dir);
+    }
+    chdir(buildPath(dir, "current"));
+    string stray = WORKSPACE_EXTENSION ~ WORKSPACE_SETTINGS_EXTENSION;
+    write(buildPath(dir, "dub.json"), `{"name": "app"}`);
+
+    static Workspace create(string dir) {
+        auto ws = new Workspace(null);
+        auto project = new Project(ws, buildPath(dir, "dub.json"));
+        assert(project.load());
+        ws.name = "test";
+        ws.addProject(project);
+        ws.startupProject = project;
+        return ws;
+    }
+    auto ws = create(dir);
+    assert(!exists(stray));
+    string file = buildPath(dir, "app" ~ WORKSPACE_EXTENSION);
+    assert(ws.save(file));
+    assert(!exists(stray));
+    ws = new Workspace(null);
+    assert(ws.load(file) && ws.startupProject && ws.startupProject.name == "app"); // the settings came along
+
+    // left by an older version
+    write(stray, `{"buildConfiguration": 1}`);
+    assert(create(dir).buildConfiguration == BuildConfiguration.Debug);
 }
