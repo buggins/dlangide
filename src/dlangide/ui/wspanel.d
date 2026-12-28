@@ -68,9 +68,7 @@ class WorkspacePanel : DockWindow {
             return true;
         };
         _captionLayout.insertChild(_linkWithEditorButton, _captionLayout.childIndex(_closeButton));
-        acceleratorMap.add([ACTION_PROJECT_FOLDER_EXPAND_ALL, ACTION_PROJECT_FOLDER_COLLAPSE_ALL,
-            ACTION_PROJECT_FOLDER_REFRESH, ACTION_PROJECT_FOLDER_RENAME_ITEM,
-            ACTION_PROJECT_FOLDER_REMOVE_ITEM, ACTION_PROJECT_FOLDER_OPEN_ITEM]);
+        acceleratorMap.add(WORKSPACE_EXPLORER_ACTIONS);
     }
 
     /// selects the item of the file or folder `path` (normalized), as `selectItem`

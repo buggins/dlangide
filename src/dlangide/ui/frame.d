@@ -34,6 +34,7 @@ import dlangide.ui.dsourceedit;
 import dlangide.ui.messages;
 import dlangide.ui.homescreen;
 import dlangide.ui.settings;
+import dlangide.ui.shortcutmodel : checkShortcut, createShortcutModel, ShortcutCheck, ShortcutModel;
 import dlangide.ui.stepstatus : ShortcutStepStatus;
 import dlangide.ui.debuggerui;
 
@@ -1732,6 +1733,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         } else {
             Log.d("Saving default shortcuts");
             saveShortcutsSettings(actions);
+            // set them as at the next starts, see ShortcutModel.apply()
+            if (shortcutSettings.load())
+                applyShortcutsSettings();
         }
         // not in the main menu, so here: after the saved shortcuts are applied, the map is keyed by them (#141)
         acceleratorMap.add(ACTION_WINDOW_SELECT_TABS);
@@ -3122,13 +3126,25 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         //Log.d("settings before copy:\n", _settings.setting.toJSON(true));
         Setting s = _settings.copySettings();
         //Log.d("settings after copy:\n", s.toJSON(true));
-        SettingsDialog dlg = new SettingsDialog(UIString.fromId("HEADER_SETTINGS"c), window, s, createSettingsPages());
+        ShortcutModel shortcuts = createShortcutModel(mainMenuItems);
+        SettingsDialog dlg = new SettingsDialog(UIString.fromId("HEADER_SETTINGS"c), window, s, createSettingsPages(shortcuts));
         dlg.dialogResult = delegate(Dialog dlg, const Action result) {
             if (result.id == ACTION_APPLY.id) {
                 //Log.d("settings after edit:\n", s.toJSON(true));
                 _settings.applySettings(s);
                 applySettings(_settings);
                 _settings.save();
+                if (shortcuts.changed) {
+                    // the file may have been edited since the start: only the changed actions are replaced. If it can't
+                    // be read, save() backs it up
+                    auto file = new SettingsFile(shortcutSettings.filename);
+                    if (!file.loaded)
+                        file.replaceSetting(shortcutSettings.setting);
+                    shortcuts.apply(file.setting);
+                    if (!file.save())
+                        Log.e("Cannot save the shortcuts to ", file.filename);
+                    shortcutSettings.replaceSetting(file.setting);
+                }
             }
         };
         dlg.show();
@@ -4619,6 +4635,35 @@ unittest {
     assert(closed.subitem(11).getHotkey() == 0);
     fillClosedFilesMenu(closed, null);
     assert(closed.subitemCount == 0 && !closed.isSubmenu);
+}
+
+/// The settings page for shortcuts lists each action once, with a text, and no default shortcut is used twice (#817)
+unittest {
+    import dlangui.widgets.editors : initStandardEditorActions;
+    initStandardEditorActions(); // their names, as the platform does it at the start
+    MenuItem configurations, recent, closed;
+    auto model = createShortcutModel(createMainMenuItems(configurations, recent, closed));
+    foreach (id; [IDEActions.FileOpen, IDEActions.DebugToggleBreakpoint, IDEActions.WindowSelectTab9,
+            IDEActions.ProjectFolderRenameItem, EditorActions.DeleteLine, EditorActions.Copy, EditorActions.SelectAll])
+        assert(model.find(id), actionIdToName(id));
+    foreach (id; [IDEActions.FileOpenRecent, IDEActions.BuildSetConfiguration])
+        assert(!model.find(id));
+    foreach (a; STD_IDE_ACTIONS ~ STD_EDITOR_ACTIONS)
+        assert(model.find(a.id), actionIdToName(a.id));
+    bool[string] ended;
+    dstring group;
+    foreach (e; model.entries) {
+        assert(e.label.length && e.group.length, e.name);
+        if (e.group != group) { // the page starts a new group then
+            assert(e.name !in ended && e.group.to!string !in ended, e.name);
+            ended[group.to!string] = true;
+            group = e.group;
+        }
+        foreach (key; e.defaults) {
+            assert(model.conflicts(e, key) == [], e.name ~ ": " ~ key.toString);
+            assert(checkShortcut(key, e.where) == ShortcutCheck.ok, e.name ~ ": " ~ key.toString);
+        }
+    }
 }
 
 /// within each menu (the main menu, its submenus and the context menus) no two items have the same access letter in

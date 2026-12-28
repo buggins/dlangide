@@ -196,6 +196,7 @@ Other modules:
 | Module | Contents |
 |---|---|
 | `commands.d` | `enum IDEActions` + `Action` constants (`ACTION_FILE_OPEN_WORKSPACE`, …). Shortcuts are customizable through AppFrame's `shortcuts.json`. |
+| `shortcutmodel.d`, `shortcutspage.d` | Settings > Keyboard shortcuts (#817): the model (no widgets, unit-tested; changes are kept there until Apply) and the page. Its list comes from the main menu, `ACTION_WINDOW_SELECT_TABS`, `STD_EDITOR_ACTIONS` and `WORKSPACE_EXPLORER_ACTIONS`: a new menu item needs nothing. A unittest in `frame.d` fails if two actions have the same default shortcut. |
 | `dsourceedit.d` | `DSourceEdit : SourceEdit`: D editor with breakpoints, bookmarks, completion popup (`CompletionPopupMenu`), tooltip docs |
 | `wspanel.d` | `WorkspacePanel : DockWindow`: project tree (`TreeWidget`); expanded nodes (projects, folders, library groups) are saved in the workspace settings by file name or group id and restored after each reload (#762); `selectItem` expands the collapsed ancestors (`expandAncestors`) and saves their state |
 | `outputpanel.d` | `OutputPanel : DockWindow`: tabs with `CompilerLogWidget` (clickable errors), search results, and on posix only (`ENABLE_INTERNAL_TERMINAL`) the internal terminal |
