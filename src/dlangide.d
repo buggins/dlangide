@@ -6,6 +6,8 @@ import std.conv;
 import dlangide.ui.frame;
 import dlangide.ui.commands;
 import dlangide.workspace.workspace;
+import dlangide.commandline;
+import dlangide.mcp.stdio;
 
 static if(__VERSION__ > 2100)
 {
@@ -20,6 +22,23 @@ mixin APP_ENTRY_POINT;
 
 /// entry point for dlangui based application
 extern (C) int UIAppMain(string[] args) {
+    IDECommandLine commandLine = parseCommandLine(args.length ? args[1 .. $] : null);
+    McpStreams mcpStreams;
+    if (!commandLine.error && commandLine.mcp) {
+        static if (BACKEND_CONSOLE) {
+            commandLine.error = "--mcp isn't supported by the console version: its user interface is on stdout";
+        } else {
+            try {
+                mcpStreams = takeStdio(); // first of all: nothing else may write to stdout (#807)
+            } catch (Exception e) { // reported below
+                commandLine.error = "--mcp: " ~ e.msg;
+            }
+        }
+    }
+    if (commandLine.error) {
+        stderr.writeln("dlangide: ", commandLine.error);
+        return 2;
+    }
 
     //debug(TestDMDTraceParser) {
     //    import dlangide.tools.d.dmdtrace;
@@ -109,10 +128,10 @@ extern (C) int UIAppMain(string[] args) {
         }
 
         // Open project, if it specified in command line
-        if (args.length > 1)
+        if (commandLine.workspace)
         {
             Action a = ACTION_FILE_OPEN_WORKSPACE.clone();
-            a.stringParam = args[1].toAbsolutePath;
+            a.stringParam = commandLine.workspace.toAbsolutePath;
             frame.handleAction(a);
             // Mark that workspace opened to prevent auto open
             frame.isOpenedWorkspace(true);
@@ -138,6 +157,8 @@ extern (C) int UIAppMain(string[] args) {
         }
         // restore window state, size, position
         frame.restoreUIStateOnStartup();
+        if (commandLine.mcp)
+            frame.startMcpServer(mcpStreams);
 
         //jsonTest();
 

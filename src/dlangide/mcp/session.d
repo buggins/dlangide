@@ -1,0 +1,75 @@
+/// The MCP server of a running IDE (#807): connects the transport, the protocol and the IDE
+module dlangide.mcp.session;
+
+import dlangide.mcp.server;
+import dlangide.mcp.stdio;
+import dlangide.mcp.tools;
+import dlangide.workspace.workspace;
+import dlangui.core.events : CustomEventTarget;
+
+/// what the server needs from the IDE; called in the UI thread
+interface McpHost {
+    /// the open workspace, null if there is none
+    @property Workspace mcpWorkspace();
+    /// the client closed the connection
+    void onMcpClientGone();
+}
+
+/// Messages are read in a thread of their own and handled in the UI thread
+final class McpSession {
+    private McpHost _host;
+    private McpServer _server;
+    private McpStdio _stdio;
+    /// null when the window closes
+    private CustomEventTarget _uiThread;
+
+    this(McpStreams streams, McpHost host, CustomEventTarget uiThread, string ideVersion) {
+        _host = host;
+        _uiThread = uiThread;
+        _stdio = new McpStdio(streams, (string line) { post(() => _server.receive(line)); }, () {
+            leaveClientsStderr(); // at once, not when the UI thread has time
+            post(&onClientGone);
+        });
+        _server = new McpServer("DlangIDE", ideVersion, "DlangIDE is an IDE for the D programming language. The tools work on"
+            ~ " the workspace that is open in it. File names are absolute.", &_stdio.send);
+        addTools();
+    }
+
+    void start() {
+        _stdio.start();
+    }
+
+    /// the window closes: to be called in the UI thread
+    void stop() {
+        synchronized (this)
+            _uiThread = null;
+        _server.close();
+        _stdio.finish();
+    }
+
+    private void post(void delegate() dg) {
+        synchronized (this) {
+            if (_uiThread)
+                _uiThread.executeInUiThread(dg);
+        }
+    }
+
+    private void onClientGone() {
+        _server.close();
+        _host.onMcpClientGone();
+    }
+
+    private void addTools() {
+        McpTool info = {
+            name: "workspace_info",
+            title: "Workspace information",
+            description: "The D workspace open in DlangIDE: its DUB projects with their configurations, source folders and"
+                ~ " dependencies (name, version, source folders). Use it to find out what belongs to the workspace and where"
+                ~ " the sources of a used library are.",
+            outputSchema: WORKSPACE_INFO_SCHEMA,
+            readOnly: true
+        };
+        info.run = (McpCall call) { call.succeed(workspaceInfo(_host.mcpWorkspace)); };
+        _server.addTool(info);
+    }
+}
