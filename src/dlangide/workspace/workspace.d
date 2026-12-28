@@ -20,7 +20,9 @@ enum BuildOperation {
     Clean,
     Rebuild,
     Run,
-    Upgrade
+    Upgrade,
+    /// `dub test`; it isn't a build of the project: the Errors tab and get_errors don't change
+    Test
 }
 
 enum BuildConfiguration {

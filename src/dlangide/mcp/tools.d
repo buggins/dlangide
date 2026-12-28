@@ -138,6 +138,75 @@ enum string BUILD_SCHEMA = `{
     "required": ["success", "project", "errors", "warnings", "deprecations", "messages"]
 }`;
 
+/// the longest `timeout` of the tool `run_tests`, as in its schema
+enum MAX_TEST_SECONDS = 3600;
+
+/// input schema of the tool `run_tests`
+enum string TEST_INPUT_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "project": {"type": "string", "description": "Name of the project; the startup project if it is missing"},
+        "timeout": {"type": "integer", "minimum": 1, "maximum": 3600,
+            "description": "Seconds after which the tests are stopped, with their build; 600 if it is missing"}
+    },
+    "additionalProperties": false
+}`;
+
+/// output schema of the tool `run_tests`
+enum string TEST_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "success": {"type": "boolean"},
+        "started": {"type": "boolean", "description": "False if the tests couldn't be built: see messages and log"},
+        "passedModules": {"type": "integer", "description": "Modules whose tests passed; missing if it isn't known"},
+        "failedModules": {"type": "integer"},
+        "failures": {"type": "array", "description": "At most 200", "items": {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string", "description": "The exception or error"},
+                "file": {"type": "string"},
+                "line": {"type": "integer", "description": "From 1"},
+                "message": {"type": "string"}
+            },
+            "required": ["type", "file", "line", "message"]
+        }},
+        "log": {"type": "string", "description": "The end of the log with the output of the tests, if they failed"},`
+    ~ ISSUE_PROPERTIES ~ `
+    },
+    "required": ["success", "started", "project", "failures", "errors", "warnings", "deprecations", "messages"]
+}`;
+
+/// the result of `dub test` in the folder `dir`; the first line of `log` is the IDE's own, with the command; `issues`: the compiler messages in the log
+JSONValue testResult(string project, string dir, bool success, string log, BuildIssue[] issues) {
+    import dlangide.builders.testresults : parseTestResults, TestResults;
+    import dlangide.mcp.server : validText;
+    import std.file : exists;
+    import std.path : absolutePath, buildNormalizedPath;
+    import std.string : indexOf;
+    TestResults results = parseTestResults(log[log.indexOf('\n') + 1 .. $]);
+    results.started |= success; // also with another test runner, which prints nothing known
+    // once the tests run, such lines are their output
+    JSONValue res = buildResult(project, success, results.started ? null : issues);
+    res["started"] = JSONValue(results.started);
+    if (results.passedModules >= 0) {
+        res["passedModules"] = JSONValue(results.passedModules);
+        res["failedModules"] = JSONValue(results.failedModules);
+    }
+    JSONValue[] failures;
+    if (!success) { // else they are output too
+        foreach (f; results.failures) {
+            if (failures.length >= MAX_MESSAGES)
+                break;
+            string file = buildNormalizedPath(absolutePath(f.file, absolutePath(dir)));
+            failures ~= JSONValue(["type": JSONValue(validText(f.type)), "file": JSONValue(validText(exists(file) ? file : f.file)),
+                "line": JSONValue(f.line), "message": JSONValue(validText(f.message))]);
+        }
+        res["log"] = JSONValue(endOfLog(log));
+    }
+    res["failures"] = JSONValue(failures);
+    return res;
+}
+
 /// output schema of the tool `get_errors`
 enum string LAST_BUILD_SCHEMA = `{
     "type": "object",
@@ -219,6 +288,16 @@ unittest {
     assert(r["messages"].array.length == MAX_MESSAGES && r["warnings"].integer == 500);
     assert(parseJSON(BUILD_SCHEMA)["type"].str == "object" && parseJSON(LAST_BUILD_SCHEMA)["type"].str == "object");
     parseJSON(BUILD_INPUT_SCHEMA);
+
+    parseJSON(TEST_INPUT_SCHEMA);
+    assert(parseJSON(TEST_SCHEMA)["type"].str == "object");
+    r = testResult("app", "/work", false, "Running (in x): dub test\nRunning t\na.E@no.d(3): bad\n1/1 modules FAILED unittests\n", issues[0 .. 2]);
+    assert(r["started"].type == JSONType.true_ && r["errors"].integer == 0 && r["failedModules"].integer == 1);
+    assert(r["failures"][0]["line"].integer == 3 && r["failures"][0]["message"].str == "bad" && "log" in r);
+    r = testResult("app", "/work", false, "Running (in x): dub test\nb.d(5,3): Error: bad\n", issues[0 .. 2]);
+    assert(r["started"].type == JSONType.false_ && r["errors"].integer == 1 && !("passedModules" in r));
+    r = testResult("app", "/work", true, "Running (in x): dub test\nRunning t\na.E@no.d(3): caught\n1 modules passed unittests\n", null);
+    assert(!r["failures"].array.length && r["passedModules"].integer == 1 && !("log" in r));
 
     import std.array : replicate;
     import std.algorithm : startsWith;

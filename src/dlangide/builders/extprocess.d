@@ -7,6 +7,7 @@ import std.stdio;
 import std.utf;
 import std.stdio;
 import core.thread;
+import core.time : MonoTime, seconds;
 import core.sync.mutex;
 import dlangui.core.files;
 
@@ -28,6 +29,13 @@ class ProtectedTextStorage : TextReader, TextWriter {
     private Mutex _mutex;
     private shared bool _closed;
     private dchar[] _buffer;
+    private size_t _length;
+    private shared bool _full;
+
+    /// the most characters it takes, 0: no limit; set before it is used
+    size_t maxLength;
+    /// true if there was more text than `maxLength`: the rest is dropped
+    @property bool full() { return _full; }
 
     this() {
         _mutex = new Mutex();
@@ -48,6 +56,11 @@ class ProtectedTextStorage : TextReader, TextWriter {
             // if not closed
             _mutex.lock();
             scope(exit) _mutex.unlock();
+            if (_full || (maxLength && text.length > maxLength - _length)) {
+                _full = true;
+                return;
+            }
+            _length += text.length;
             // append text
             _buffer ~= text;
         }
@@ -93,6 +106,8 @@ class BackgroundReaderBase : Thread {
     dchar[] _textbuffer;
     private int _len;
     private bool _utfError;
+    /// passes on a line that is longer in parts, 0: only whole lines; set before `start()`
+    size_t maxLineLength;
 
     this(std.stdio.File f) {
         super(&run);
@@ -107,6 +122,10 @@ class BackgroundReaderBase : Thread {
     }
 
     void addByte(ubyte data) {
+        // not inside of a UTF-8 character or a line end
+        if (maxLineLength && _len >= maxLineLength
+                && (((data & 0xC0) != 0x80 && _bytes[_len - 1] != '\r') || _len >= maxLineLength + 8))
+            flush();
         if (_bytes.length < _len + 1)
             _bytes.length = _bytes.length ? _bytes.length * 2 : 1024;
         _bytes[_len++] = data;
@@ -279,6 +298,11 @@ class ExternalProcess {
     /// called on the reader thread after the last output of the process, when its stdout ends (it exited, crashed
     /// or closed it); set before `run()`. Not before a child process that inherited the pipe exits too.
     void delegate() onStdoutFinished;
+    /// The processes it has started end with it, also after `kill()`; set before `run()`. Use `hasFinished()` then, not `poll()`,
+    /// which waits for those that couldn't be ended
+    bool killsChildren;
+    /// when its end was noticed
+    private MonoTime _exitTime;
     /// returns process result for stopped process
     @property int result() { return _result; }
 
@@ -316,10 +340,30 @@ class ExternalProcess {
             redirect = Redirect.all;
         Log.i("Trying to run program ", _program, " with args ", _args);
         try {
-            _pipes = pipeProcess(params, redirect, _env, Config.suppressConsole, _workDir);
+            Config config = Config.suppressConsole;
+            version (Posix) {
+                import core.sys.posix.unistd : setpgid;
+                // a process group of its own, for killTree()
+                if (killsChildren)
+                    config.preExecFunction = () @trusted => setpgid(0, 0) == 0; // no memory is passed
+            }
+            _pipes = pipeProcess(params, redirect, _env, config, _workDir);
             _state = ExternalProcessState.Running;
+            version (Windows) {
+                import core.sys.windows.winbase : AssignProcessToJobObject, CreateJobObjectW;
+                // what it starts from now on belongs to the job too
+                if (killsChildren) {
+                    _job = CreateJobObjectW(null, null);
+                    if (_job && !AssignProcessToJobObject(_job, _pipes.pid.osHandle))
+                        Log.w("The processes started by ", _program, " can't be ended with it");
+                }
+            } else {
+                _group = killsChildren ? _pipes.pid.processID : 0;
+            }
             // start readers
             _stdoutReader = new BackgroundReader(_pipes.stdout, _stdout, onStdoutFinished);
+            if (killsChildren) // endless output without a line end
+                _stdoutReader.maxLineLength = 0x10000;
             _stdoutReader.start();
             if (_stderr) {
                 _stderrReader = new BackgroundReader(_pipes.stderr, _stderr);
@@ -409,6 +453,8 @@ class ExternalProcess {
             if (exitedNoWait())
                 return _state;
             try {
+                if (killsChildren)
+                    killTree();
                 std.process.kill(_pipes.pid);
             } catch (ProcessException e) {
                 // it exited after the check
@@ -421,6 +467,34 @@ class ExternalProcess {
         return _state;
     }
 
+    version (Windows) {
+        import core.sys.windows.winnt : HANDLE;
+        /// has the process and those started by it; null if there is none (any more)
+        private HANDLE _job;
+    } else {
+        /// the process group, 0 if it has none of its own (any more). `Pid.processID` isn't the number after the process has ended
+        private int _group;
+    }
+
+    /// ends the processes started by the process, and the process itself if it runs
+    private void killTree() {
+        version (Windows) {
+            import core.sys.windows.winbase : CloseHandle, TerminateJobObject;
+            if (_job) {
+                TerminateJobObject(_job, 1);
+                CloseHandle(_job);
+                _job = null;
+            }
+        } else {
+            import core.sys.posix.signal : kill, SIGKILL;
+            // its number isn't used again as long as the group has processes
+            if (_group > 1)
+                kill(-_group, SIGKILL);
+            if (_state == ExternalProcessState.Stopped)
+                _group = 0;
+        }
+    }
+
     /// true if the process isn't running (any more), e.g. after `kill()`: doesn't wait for it, nor for the output
     /// readers (#728)
     bool hasExited() {
@@ -430,9 +504,21 @@ class ExternalProcess {
     }
 
     /// true if the process has exited and its output has ended: no child process (a compiler started by dub) that
-    /// inherited the pipes runs any more. Doesn't wait
+    /// inherited the pipes runs any more. Doesn't wait.
+    /// With `killsChildren`, a child that couldn't be ended (it left the process group) is given up after 2 seconds
     bool hasFinished() {
-        return hasExited() && (!_stdoutReader || _stdoutReader.finished) && (!_stderrReader || _stderrReader.finished);
+        if (!hasExited())
+            return false;
+        bool finished = true;
+        foreach (reader; [_stdoutReader, _stderrReader])
+            if (reader && !reader.finished)
+                finished = false;
+        if (finished || !killsChildren || MonoTime.currTime - _exitTime < 2.seconds)
+            return finished;
+        foreach (reader; [_stdoutReader, _stderrReader])
+            if (reader)
+                reader.isDaemon = true; // it must not keep the IDE from exiting
+        return true;
     }
 
     /// true if the process has exited: sets the state and the result. Unlike `poll()`, doesn't wait for the output
@@ -443,6 +529,9 @@ class ExternalProcess {
             if (pstate.terminated) {
                 _state = ExternalProcessState.Stopped;
                 _result = pstate.status;
+                _exitTime = MonoTime.currTime;
+                if (killsChildren)
+                    killTree();
                 return true;
             }
         } catch (Exception e) {
@@ -507,4 +596,60 @@ unittest {
             Thread.sleep(50.msecs);
     }
     assert(exited && process.state == ExternalProcessState.Stopped);
+}
+
+// killsChildren: a child that goes on when the process has exited is ended, and hasFinished() doesn't wait for it
+unittest {
+    import core.time : msecs;
+    version (Windows)
+        string[] cmd = ["cmd.exe", "/c", "start /b ping -n 30 127.0.0.1 & exit 3"];
+    else
+        string[] cmd = ["sh", "-c", "sleep 30 & exit 3"];
+    auto process = new ExternalProcess();
+    process.killsChildren = true;
+    assert(process.run(cmd[0], cmd[1 .. $], ".", new ProtectedTextStorage()) == ExternalProcessState.Running);
+    bool finished;
+    for (int i = 0; i < 200 && !finished; i++) {
+        finished = process.hasFinished();
+        if (!finished)
+            Thread.sleep(50.msecs);
+    }
+    assert(finished && process.result == 3);
+    // the pipe has ended: no child holds it
+    assert(process._stdoutReader.finished);
+}
+
+// maxLength: the text that doesn't fit is dropped
+unittest {
+    auto box = new ProtectedTextStorage();
+    box.maxLength = 5;
+    box.writeText("abc");
+    assert(box.readText() == "abc" && !box.full);
+    box.writeText("def");
+    assert(box.full && !box.readText().length);
+    box.writeText("g");
+    assert(!box.readText().length);
+}
+
+// maxLineLength: a long line comes in parts, characters and line ends stay whole
+unittest {
+    static class TestReader : BackgroundReaderBase {
+        dstring[] parts;
+        this(std.stdio.File f) { super(f); }
+        override protected void sendResult(dstring text) { parts ~= text; }
+    }
+    auto pipe = std.process.pipe();
+    auto reader = new TestReader(pipe.readEnd);
+    reader.maxLineLength = 4;
+    foreach (b; cast(immutable(ubyte)[])"abc\u20acdefg\r\nx\n")
+        reader.addByte(b);
+    assert(reader.parts == ["abc\u20ac"d, "defg"d, "\n"d, "x\n"d]);
+    reader.parts = null;
+    reader.maxLineLength = 0;
+    foreach (b; cast(immutable(ubyte)[])"abcdefgh\n")
+        reader.addByte(b);
+    assert(reader.parts == ["abcdefgh\n"d]);
+    pipe.writeEnd.close(); // the thread ends at once; one that never ran isn't freed
+    reader.start();
+    reader.join();
 }
