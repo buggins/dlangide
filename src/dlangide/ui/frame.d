@@ -4249,6 +4249,32 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     @property Workspace mcpWorkspace() { return currentWorkspace; }
 
+    @property DCDInterface mcpDcd() { return dcdInterface; }
+
+    void mcpSourceFiles(out string[] files, out string[] importPaths) {
+        import dlangide.tools.d.dcdinterface : sourceFilesUnder;
+        import dlangide.tools.d.dcdreferences : fileKey, normalizedFileName;
+        import dlangide.ui.renamefolder : isInFolder;
+        import std.algorithm : any, filter;
+        import std.array : array;
+        import std.file : exists;
+        workspaceSourceFiles(null, files, importPaths);
+        files = files.filter!(f => exists(f)).array;
+        // the projects' trees don't have the files just written by the agent yet, those of libraries not at all
+        bool[string] seen;
+        foreach (f; files)
+            seen[fileKey(f)] = true;
+        foreach (project; currentWorkspace.projects)
+            foreach (dir; project.sourcePaths)
+                foreach (f; sourceFilesUnder(dir)) {
+                    string name = normalizedFileName(f);
+                    if (fileKey(name) in seen || project.stringImportPaths.any!(p => isInFolder(name, normalizedFileName(p))))
+                        continue;
+                    seen[fileKey(name)] = true;
+                    files ~= name;
+                }
+    }
+
     /// a build requested by the agent
     private static struct McpBuild {
         McpCall call;

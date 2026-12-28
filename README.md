@@ -223,6 +223,48 @@ File format is simple and intuitive. Example:
 ```
 
 
+Use with AI coding agents
+=========================
+
+DlangIDE can be an [MCP](https://modelcontextprotocol.io) server: an AI agent such as Claude Code starts it and uses what the IDE
+knows about a D workspace. It is the normal IDE with its window, so you see the builds the agent starts. The console version
+doesn't have it.
+
+Give the agent's program this command, with the full path if `dlangide` isn't in the `PATH`:
+
+    dlangide --mcp /path/to/project
+
+The path is a workspace file, or a folder with one or with a `dub.json` or `dub.sdl`. For Claude Code:
+
+    claude mcp add dlangide -- dlangide --mcp /path/to/project
+
+Other programs have a configuration file, often in this form:
+
+```json
+{
+  "mcpServers": {
+    "dlangide": {
+      "command": "dlangide",
+      "args": ["--mcp", "/path/to/project"]
+    }
+  }
+}
+```
+
+| Tool | What it does |
+|---|---|
+| `workspace_info` | projects, configurations, source folders and dependencies |
+| `build` | builds a project with DUB; errors and warnings with file, line and column |
+| `get_errors` | the messages of the last build, without building |
+| `find_definition`, `find_references`, `get_documentation` | for a symbol given by file, line and name |
+| `find_type` | types by name, also in libraries |
+| `file_outline` | the declarations of a file |
+
+No tool edits files. `build` saves all files that are open in the IDE first, unless one was changed on disk too, and runs the
+commands in the project's `dub.json`. The other tools change nothing. The IDE closes when the agent does, but stays open with
+unsaved changes or while a program runs.
+
+
 Workspace include path setting
 ==============================
 
