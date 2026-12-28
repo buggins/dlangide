@@ -43,10 +43,20 @@ class Server:
         self.last_id += 1
         self.send({"jsonrpc": "2.0", "id": self.last_id, "method": method, "params": params or {}})
         line = self.lines.get(timeout=TIMEOUT)
-        assert line is not None, "the server ended"
+        assert line is not None, "the server ended: " + self.how_it_ended()
         answer = json.loads(line)  # fails for anything that isn't a message
         assert answer["jsonrpc"] == "2.0" and answer["id"] == self.last_id, answer
         return answer
+
+    def how_it_ended(self):
+        code = self.process.wait(timeout=TIMEOUT)
+        self.log.seek(0)
+        log = self.log.read().decode(errors="replace")
+        ui_log = os.path.join(self.home.name, "ui.log")  # debug builds on Windows
+        if os.path.exists(ui_log):
+            with open(ui_log, errors="replace") as f:
+                log += f.read()
+        return "exit code %d (0x%X)\n%s" % (code, code & 0xFFFFFFFF, log[-6000:])
 
     def modern_request(self, method, **params):
         params["_meta"] = {"io.modelcontextprotocol/protocolVersion": MODERN,
