@@ -21,7 +21,7 @@ struct ShortcutPreset {
 
 /**
     Reads a preset: `{ "name": "...", "shortcuts": { "IDEActions.GotoLine": "Ctrl+L", ... } }`, with the values of
-    `shortcuts.json`: a text, an array of texts, or "none".
+    `shortcuts.json`: a text, an array of texts, or "none" (in any case; an empty text is the same).
 
     Params:
         text = the file
@@ -35,14 +35,15 @@ ShortcutPreset parseShortcutPreset(string text, string defaultName) {
     import std.algorithm.sorting : sort;
     import std.array : array;
     import std.json : JSONType, JSONValue, parseJSON;
-    import std.string : chompPrefix;
+    import std.string : chompPrefix, strip;
+    import std.uni : sicmp;
     immutable JSONValue root = parseJSON(text.chompPrefix("\uFEFF"));
     ShortcutPreset res;
     const name = "name" in root;
     res.name = name && name.str.length ? name.str : defaultName;
     foreach (action, value; root["shortcuts"].object) {
         string[] keys = value.type == JSONType.array ? value.array.map!(v => v.str).array : [value.str];
-        res.items ~= ShortcutPresetItem(action, keys.filter!(key => key != NO_SHORTCUT).array);
+        res.items ~= ShortcutPresetItem(action, keys.map!(key => key.strip).filter!(key => key.length && sicmp(key, NO_SHORTCUT) != 0).array);
     }
     res.items.sort!((a, b) => a.action < b.action);
     return res;
@@ -88,9 +89,10 @@ ShortcutPreset[] userShortcutPresets(string dir) {
 
 unittest {
     import std.exception : assertThrown;
-    auto preset = parseShortcutPreset(`{"name": "My", "shortcuts": {"B": ["F1", "F2 F3"], "A": "Ctrl+K", "C": "none"}}`, "file");
+    auto preset = parseShortcutPreset(`{"name": "My", "shortcuts": {"B": ["F1", "F2 F3"], "A": "Ctrl+K", "C": "none", "D": " None", "E": ["", "F4 "]}}`, "file");
     assert(preset.name == "My");
-    assert(preset.items == [ShortcutPresetItem("A", ["Ctrl+K"]), ShortcutPresetItem("B", ["F1", "F2 F3"]), ShortcutPresetItem("C", null)]);
+    assert(preset.items == [ShortcutPresetItem("A", ["Ctrl+K"]), ShortcutPresetItem("B", ["F1", "F2 F3"]), ShortcutPresetItem("C", null),
+        ShortcutPresetItem("D", null), ShortcutPresetItem("E", ["F4"])]);
     assert(parseShortcutPreset("\uFEFF" ~ `{"shortcuts": {}}`, "file") == ShortcutPreset("file", null));
     foreach (text; ["", "[]", "{}", `{"shortcuts": 1}`, `{"shortcuts": {"A": 1}}`, `{"name": 1, "shortcuts": {}}`])
         assertThrown!Exception(parseShortcutPreset(text, "file"), text);

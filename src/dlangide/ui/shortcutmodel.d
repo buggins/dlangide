@@ -179,22 +179,27 @@ private bool typesWithAltGr(uint keyCode, uint flags) {
     return false;
 }
 
-/// `key` with Command instead of Ctrl; without a key code if it has no Ctrl, or macOS uses it: Command with Space
-/// (Spotlight), Q (quit), H (hide) and M (minimize)
+/// `key` with Command instead of Ctrl; without a key code if it has no Ctrl, or macOS uses one of its keys with Command:
+/// Q (quit, log out), Space (Spotlight), H (hide) and M (minimize)
 private Accelerator commandVariant(const Accelerator key) {
     static uint command(uint flags) {
         return flags & KeyFlag.Control ? (flags & ~KeyFlag.Control) | KeyFlag.Command : flags;
     }
-    if (!((key.keyFlags | key.secondKeyFlags) & KeyFlag.Control))
-        return Accelerator.init;
-    if (key.keyFlags == KeyFlag.Control) {
-        switch (key.keyCode) {
-            case KeyCode.SPACE, KeyCode.KEY_Q, KeyCode.KEY_H, KeyCode.KEY_M:
-                return Accelerator.init;
+    static bool isReserved(uint keyCode, uint flags) {
+        if (!(flags & KeyFlag.Control))
+            return false;
+        switch (keyCode) {
+            case KeyCode.KEY_Q:
+                return true;
+            case KeyCode.SPACE, KeyCode.KEY_H, KeyCode.KEY_M:
+                return !(flags & KeyFlag.Shift);
             default:
-                break;
+                return false;
         }
     }
+    if (!((key.keyFlags | key.secondKeyFlags) & KeyFlag.Control) || isReserved(key.keyCode, key.keyFlags)
+            || isReserved(key.secondKeyCode, key.secondKeyFlags))
+        return Accelerator.init;
     return Accelerator(key.keyCode, command(key.keyFlags), key.secondKeyCode, command(key.secondKeyFlags));
 }
 
@@ -539,20 +544,40 @@ class ShortcutModel {
         }
         foreach (entry; listed)
             entry._keys = null;
+        // `others`: the actions that have their shortcuts already
+        bool isTaken(ShortcutEntry entry, const Accelerator key, ShortcutEntry[] others) {
+            return entry._keys.any!(own => sameShortcut(own, key) || hidesShortcut(own, key))
+                || conflicts(entry, key).any!(e => others.canFind!(other => other is e));
+        }
         foreach (i, entry; listed) {
-            bool isTaken(const Accelerator key) {
-                return entry._keys.any!(own => sameShortcut(own, key) || hidesShortcut(own, key))
-                    || conflicts(entry, key).any!(e => listed[0 .. i].canFind!(before => before is e));
-            }
             foreach (key; keys[i]) {
-                if (isTaken(key)) {
+                if (isTaken(entry, key, listed[0 .. i]))
                     skipped ~= key.label ~ " ("d ~ entry.label ~ ")"d;
-                    continue;
+                else
+                    set(entry, entry._keys.length, key);
+            }
+        }
+        if (commandKeys) { // after all listed ones, which may have Command themselves
+            foreach (entry; listed) {
+                Accelerator[] ordered;
+                foreach (key; entry._keys.dup) {
+                    immutable Accelerator command = commandVariant(key);
+                    if (command.keyCode && check(entry, command) == ShortcutCheck.ok && !isTaken(entry, command, listed)) {
+                        set(entry, entry._keys.length, command);
+                        ordered ~= command; // the first one is in the menu, as for the defaults
+                    }
+                    ordered ~= key;
                 }
-                immutable Accelerator command = commandKeys ? commandVariant(key) : Accelerator.init;
-                if (command.keyCode && check(entry, command) == ShortcutCheck.ok && !isTaken(command))
-                    set(entry, entry._keys.length, command); // the first one is in the menu, as for the defaults
-                set(entry, entry._keys.length, key);
+                entry._keys = ordered;
+            }
+        }
+        foreach (i, entry; listed) { // all listed keys were taken: the default, where it is free, also
+            // from the variants with Command
+            if (entry._keys.length || !keys[i].length)
+                continue;
+            foreach (key; entry.defaults) {
+                if (!isTaken(entry, key, _entries))
+                    set(entry, entry._keys.length, key);
             }
         }
         foreach (e; _entries)
@@ -839,6 +864,12 @@ unittest {
     assert(skipped.length == 3 && skipped[0] == "Ctr+L (Open file)");
     assert(stop.keys == [Accelerator(KeyCode.KEY_K, ctrl), Accelerator(KeyCode.F8, 0)]);
     assert(open.keys == [ctrlO] && save.keys == [Accelerator(KeyCode.F6, 0)]);
+    // all listed ones are taken: the default, if it is free
+    skipped = model.applyPreset(ShortcutPreset("p", [
+        ShortcutPresetItem("IDEActions.DebugStop", ["F9", "Ctrl+S"]), ShortcutPresetItem("IDEActions.FileOpen", ["F9"]),
+        ShortcutPresetItem("IDEActions.FileSave", ["F9"]),
+    ]));
+    assert(skipped.length == 2 && open.keys == [ctrlO] && save.keys == [f2]);
     // changes after the preset
     assert(!model.customized);
     model.remove(open, 0);
@@ -857,6 +888,23 @@ unittest {
     model.applyPreset(ShortcutPreset("p", [ShortcutPresetItem("IDEActions.DebugStop", ["Ctrl+K Ctrl+C", "F8", "Ctrl+Space"])]));
     assert(stop.keys == [Accelerator(KeyCode.KEY_K, command, KeyCode.KEY_C, command), Accelerator(KeyCode.KEY_K, ctrl, KeyCode.KEY_C, ctrl),
         Accelerator(KeyCode.F8, 0), Accelerator(KeyCode.SPACE, ctrl)]);
+    // one that is listed with Command goes before a variant; neither key may be one that macOS uses
+    auto skipped = model.applyPreset(ShortcutPreset("p", [
+        ShortcutPresetItem("IDEActions.DebugStop", ["Ctrl+L", "Ctrl+K Ctrl+Q", "Ctrl+Shift+Q"]),
+        ShortcutPresetItem("IDEActions.FileOpen", [Accelerator(KeyCode.KEY_L, command).toString]),
+    ]));
+    assert(skipped == [] && model.find(IDEActions.FileOpen).keys == [Accelerator(KeyCode.KEY_L, command)]);
+    assert(stop.keys == [Accelerator(KeyCode.KEY_L, ctrl), Accelerator(KeyCode.KEY_K, ctrl, KeyCode.KEY_Q, ctrl),
+        Accelerator(KeyCode.KEY_Q, ctrl | KeyFlag.Shift)]);
+    // a default with Command doesn't come back if its key with Ctrl went to another action
+    auto both = (new Action(IDEActions.FileSaveAll, "a"d)).addAccelerator(KeyCode.KEY_E, command).addAccelerator(KeyCode.KEY_E, ctrl);
+    model.add(both, "File"d, "Save all"d);
+    model.applyPreset(ShortcutPreset("p", [
+        ShortcutPresetItem("IDEActions.DebugStop", ["F9"]), ShortcutPresetItem("IDEActions.FileSaveAll", ["F9"]),
+        ShortcutPresetItem("IDEActions.FileOpen", ["Ctrl+E"]),
+    ]));
+    assert(model.find(IDEActions.FileSaveAll).keys == []);
+    assert(model.find(IDEActions.FileOpen).keys == [Accelerator(KeyCode.KEY_E, command), Accelerator(KeyCode.KEY_E, ctrl)]);
 }
 
 /// The keys of menus, and an action's own keys
