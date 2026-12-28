@@ -25,10 +25,57 @@ enum BuildOperation {
     Test
 }
 
+/// a build type of DUB; the numbers are saved in the workspace settings
 enum BuildConfiguration {
     Debug,
     Release,
-    Unittest
+    Unittest,
+    ReleaseDebug,
+    Profile,
+    ProfileGC
+}
+
+struct BuildType {
+    BuildConfiguration config;
+    /// in the menu and the toolbar
+    dstring label;
+    /// for `dub --build=`
+    string dubName;
+    /// for "Run with rdmd"
+    string[] rdmdParams;
+}
+
+/// all build types, in the order of the menu and the toolbar
+immutable BuildType[] BUILD_TYPES = [
+    BuildType(BuildConfiguration.Debug, "Debug"d, "debug", ["-debug"]),
+    BuildType(BuildConfiguration.Release, "Release"d, "release", ["-release"]),
+    BuildType(BuildConfiguration.ReleaseDebug, "Release-debug"d, "release-debug", ["-release", "-g"]),
+    BuildType(BuildConfiguration.Unittest, "Unittest"d, "unittest", ["-unittest"]),
+    BuildType(BuildConfiguration.Profile, "Profile"d, "profile", ["-profile", "-g"]),
+    BuildType(BuildConfiguration.ProfileGC, "Profile-GC"d, "profile-gc", ["-profile=gc", "-g"]),
+];
+
+/// the index in BUILD_TYPES; Debug if `config` isn't a build type (it was read from a file)
+size_t buildTypeIndex(int config) {
+    foreach (i, ref type; BUILD_TYPES)
+        if (type.config == config)
+            return i;
+    return 0;
+}
+
+/// the build type for `config`, Debug if it isn't one
+ref immutable(BuildType) buildType(int config) {
+    return BUILD_TYPES[buildTypeIndex(config)];
+}
+
+unittest {
+    import std.traits : EnumMembers;
+    assert(BUILD_TYPES.length == EnumMembers!BuildConfiguration.length);
+    foreach (config; EnumMembers!BuildConfiguration)
+        assert(buildType(config).config == config);
+    // as saved by earlier versions
+    assert(buildType(1).dubName == "release" && buildType(2).dubName == "unittest");
+    assert(buildType(-1).config == BuildConfiguration.Debug && buildType(100).config == BuildConfiguration.Debug);
 }
 
 

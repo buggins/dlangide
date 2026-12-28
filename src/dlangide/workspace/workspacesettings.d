@@ -242,10 +242,9 @@ class WorkspaceSettings : SettingsFile {
             _files ~= file;
         }
         _buildConfiguration = cast(int)_setting.getInteger("buildConfiguration", 0);
-        if (_buildConfiguration < 0)
-            _buildConfiguration = 0;
-        if (_buildConfiguration > 2)
-            _buildConfiguration = 2;
+        // another number, e.g. a build type of a later version: Debug
+        import dlangide.workspace.workspace : buildType;
+        _buildConfiguration = buildType(_buildConfiguration).config;
     }
 
     override void updateDefaults() {

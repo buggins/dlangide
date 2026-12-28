@@ -47,6 +47,38 @@ dstring replaceVars(dstring source, dstring[dstring] valueMap) {
     return cast(dstring)res;
 }
 
+/// the compiler of the Profile-GC build in DUB's log if it can't profile the GC, e.g. "ldc2"; null for DMD, also under
+/// another name, e.g. "dmd-2.112", and if there is no such build
+private string compilerWithoutGCProfile(string log) {
+    import std.path : baseName;
+    import std.regex : ctRegex, matchFirst;
+    // the project's commands can run other builds before it
+    static immutable regex = ctRegex!(`"profile-gc" build using (.+?) for [\w, ]+\.`);
+    auto m = matchFirst(log, regex);
+    if (!m)
+        return null;
+    string name = m[1].replace("\\", "/").baseName;
+    string lower = name.toLower;
+    foreach (other; ["ldc", "ldmd", "gdc", "gdmd"])
+        if (lower.canFind(other))
+            return name;
+    return null;
+}
+
+unittest {
+    static string check(string compiler) {
+        return compilerWithoutGCProfile("    Starting Performing \"profile-gc\" build using " ~ compiler ~ " for x86_64.\n    Building x");
+    }
+    assert(check("/usr/bin/gdc") == "gdc" && check("ldc2") == "ldc2" && check(`C:\D 1\LDMD2.EXE`) == "LDMD2.EXE");
+    assert(check("dmd") is null && check("/usr/bin/dmd-2.112") is null && check(`C:\D\DMD.EXE`) is null);
+    assert(check("/opt/ldc/../dmd2/bin/dmd") is null);
+    assert(compilerWithoutGCProfile("Performing \"debug\" build using ldc2 for x86_64.\n"
+        ~ "Performing \"profile-gc\" build using dmd for x86, x86_mscoff.\r\n") is null);
+    assert(compilerWithoutGCProfile("Performing \"debug\" build using dmd for x86_64.\n"
+        ~ "Performing \"profile-gc\" build using ldc2 for x86_64.\n") == "ldc2");
+    assert(compilerWithoutGCProfile("Error") is null);
+}
+
 class Builder : BackgroundOperationWatcher {
     protected Project _project;
     protected ExternalProcess _extprocess;
@@ -224,18 +256,8 @@ class Builder : BackgroundOperationWatcher {
                 if (_buildOp != BuildOperation.Clean && _buildOp != BuildOperation.Upgrade) {
                     if (string name = _project.embeddedSubpackageName) // else dub takes the main package of the folder
                         params ~= (":" ~ name).dup;
-                    if (_buildOp != BuildOperation.Test) switch (_buildConfig) { // tests have a build type of their own
-                        default:
-                        case BuildConfiguration.Debug:
-                            params ~= "--build=debug".dup;
-                            break;
-                        case BuildConfiguration.Release:
-                            params ~= "--build=release".dup;
-                            break;
-                        case BuildConfiguration.Unittest:
-                            params ~= "--build=unittest".dup;
-                            break;
-                    }
+                    if (_buildOp != BuildOperation.Test) // tests have a build type of their own
+                        params ~= ("--build=" ~ buildType(_buildConfig).dubName).dup;
                     if (!_additionalParams.empty)
                         params ~= _additionalParams.dup;
                 }
@@ -277,6 +299,13 @@ class Builder : BackgroundOperationWatcher {
         }
         if (state == ExternalProcessState.Stopped) {
             _exitCode = _extprocess.result;
+            if (_exitCode == 0 && _buildConfig == BuildConfiguration.ProfileGC && !_abandoned
+                    && _buildOp.among(BuildOperation.Build, BuildOperation.Rebuild, BuildOperation.Run)) {
+                pollText();
+                string compiler = compilerWithoutGCProfile(_log.compilerLogText.to!string);
+                if (compiler.length)
+                    _box.writeText(trMsg("MSG_PROFILE_GC_NEEDS_DMD", "compiler", compiler) ~ "\n"d);
+            }
             _box.writeText(trMsg("MSG_BUILDER_FINISHED", "code", _extprocess.result) ~ "\n"d);
             _finished = true;
             return;
