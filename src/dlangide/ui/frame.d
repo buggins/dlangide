@@ -57,6 +57,7 @@ import std.algorithm : equal, endsWith;
 import std.array : empty;
 import std.string : split;
 import std.path;
+import dlangide.mcp.buildoptions : BuildChoice, BuildOptions, CompilerInfo, resolve;
 import dlangide.mcp.server : emptyJsonObject, McpCall;
 import dlangide.mcp.session;
 import dlangide.mcp.stdio : McpStreams, surviveTermination;
@@ -3682,9 +3683,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /// `automatic`: a build in the background (#784): it leaves the tabs, the focus and the last build's messages alone
     /// until its own are known. `ended` is called with dub's exit code when the build is over, int.min if it was cancelled
-    /// or dub didn't start. Returns false if the build isn't started
+    /// or dub didn't start. `other`: used instead of the selected compiler, configuration and build type. Returns false if the
+    /// build isn't started
     private bool startBuild(BuildOperation buildOp, Project project, BuildResultListener listener, bool automatic,
-            void delegate(int exitCode) ended = null) {
+            void delegate(int exitCode) ended = null, const(BuildChoice)* other = null) {
         if (!listener) {
             if (buildOp == BuildOperation.Upgrade || buildOp == BuildOperation.Build || buildOp == BuildOperation.Rebuild) {
                 listener = delegate(int result) {
@@ -3698,10 +3700,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             }
         }
         ProjectSettings projectSettings = project.settings;
-        string toolchain = projectSettings.getToolchain(_settings);
+        immutable BuildChoice choice = other ? *other
+            : BuildChoice(projectSettings.toolchain, project.projectConfiguration, currentWorkspace.buildConfiguration);
+        string toolchain = projectSettings.getToolchain(_settings, choice.toolchain);
         string arch = projectSettings.getArch(_settings);
         string dubExecutable = _settings.dubExecutable;
-        string dubAdditionalParams = projectSettings.getDubAdditionalParams(_settings);
+        string dubAdditionalParams = projectSettings.getDubAdditionalParams(_settings, choice.toolchain);
 
         if ((buildOp == BuildOperation.Build || buildOp == BuildOperation.Rebuild || buildOp == BuildOperation.Clean || buildOp == BuildOperation.Run)
                 && executableInUse(project)) {
@@ -3726,8 +3730,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             import std.array : join;
             import std.conv : to;
             import std.datetime.systime : Clock;
-            immutable string params = [project.filename, project.projectConfiguration.name,
-                currentWorkspace.buildConfiguration.to!string, toolchain, arch, dubAdditionalParams,
+            immutable string params = [project.filename, choice.configuration.name,
+                choice.type.to!string, toolchain, arch, dubAdditionalParams,
                 textOfFile(project.filename)].join("\n"); // (its versions etc. also apply to its dependencies)
             // with the dependencies' versions and folders, which dub can write
             string buildSettings() { return params ~ "\n" ~ selectedVersions(project); }
@@ -3788,7 +3792,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             };
         }
 
-        Builder op = new Builder(this, project, _logPanel, project.projectConfiguration, currentWorkspace.buildConfiguration, buildOp, 
+        Builder op = new Builder(this, project, _logPanel, choice.configuration, choice.type, buildOp, 
             dubExecutable, dubAdditionalParams,
             toolchain,
             arch,
@@ -4216,7 +4220,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             if (_projectConfigurationCombo) {
                 _projectConfigurationCombo.enabled = true;
                 _projectConfigurationCombo.itemClick.clear();
-                dstring[] items = projectConfigurationComboItems(currentWorkspace.startupProject.configurationNames);
+                StringListValue[] items;
+                foreach (name; projectConfigurationComboItems(currentWorkspace.startupProject.configurationNames))
+                    items ~= StringListValue(0, name);
+                // in place: with dstring[] the data of a list that is open would be destroyed (an agent can change them, #807)
                 _projectConfigurationCombo.items = items;
                 _projectConfigurationCombo.selectedItemIndex = currentWorkspace.startupProject.projectConfigurationIndex;
                 _projectConfigurationCombo.itemClick = delegate(Widget source, int index) {
@@ -4356,6 +4363,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         /// it runs the tests, at most `seconds` with their build
         bool test;
         int seconds;
+        BuildOptions options;
         MonoTime end;
         /// why it was stopped, null if it wasn't
         string stopped;
@@ -4366,12 +4374,88 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     private ulong _mcpBuildTimer;
     private string _mcpProgress;
 
-    void mcpBuild(McpCall call, string projectName, bool rebuild) {
-        addMcpBuild(McpBuild(call, projectName, rebuild));
+    void mcpBuild(McpCall call, string projectName, bool rebuild, BuildOptions options) {
+        addMcpBuild(McpBuild(call, projectName, rebuild, false, 0, options));
     }
 
-    void mcpTest(McpCall call, string projectName, int seconds) {
-        addMcpBuild(McpBuild(call, projectName, false, true, seconds));
+    void mcpTest(McpCall call, string projectName, int seconds, BuildOptions options) {
+        addMcpBuild(McpBuild(call, projectName, false, true, seconds, options));
+    }
+
+    CompilerInfo[] mcpCompilers(out string selected) {
+        import dlangui.core.files : findExecutablePath;
+        if (currentWorkspace && currentWorkspace.startupProject)
+            selected = currentWorkspace.startupProject.settings.toolchain;
+        CompilerInfo[] res;
+        foreach (ref t; TOOLCHAINS) {
+            if (t.id == "default")
+                continue;
+            string executable = _settings.getToolchainCompilerExecutable(t.id);
+            string path = executableExists(executable) ? findExecutablePath(executable) : null;
+            res ~= CompilerInfo(t.id, executable, executableExists(executable) && !path ? executable : path);
+        }
+        return res;
+    }
+
+    void mcpSetBuildOptions(McpCall call, string projectName, BuildOptions options) {
+        import std.algorithm : any;
+        string error;
+        Project project = mcpProject(projectName, error);
+        BuildChoice choice;
+        if (project)
+            error = resolve(options, project, currentWorkspace.buildConfiguration, &toolchainFound, choice);
+        // the menu is disabled then too; a dialog can show the project's settings and would write the old ones back
+        if (!error && !options.empty) {
+            if (window.hasModalWindowsAbove())
+                error = "Not changed: a dialog is open in DlangIDE. The user has to close it first.";
+            else if (_autoBuilder || _currentBackgroundOperation || _afterAutoBuild || _restartAfter || _restartProject
+                    || _mcpBuilds.any!(b => !b.call.done)) // also a command of the user that waits for the automatic build
+                error = "Not changed: a build or another task runs in DlangIDE. Try again when it has ended.";
+        }
+        if (error) {
+            call.fail(error);
+            return;
+        }
+        if (options.compiler)
+            setToolchain(project, choice.toolchain);
+        if (options.configuration) {
+            project.projectConfiguration = choice.configuration.name;
+            updateProjectConfigurations();
+        }
+        if (options.buildType)
+            setBuildType(choice.type);
+        call.succeed(JSONValue(["project": project.name8, "compiler": choice.toolchain, "configuration": choice.configuration.name,
+            "buildType": buildType(choice.type).dubName]));
+    }
+
+    void mcpReadConfigurations() {
+        if (!currentWorkspace)
+            return;
+        foreach (p; currentWorkspace.projects)
+            if (!p.isDependency && p.reloadConfigurations() && p is currentWorkspace.startupProject)
+                updateProjectConfigurations();
+    }
+
+    /// the project the agent names, the startup project without a name; null and `error` if there is none
+    private Project mcpProject(string name, out string error) {
+        if (!currentWorkspace) {
+            error = "No workspace is open in DlangIDE";
+            return null;
+        }
+        mcpReadConfigurations();
+        Project project = name.length ? null : currentWorkspace.startupProject;
+        string names;
+        foreach (p; currentWorkspace.projects) {
+            if (p.isDependency)
+                continue;
+            names ~= (names.length ? ", " : "") ~ p.name8;
+            if (name.length && p.name8 == name)
+                project = p;
+        }
+        if (!project)
+            error = (name.length ? "There is no project " ~ name : "There is no startup project")
+                ~ " in the workspace. Projects: " ~ names;
+        return project;
     }
 
     private void addMcpBuild(McpBuild build) {
@@ -4431,28 +4515,22 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /// returns why it can't be started
     private string startMcpBuild(McpBuild build) {
-        if (!currentWorkspace)
-            return "No workspace is open in DlangIDE";
+        string error;
+        Project project = mcpProject(build.projectName, error);
+        if (!project)
+            return error;
+        BuildChoice choice;
+        error = resolve(build.options, project, currentWorkspace.buildConfiguration, &toolchainFound, choice);
+        if (error)
+            return error;
         if (_debugHandler)
             return "Not built: a program is being debugged in DlangIDE. The user has to end the debug session first.";
-        Project project = build.projectName.length ? null : currentWorkspace.startupProject;
-        string names;
-        foreach (p; currentWorkspace.projects) {
-            if (p.isDependency)
-                continue;
-            names ~= (names.length ? ", " : "") ~ p.name8;
-            if (build.projectName.length && p.name8 == build.projectName)
-                project = p;
-        }
-        if (!project)
-            return (build.projectName.length ? "There is no project " ~ build.projectName : "There is no startup project")
-                ~ " in the workspace. Projects: " ~ names;
         if (string file = saveAllForAgent()) {
             _logPanel.logLine(trMsg("MSG_BUILD_NOT_SAVED", "file", file));
             return "Not built: " ~ file ~ " has unsaved changes in DlangIDE that couldn't be saved. If the file was changed on"
                 ~ " disk as well, the user has to choose a version in DlangIDE.";
         }
-        if (project is currentWorkspace.startupProject && !build.test)
+        if (project is currentWorkspace.startupProject && !build.test && build.options.empty)
             dropAutoBuildRequest(); // this build has the saved changes
         _logPanel.activateLogTab();
         Workspace workspace = currentWorkspace;
@@ -4461,7 +4539,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             delegate(int result) {
                 if (!result && !build.test)
                     refreshProject(project); // as after the user's builds; a failed one doesn't move the user's caret
-            }, false, delegate(int exitCode) { mcpBuildEnded(workspace, project, exitCode); });
+            }, false, delegate(int exitCode) { mcpBuildEnded(workspace, project, exitCode); }, &choice);
         if (!started)
             return "Not built: the program that would be built is running";
         _mcpBuilder = _currentBackgroundOperation;

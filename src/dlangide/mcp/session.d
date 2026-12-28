@@ -1,6 +1,7 @@
 /// The MCP server of a running IDE (#807): connects the transport, the protocol and the IDE
 module dlangide.mcp.session;
 
+import dlangide.mcp.buildoptions;
 import dlangide.mcp.server;
 import dlangide.mcp.stdio;
 import dlangide.mcp.symbols : McpSymbolTools;
@@ -14,10 +15,16 @@ import std.json;
 interface McpHost {
     /// the open workspace, null if there is none
     @property Workspace mcpWorkspace();
+    /// reads the projects' configurations again: the agent can have changed their files
+    void mcpReadConfigurations();
     /// builds a project (null: the startup project) and answers the call when the build has ended
-    void mcpBuild(McpCall call, string projectName, bool rebuild);
+    void mcpBuild(McpCall call, string projectName, bool rebuild, BuildOptions options);
     /// runs the tests of a project (null: the startup project), at most `seconds` with their build
-    void mcpTest(McpCall call, string projectName, int seconds);
+    void mcpTest(McpCall call, string projectName, int seconds, BuildOptions options);
+    /// selects the options in the IDE, all or none, and answers the call
+    void mcpSetBuildOptions(McpCall call, string projectName, BuildOptions options);
+    /// the compilers set in the preferences, and the one of the startup project (null without a project)
+    CompilerInfo[] mcpCompilers(out string selected);
     /// the result of the last build
     JSONValue mcpLastBuild();
     @property DCDInterface mcpDcd();
@@ -75,20 +82,23 @@ final class McpSession {
         McpTool info = {
             name: "workspace_info",
             title: "Workspace information",
-            description: "The D workspace open in DlangIDE: its DUB projects with their configurations, source folders and"
-                ~ " dependencies (name, version, source folders). Use it to find out what belongs to the workspace and where"
+            description: "The D workspace open in DlangIDE: its DUB projects with their configurations, source folders,"
+                ~ " selected compiler and dependencies (name, version, source folders), and the build types. Use it to find out what belongs to the workspace and where"
                 ~ " the sources of a used library are.",
             outputSchema: WORKSPACE_INFO_SCHEMA,
             readOnly: true
         };
-        info.run = (McpCall call) { call.succeed(workspaceInfo(_host.mcpWorkspace)); };
+        info.run = (McpCall call) {
+            _host.mcpReadConfigurations();
+            call.succeed(workspaceInfo(_host.mcpWorkspace));
+        };
         _server.addTool(info);
 
         McpTool build = {
             name: "build",
             title: "Build",
-            description: "Builds a project of the workspace with DUB in DlangIDE, with the configuration and build type selected"
-                ~ " there, and returns the errors, warnings and deprecations with their places in the files. Unsaved changes of the"
+            description: "Builds a project of the workspace with DUB in DlangIDE, with the compiler, configuration and build"
+                ~ " type selected there unless others are given for this build, and returns the errors, warnings and deprecations with their places in the files. Unsaved changes of the"
                 ~ " user are saved first. Runs the commands in the project's dub.json, if any.",
             inputSchema: BUILD_INPUT_SCHEMA,
             outputSchema: BUILD_SCHEMA
@@ -107,6 +117,28 @@ final class McpSession {
         };
         tests.run = &runTests;
         _server.addTool(tests);
+
+        McpTool compilers = {
+            name: "list_compilers",
+            title: "Compilers",
+            description: "The D compilers DlangIDE can build with: whether they are installed, their paths and versions, and the one"
+                ~ " selected for the startup project.",
+            outputSchema: COMPILERS_SCHEMA,
+            readOnly: true
+        };
+        compilers.run = &listCompilers;
+        _server.addTool(compilers);
+
+        McpTool options = {
+            name: "set_build_options",
+            title: "Select build options",
+            description: "Changes the compiler and configuration of a project, and the build type of all projects, that are selected in"
+                ~ " DlangIDE, also for the user's builds. What is left out stays. For a single build use the parameters of `build`.",
+            inputSchema: BUILD_OPTIONS_INPUT_SCHEMA,
+            outputSchema: BUILD_OPTIONS_SCHEMA
+        };
+        options.run = &setBuildOptions;
+        _server.addTool(options);
 
         McpTool errors = {
             name: "get_errors",
@@ -135,11 +167,55 @@ final class McpSession {
         return true;
     }
 
+    /// false if the call was answered: the options are wrong
+    private static bool optionArguments(McpCall call, out BuildOptions options) {
+        if (string error = readBuildOptions(call.arguments, options)) {
+            call.fail(error);
+            return false;
+        }
+        return true;
+    }
+
+    private void setBuildOptions(McpCall call) {
+        string project;
+        BuildOptions options;
+        if (projectArgument(call, project) && optionArguments(call, options))
+            _host.mcpSetBuildOptions(call, project, options);
+    }
+
+    private void listCompilers(McpCall call) {
+        import core.thread : Thread;
+        string selected;
+        CompilerInfo[] compilers = _host.mcpCompilers(selected);
+        // starting them can take a while
+        auto thread = new Thread(() {
+            JSONValue result;
+            string error;
+            try
+                result = compilerList(compilers, selected);
+            catch (Exception e) // the call must be answered
+                error = "The compilers couldn't be started: " ~ e.msg;
+            post(() {
+                if (error)
+                    call.fail(error);
+                else
+                    call.succeed(result);
+            });
+        });
+        thread.isDaemon = true;
+        thread.start();
+    }
+
     private void runTests(McpCall call) {
         string project;
+        BuildOptions options;
         int seconds = 600;
-        if (!projectArgument(call, project))
+        if (!projectArgument(call, project) || !optionArguments(call, options))
             return;
+        if (options.configuration || options.buildType) {
+            call.fail("run_tests can't choose a configuration or build type: `dub test` uses its own for the tests");
+            return;
+        }
         if (JSONValue* t = "timeout" in call.arguments) {
             if (t.type != JSONType.integer || t.integer < 1 || t.integer > MAX_TEST_SECONDS) {
                 call.fail("timeout must be a number of seconds from 1 to 3600");
@@ -147,13 +223,14 @@ final class McpSession {
             }
             seconds = cast(int)t.integer;
         }
-        _host.mcpTest(call, project, seconds);
+        _host.mcpTest(call, project, seconds, options);
     }
 
     private void runBuild(McpCall call) {
         string project;
         bool rebuild;
-        if (!projectArgument(call, project))
+        BuildOptions options;
+        if (!projectArgument(call, project) || !optionArguments(call, options))
             return;
         if (JSONValue* r = "rebuild" in call.arguments) {
             if (r.type != JSONType.true_ && r.type != JSONType.false_) {
@@ -162,6 +239,6 @@ final class McpSession {
             }
             rebuild = r.type == JSONType.true_;
         }
-        _host.mcpBuild(call, project, rebuild);
+        _host.mcpBuild(call, project, rebuild, options);
     }
 }

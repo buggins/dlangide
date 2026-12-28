@@ -77,8 +77,12 @@ class ProjectSettings : SettingsFile {
 
     /// compiler executable for the project's toolchain, or null to let DUB choose
     string getToolchain(IDESettings idesettings) {
-        string cfg = buildSettings.getString("toolchain");
-        if (cfg.empty || cfg.equal("default")) {
+        return getToolchain(idesettings, toolchain);
+    }
+
+    /// ditto, for the toolchain `cfg` instead of the project's
+    static string getToolchain(IDESettings idesettings, string cfg) {
+        if (cfg.equal("default")) {
             // DUB tries dmd first: use the DMD executable from Preferences if it was set (#364),
             // otherwise DUB finds a compiler in PATH
             string dmd = idesettings.getToolchainCompilerExecutable("dmd");
@@ -88,7 +92,11 @@ class ProjectSettings : SettingsFile {
     }
 
     string getDubAdditionalParams(IDESettings idesettings) {
-        string cfg = buildSettings.getString("toolchain");
+        return getDubAdditionalParams(idesettings, toolchain);
+    }
+
+    /// ditto, for the toolchain `cfg` instead of the project's
+    string getDubAdditionalParams(IDESettings idesettings, string cfg) {
         string globalparams = idesettings.dubAdditionalParams;
         string globaltoolchainparams = idesettings.getToolchainAdditionalDubParams(cfg);
         string projectparams = buildSettings.getString("dub_additional_params", "");

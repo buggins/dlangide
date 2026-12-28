@@ -1033,6 +1033,31 @@ class Project : WorkspaceItem {
 
     }
 
+    /// reads the configurations from the project file again; true if they changed. A file that can't be read, e.g. while it is
+    /// written, changes nothing
+    bool reloadConfigurations() {
+        auto file = new SettingsFile();
+        // without its name it isn't complete: the beginning of a dub.sdl is valid, too
+        if (!file.load(packageFile) || !file.setting.getString("name").length)
+            return false;
+        Setting setting = file.setting;
+        if (_isEmbeddedSubproject) {
+            setting = null;
+            Setting subpackages = file.setting.objectByPath("subPackages");
+            if (subpackages && subpackages.isArray)
+                foreach (i; 0 .. cast(int)subpackages.length)
+                    if (subpackages[i] && subpackages[i].isObject && subpackages[i].getString("name") == embeddedSubpackageName)
+                        setting = subpackages[i];
+            if (!setting)
+                return false;
+        }
+        ProjectConfiguration[] configurations = ProjectConfiguration.load(setting);
+        if (configurations == _configurations)
+            return false;
+        _configurations = configurations;
+        return true;
+    }
+
     override bool save(string fname = null) {
         if (_isEmbeddedSubproject)
             return false;
