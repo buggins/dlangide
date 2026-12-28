@@ -154,7 +154,7 @@ def test_build(program):
             with open(source, "w") as f:
                 f.write(text)
 
-        def call(name, **arguments):
+        def call(name, /, **arguments):
             return server.request("tools/call", {"name": name, "arguments": arguments,
                                                  "_meta": {"progressToken": "p"}})["result"]
 
@@ -211,6 +211,102 @@ def test_build(program):
         server.close()
 
 
+def test_symbols(program):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        make_project(directory)
+        source = os.path.join(directory, "source", "app.d")
+        library = os.path.join(directory, "lib", "source", "mcplib.d")
+        with open(library, "w") as f:
+            f.write("module mcplib;\n\n/// Doubles a number.\nint twice(int n) {\n    return n * 2;\n}\n\n"
+                    "/// A thing.\nclass LibraryThing {\n    int size;\n}\n")
+        with open(source, "w") as f:
+            f.write("import mcplib;\n\nvoid main() {\n    int a = twice(1);\n    int b = twice(a);\n}\n")
+        server = Server(program, "--mcp", directory)
+        initialize(server)
+
+        def call(name, /, **arguments):
+            return server.request("tools/call", {"name": name, "arguments": arguments,
+                                                 "_meta": {"progressToken": "p"}})["result"]
+
+        def good(name, /, **arguments):
+            result = call(name, **arguments)
+            assert not result["isError"], result
+            return result["structuredContent"]
+
+        place = good("find_definition", file=source, line=4, name="twice")
+        assert os.path.samefile(place["file"], library) and (place["line"], place["column"]) == (4, 5), place
+        assert place["text"] == "int twice(int n) {", place
+        doc = good("get_documentation", file=source, line=5, name="mcplib.twice")
+        assert doc["documentation"] == ["Doubles a number."] and doc["line"] == 4, doc
+        uses = good("find_references", file=library, line=4, name="twice")
+        found = sorted((os.path.basename(r["file"]), r["line"], r["declaration"]) for r in uses["references"])
+        assert found == [("app.d", 4, False), ("app.d", 5, False), ("mcplib.d", 4, True)], uses
+        assert uses["count"] == 3 and uses["references"][0]["resolved"] and uses["skippedFiles"] == [], uses
+        types = good("find_type", name="LibraryTh")
+        assert types["types"][0]["name"] == "LibraryThing" and types["types"][0]["container"] == "mcplib", types
+        outline = good("file_outline", file=os.path.join("lib", "source", "mcplib.d"))  # relative to the workspace
+        assert [d["name"] for d in outline["declarations"]] == ["twice", "LibraryThing", "size"], outline
+        assert outline["declarations"][2]["container"] == "LibraryThing", outline
+
+        # changed on disk, as an agent does
+        with open(library, "w") as f:
+            f.write("module mcplib;\n\n\n\n\nint twice(int n) { return n; }\n")
+        os.utime(library, (time.time() + 5, time.time() + 5))
+        assert good("find_definition", file=source, line=4, name="twice")["line"] == 6
+
+        # a file DCD knows only through another one, and a new file in the library
+        for name, text in (("inner", "module inner;\n\n\n\nstruct Inner {\n    int size;\n}\n"),
+                           ("outer", "module outer;\nimport inner;\nstruct Outer {\n    Inner field;\n}\n"
+                                     "struct Other {\n    int size;\n}\n")):
+            with open(os.path.join(directory, "lib", "source", name + ".d"), "w") as f:
+                f.write(text)
+        with open(source, "w") as f:
+            f.write("import outer;\nvoid main() {\n    Outer o;\n    Other p;\n    o.field.size = p.size;\n}\n")
+        assert good("find_definition", file=source, line=5, name="field.size")["line"] == 6
+        assert good("find_definition", file=source, line=5, name="p.size")["line"] == 7
+        result = call("find_definition", file=source, line=5, name="size")
+        assert result["isError"] and "o.field.size" in result["content"][0]["text"], result
+        inner = os.path.join(directory, "lib", "source", "inner.d")
+        with open(inner, "w") as f:
+            f.write("module inner; struct Inner { int size; }\n")
+        os.utime(inner, (time.time() + 9, time.time() + 9))
+        place = good("find_definition", file=source, line=5, name="field.size")
+        assert (place["line"], place["column"]) == (1, 34), place
+        uses = good("find_references", file=inner, line=1, name="size")
+        assert sorted(os.path.basename(r["file"]) for r in uses["references"]) == ["app.d", "inner.d"], uses
+
+        if os.name != "nt":  # links need a permission there
+            link = directory + "-link"
+            os.symlink(directory, link)
+            try:
+                outline = good("file_outline", file=os.path.join(link, "source", "app.d"))
+                assert outline["declarations"][0]["name"] == "main", outline
+            finally:
+                os.remove(link)
+            os.symlink(os.path.abspath(__file__), os.path.join(directory, "source", "link.d"))
+            assert call("file_outline", file=os.path.join(directory, "source", "link.d"))["isError"]
+            os.remove(os.path.join(directory, "source", "link.d"))
+            with tempfile.TemporaryDirectory() as other:
+                with open(os.path.join(other, "far.d"), "w") as f:
+                    f.write("int size;\nstruct FarAway {}\n")
+                os.symlink(os.path.join(other, "far.d"), os.path.join(directory, "source", "link.d"))
+                uses = good("find_references", file=inner, line=1, name="size")
+                assert not any(r["file"].endswith("link.d") for r in uses["references"]), uses
+                os.remove(os.path.join(directory, "source", "link.d"))
+
+        result = call("find_definition", file=source, line=2, name="size")
+        assert result["isError"] and "with it: 5" in result["content"][0]["text"], result
+        with tempfile.TemporaryDirectory() as other:
+            outside = os.path.join(other, "secret.d")
+            with open(outside, "w") as f:
+                f.write("int secret;\n")
+            for tool in ("file_outline", "find_definition"):
+                assert call(tool, file=outside, line=1, name="secret")["isError"]
+        assert call("find_definition", file=source, line=0, name="twice")["isError"]
+        assert call("find_type")["isError"]
+        server.close()
+
+
 def test_modern(program):
     server = Server(program, "--mcp=stdio")
     result = server.modern_request("server/discover")["result"]
@@ -229,7 +325,7 @@ def test_refused(program):
 
 def main():
     program = os.path.abspath(sys.argv[1])
-    for test in test_refused, test_handshake, test_modern, test_build:
+    for test in test_refused, test_handshake, test_modern, test_build, test_symbols:
         test(program)
         print(test.__name__, "ok", flush=True)
 

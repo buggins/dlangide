@@ -10,6 +10,7 @@ import core.thread;
 import std.typecons;
 import std.conv;
 import std.string;
+import std.datetime : Clock, seconds, SysTime;
 
 import std.experimental.allocator;
 import std.experimental.allocator.mallocator;
@@ -17,6 +18,7 @@ import std.experimental.allocator.gc_allocator;
 
 import dcd.server.autocomplete;
 import dcd.common.messages;
+import dlangide.tools.d.symbollookup : SymbolLookup;
 import dsymbol.modulecache;
 public import dlangide.tools.d.dcdreferences : ReferenceTarget, SymbolReference;
 import dlangide.tools.d.dcdreferences;
@@ -178,10 +180,14 @@ class DCDInterface : Thread {
     /// the types of each file read by Open Type, by `fileKey`, kept while the file's size and time stay (DCD thread
     /// only, #750)
     private CachedTypes[string] _typeCache;
+    /// when the module cache was still empty, and the times of the files `readChangedFiles` has seen since, by `fileKey`
+    private SysTime _started;
+    private SysTime[string] _fileTimes;
 
     this() {
         super(&threadFunc);
         _queue = new BlockingQueue!DCDTask();
+        _started = Clock.currTime;
         _currentTaskLock = new Object;
         name = "DCDthread";
         start();
@@ -275,6 +281,46 @@ class DCDInterface : Thread {
         }
     }
 
+    /// puts files changed on disk into the module cache again. DCD does this itself only for the modules a file imports, not
+    /// for those imported by them: their declarations would be found at their old places (DCD thread only)
+    private void readChangedFiles(string[] files, string[] importPaths) {
+        import dlangide.ui.renamefolder : isInFolder;
+        import std.file : DirEntry;
+        import std.path : baseName, dirName, relativePath, stripExtension;
+        import std.array : replace;
+        ModuleCache* cache = getModuleCache(importPaths);
+        foreach (file; files) {
+            try {
+                auto entry = DirEntry(file);
+                SysTime time = entry.timeLastModified;
+                string key = fileKey(file);
+                SysTime* known = key in _fileTimes;
+                immutable bool changed = known ? *known != time : time > _started - 2.seconds;
+                _fileTimes[key] = time;
+                if (!changed || !entry.size) // DCD doesn't get over an empty file (its recursion guard stays)
+                    continue;
+                string location = file;
+                foreach (path; importPaths) {
+                    if (!isInFolder(file, normalizedFileName(path)))
+                        continue;
+                    // the spelling DCD has made from the module's name, the key in its cache
+                    string name = relativePath(file, normalizedFileName(path)).stripExtension.replace("\\", "/");
+                    if (name.baseName == "package" && name.dirName != ".")
+                        name = name.dirName;
+                    string found = cache.resolveImportLocation(name).data;
+                    if (found.length && sameFile(normalizedFileName(found), file)) {
+                        location = found;
+                        break;
+                    }
+                }
+                cache.cacheModule(location);
+            } catch (Exception e) {
+                // swallowed: a file that is deleted meanwhile or can't be read is no reason not to look in the others
+                Log.w("DCD: can't read ", file, " again: ", e.msg);
+            }
+        }
+    }
+
     import dsymbol.modulecache;
 
     protected string dumpContext(string content, int pos) {
@@ -356,6 +402,38 @@ class DCDInterface : Thread {
     DCDTask getDocComments(CustomEventTarget guiExecutor, string[] importPaths, string filename, string content, int index, void delegate(DocCommentsResultSet output) callback) {
         debug(DCD) Log.d("getDocComments: ", dumpContext(content, index));
         DocCommentsTask task = new DocCommentsTask(guiExecutor, importPaths, filename, content, index, callback);
+        _queue.put(task);
+        return task;
+    }
+
+    /// the declaration and documentation of the symbol `name` in the line `line` (0-based) of `fileName`, read from disk
+    /// (the MCP server's tools, #807), after files of `files` changed on disk were read again; `callback` is called in the UI thread, never after the task is cancelled
+    DCDTask lookupSymbol(CustomEventTarget guiExecutor, string[] importPaths, string fileName, int line, string name,
+            bool withDocumentation, string[] files, void delegate(SymbolLookup result) callback) {
+        static import dlangide.tools.d.symbollookup;
+        class LookupTask : DCDTask {
+            private SymbolLookup _result;
+            this() {
+                super(guiExecutor, importPaths, fileName, null, 0);
+            }
+            override void createRequest() {}
+            override void performRequest() {
+                import std.file : read;
+                static string readFile(string name) { return cast(string)read(name); }
+                import std.functional : toDelegate;
+                try {
+                    readChangedFiles(files, _importPaths);
+                    _result = dlangide.tools.d.symbollookup.lookupSymbol(*getModuleCache(_importPaths), _importPaths, _filename,
+                        readFile(_filename), line, name, withDocumentation, toDelegate(&readFile));
+                } catch (Exception e) {
+                    _result = SymbolLookup(e.msg); // e.g. a file that can't be read
+                }
+            }
+            override void postResults() {
+                callback(_result);
+            }
+        }
+        auto task = new LookupTask;
         _queue.put(task);
         return task;
     }

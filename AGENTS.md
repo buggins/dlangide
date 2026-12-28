@@ -327,6 +327,10 @@ window opens as usual. Not in the console version.
   one doesn't move their caret. `get_errors`: the issues of the Errors tab; `_lastBuiltProject` is null before the first build
   and while one runs.
 - Setting `common/saveBeforeBuild` (off; always on with `--mcp`): `savedBeforeBuild()` before builds and runs the user starts.
+- `symbols.d`: the tools for symbols, all through `DCDInterface` in the DCD thread. They read the files as saved, not the
+  editors' text, and only files under the projects' folders and import paths. A symbol is given by file, line and name
+  (`tools/d/symbollookup.d`): agents count columns badly. Links are followed before the folder check (`tools/realpath.d`).
+  `readChangedFiles` in `DCDInterface`: DCD itself doesn't notice changes of modules that are imported only indirectly.
 - When the client closes the connection, the IDE closes, but stays open with unsaved changes. It waits for an open modal
   dialog, a running program or debug session, and a background operation such as a build.
 - Test: `tools/mcptest.py bin/dlangide` (own home directory; on Linux without a display with `xvfb-run -a`).

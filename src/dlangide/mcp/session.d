@@ -3,7 +3,9 @@ module dlangide.mcp.session;
 
 import dlangide.mcp.server;
 import dlangide.mcp.stdio;
+import dlangide.mcp.symbols : McpSymbolTools;
 import dlangide.mcp.tools;
+import dlangide.tools.d.dcdinterface : DCDInterface;
 import dlangide.workspace.workspace;
 import dlangui.core.events : CustomEventTarget;
 import std.json;
@@ -16,6 +18,9 @@ interface McpHost {
     void mcpBuild(McpCall call, string projectName, bool rebuild);
     /// the result of the last build
     JSONValue mcpLastBuild();
+    @property DCDInterface mcpDcd();
+    /// the D files of the workspace and its libraries, and the import paths
+    void mcpSourceFiles(out string[] files, out string[] importPaths);
     /// the client closed the connection
     void onMcpClientGone();
 }
@@ -99,6 +104,9 @@ final class McpSession {
         };
         errors.run = (McpCall call) { call.succeed(_host.mcpLastBuild()); };
         _server.addTool(errors);
+
+        foreach (tool; new McpSymbolTools(_host, _uiThread).tools)
+            _server.addTool(tool);
     }
 
     private void runBuild(McpCall call) {
