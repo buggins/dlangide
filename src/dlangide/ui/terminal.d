@@ -818,6 +818,30 @@ class TerminalWidget : WidgetGroup, OnScrollHandler {
             && (mods == (KeyFlag.Control | KeyFlag.Alt) || mods == (KeyFlag.Menu | KeyFlag.Alt));
     }
 
+    /// true for the keys other than characters that `onKeyEvent()` sends to the program, with or without Shift, Ctrl etc.
+    static bool isProgramKey(uint keyCode) {
+        switch (keyCode) {
+            case KeyCode.ESCAPE, KeyCode.RETURN, KeyCode.TAB, KeyCode.BACK, KeyCode.INS, KeyCode.DEL:
+            case KeyCode.LEFT, KeyCode.RIGHT, KeyCode.UP, KeyCode.DOWN:
+            case KeyCode.HOME, KeyCode.END, KeyCode.PAGEUP, KeyCode.PAGEDOWN:
+                return true;
+            default:
+                return keyCode >= KeyCode.F1 && keyCode <= KeyCode.F12;
+        }
+    }
+
+    /// keys of the program go there also if a shortcut with two steps starts with them (see `onKeyEvent()`)
+    override bool handlesShortcutKey(uint keyCode, uint flags) {
+        return isShortcutKeyOfProgram(keyCode, flags);
+    }
+
+    static bool isShortcutKeyOfProgram(uint keyCode, uint flags) {
+        if (isFrameKey(keyCode, flags))
+            return false;
+        return isProgramKey(keyCode)
+            || ((flags & KeyFlag.MainFlags) == KeyFlag.Control && controlCharFor(keyCode) != 0);
+    }
+
     override bool onKeyEvent(KeyEvent event) {
         if ((event.action == KeyAction.KeyDown || event.action == KeyAction.KeyUp)
                 && isFrameKey(event.keyCode, event.flags))
@@ -926,37 +950,8 @@ class TerminalWidget : WidgetGroup, OnScrollHandler {
                     break;
             }
         }
-        if (event.action == KeyAction.KeyUp) {
-            switch (event.keyCode) {
-                case KeyCode.ESCAPE:
-                case KeyCode.RETURN:
-                case KeyCode.TAB:
-                case KeyCode.BACK:
-                case KeyCode.F1:
-                case KeyCode.F2:
-                case KeyCode.F3:
-                case KeyCode.F4:
-                case KeyCode.F5:
-                case KeyCode.F6:
-                case KeyCode.F7:
-                case KeyCode.F8:
-                case KeyCode.F9:
-                case KeyCode.F10:
-                case KeyCode.F11:
-                case KeyCode.F12:
-                case KeyCode.UP:
-                case KeyCode.DOWN:
-                case KeyCode.LEFT:
-                case KeyCode.RIGHT:
-                case KeyCode.HOME:
-                case KeyCode.END:
-                case KeyCode.PAGEUP:
-                case KeyCode.PAGEDOWN:
-                    return true;
-                default:
-                    break;
-            }
-        }
+        if (event.action == KeyAction.KeyUp && isProgramKey(event.keyCode))
+            return true;
         return super.onKeyEvent(event);
     }
 
@@ -1575,6 +1570,15 @@ unittest {
     assert(TerminalWidget.controlCharFor(KeyCode.KEY_BRACKETCLOSE) == 0x1D);
     assert(TerminalWidget.controlCharFor(KeyCode.KEY_0) == 0);
     assert(TerminalWidget.controlCharFor(KeyCode.RETURN) == 0);
+}
+
+/// the first key of a shortcut with two steps
+unittest {
+    alias toProgram = TerminalWidget.isShortcutKeyOfProgram;
+    assert(toProgram(KeyCode.KEY_K, KeyFlag.Control) && !toProgram(KeyCode.KEY_K, KeyFlag.Control | KeyFlag.Shift));
+    assert(!toProgram(KeyCode.KEY_K, KeyFlag.Alt));
+    assert(toProgram(KeyCode.F2, 0) && toProgram(KeyCode.F10, KeyFlag.Control) && toProgram(KeyCode.ESCAPE, 0));
+    assert(toProgram(KeyCode.PAGEUP, 0) && !toProgram(KeyCode.PAGEUP, KeyFlag.Control | KeyFlag.Alt));
 }
 
 /// keys left to the frame (#141)

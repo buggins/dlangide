@@ -34,6 +34,7 @@ import dlangide.ui.dsourceedit;
 import dlangide.ui.messages;
 import dlangide.ui.homescreen;
 import dlangide.ui.settings;
+import dlangide.ui.stepstatus : ShortcutStepStatus;
 import dlangide.ui.debuggerui;
 
 import dlangide.workspace.workspace;
@@ -121,12 +122,19 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         window.onFilesDropped = &onFilesDropped;
         window.onCanClose = &onCanClose;
         window.onClose = &onWindowClose;
+        window.shortcutStep.connect(&onShortcutStep);
         applySettings(_settings);
         // after applySettings: the messages are translated when written, in the UI language from the settings
         _logPanel.logLine(trMsg("MSG_IDE_STARTED"));
         _logPanel.logLine(trMsg("MSG_HINT_OPEN_PROJECT"));
         dumpCompilerPaths();
         caretHistory = new CaretHistory;
+    }
+
+    private ShortcutStepStatus _shortcutStepStatus;
+    /// the first key of a shortcut with two steps was pressed, or the waiting for the second one is over
+    private void onShortcutStep(Window window, Accelerator firstStep, bool waiting) {
+        _shortcutStepStatus.update(_statusLine, firstStep, waiting);
     }
 
     ~this() {
@@ -2359,6 +2367,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                             // tabs, moved the caret or edited the text before it in the meantime. currentEditor first:
                             // the editor may have been closed
                             if (currentEditor !is editor || !editor.isCompletionContextCurrent(context))
+                                return;
+                            // the popup takes the focus, which would end the waiting for the second key of a shortcut
+                            if (window && window.waitsForShortcutStep)
                                 return;
                             editor.showCompletionPopup(results, icons, type);
                         });
