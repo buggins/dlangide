@@ -223,6 +223,23 @@ File format is simple and intuitive. Example:
 ```
 
 
+Command line
+============
+
+    dlangide [options] [workspace, project file or folder]
+
+| Option | |
+|---|---|
+| `--mcp` | serves an AI agent, see below |
+| `--log-file=<file>` | writes the log to this file |
+| `--log-level=<level>` | `error`, `warn`, `info`, `debug` or `trace` |
+
+A folder is opened with its workspace, or with its `dub.json` or `dub.sdl` and a new workspace next to it. A workspace file
+(`.dlangidews`) that doesn't exist is created, with the DUB project in its folder if there is one.
+
+Several IDEs can run at the same time. Give each its own `--log-file`.
+
+
 Use with AI coding agents
 =========================
 

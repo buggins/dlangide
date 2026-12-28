@@ -310,7 +310,7 @@ It runs in the internal terminal on posix, or in an external terminal (`terminal
 
 ### MCP server (`src/dlangide/mcp/`, #807)
 
-`dlangide --mcp [workspace]` (`commandline.d`): an AI agent starts the IDE and talks to it over stdin and stdout; the
+`dlangide --mcp [workspace]` (`commandline.d`, with the other options): an AI agent starts the IDE and talks to it over stdin and stdout; the
 window opens as usual. Not in the console version.
 
 - `stdio.d`: `takeStdio()` runs first in `UIAppMain`: it keeps the real stdin and stdout for the server and gives the

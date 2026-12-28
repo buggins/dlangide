@@ -3381,12 +3381,30 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 _logPanel.logLine(trMsg("MSG_SEVERAL_WORKSPACES", "dir", dir, "file", baseName(res)));
             return res;
         }
+        return findProjectInDir(dir);
+    }
+
+    private static string findProjectInDir(string dir) {
+        import std.file : exists, isFile;
+        import std.path : buildPath;
         foreach (name; ["dub.json", "dub.sdl", "package.json"]) {
             string f = buildPath(dir, name);
             if (exists(f) && isFile(f))
                 return f;
         }
         return null;
+    }
+
+    /// creates and opens the workspace `file`, which doesn't exist, with the DUB project in its folder if there is one (#850)
+    void createWorkspaceFile(string file) {
+        import std.path : dirName;
+        Project project;
+        if (string projectFile = findProjectInDir(file.dirName)) {
+            project = new Project(null, projectFile);
+            if (!loadProject(project))
+                return; // reported; an empty workspace would be opened from now on, also when the project is repaired
+        }
+        createWorkspace(file, project);
     }
 
     void openFileOrWorkspace(string filename) {
@@ -3497,9 +3515,13 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     /// where the copies are, and if the new workspace can't be saved; if they can't be copied, nothing is replaced and
     /// false is returned (#711)
     bool createNewWorkspaceForExistingProject(Project project) {
+        return createWorkspace(project.defWorkspaceFile, project);
+    }
+
+    /// creates the workspace file `defWsFile` and opens it; `project`: null for an empty workspace
+    private bool createWorkspace(string defWsFile, Project project) {
         import std.algorithm : map;
         import std.array : join;
-        string defWsFile = project.defWorkspaceFile;
         string[] copies;
         try {
             copies = backupWorkspaceFiles(defWsFile);
@@ -3513,13 +3535,17 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _logPanel.logLine(trMsg("MSG_CREATING_WORKSPACE", "file", defWsFile));
         // new ws
         Workspace ws = new Workspace(this);
-        ws.name = project.name;
-        ws.description = project.description;
-        Log.d("workspace name: ", project.name);
-        Log.d("workspace description: ", project.description);
-        ws.addProject(project);
-        // Load project data
-        loadProject(project);
+        if (project) {
+            ws.name = project.name;
+            ws.description = project.description;
+            Log.d("workspace name: ", project.name);
+            Log.d("workspace description: ", project.description);
+            ws.addProject(project);
+            // Load project data
+            loadProject(project);
+        } else {
+            ws.name = defWsFile.baseName.stripExtension.toUTF32;
+        }
         bool saved = ws.save(defWsFile);
         setWorkspace(ws);
         _logPanel.logLine(trMsg("MSG_DONE"));
