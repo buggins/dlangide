@@ -30,6 +30,8 @@ interface McpHost {
     @property DCDInterface mcpDcd();
     /// the D files of the workspace and its libraries, and the import paths
     void mcpSourceFiles(out string[] files, out string[] importPaths);
+    /// what the status line shows of the agent changed: its name, the last tool (null if it isn't known), if a call is running
+    void mcpStateChanged(string client, string tool, bool busy);
     /// the client closed the connection
     void onMcpClientGone();
 }
@@ -51,6 +53,7 @@ final class McpSession {
         });
         _server = new McpServer("DlangIDE", ideVersion, "DlangIDE is an IDE for the D programming language. The tools work on"
             ~ " the workspace that is open in it. File names are absolute.", &_stdio.send);
+        _server.onChange = () { _host.mcpStateChanged(_server.clientName, _server.lastTool, _server.busy); };
         addTools();
     }
 

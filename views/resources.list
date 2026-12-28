@@ -26,6 +26,10 @@ res/icons/debug-stop.16x16.svg
 res/icons/debug-stop_dark.16x16.svg
 res/icons/link-with-editor.16x16.svg
 res/icons/link-with-editor_dark.16x16.svg
+res/icons/mcp-active.16x16.svg
+res/icons/mcp-active_dark.16x16.svg
+res/icons/mcp.16x16.svg
+res/icons/mcp_dark.16x16.svg
 res/icons/project-d-dependency.16x16.svg
 res/icons/project-d-dependency_dark.16x16.svg
 res/icons/project-d.16x16.svg
