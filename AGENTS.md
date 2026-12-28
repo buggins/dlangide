@@ -326,6 +326,9 @@ window opens as usual. Not in the console version.
   session. A cancelled build stays the background operation until the compiler dub started has ended. The user sees it as a build of their own, but a failed
   one doesn't move their caret. `get_errors`: the issues of the Errors tab; `_lastBuiltProject` is null before the first build
   and while one runs.
+- `run_tests` (`IDEFrame.mcpTest`): `BuildOperation.Test` in the same queue as `build`. It leaves the Errors tab and `get_errors`
+  alone. A test can hang: it has a timeout, and cancelling kills the test program too (`ExternalProcess.killsChildren`: a process
+  group, on Windows a job object). Its output is limited (`Builder.MAX_TEST_OUTPUT`). `builders/testresults.d` reads the D runtime's output.
 - Setting `common/saveBeforeBuild` (off; always on with `--mcp`): `savedBeforeBuild()` before builds and runs the user starts.
 - `symbols.d`: the tools for symbols, all through `DCDInterface` in the DCD thread. They read the files as saved, not the
   editors' text, and only files under the projects' folders and import paths. A symbol is given by file, line and name

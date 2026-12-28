@@ -98,7 +98,8 @@ def make_project(directory):
         f.write("module sub;\n")
     project = os.path.join(directory, "dub.json")
     with open(project, "w") as f:
-        json.dump({"name": "mcptest", "targetType": "executable", "configurations": [{"name": "one"}, {"name": "two"}],
+        json.dump({"name": "mcptest", "targetType": "executable", "mainSourceFile": "source/app.d",
+                   "configurations": [{"name": "one"}, {"name": "two"}],
                    "dependencies": {"mcplib": {"path": "lib"}},
                    "subPackages": [{"name": "sub", "targetType": "library", "sourcePaths": ["subsource"],
                                     "importPaths": ["subsource"], "configurations": [{"name": "c"}]}]}, f)
@@ -209,6 +210,63 @@ def test_build(program):
         server.request("ping")
         assert time.monotonic() - start < 2, "the server is blocked"
         server.close()
+
+
+def test_run_tests(program):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        make_project(directory)
+        source = os.path.join(directory, "source", "tested.d")
+
+        def run(text, **arguments):
+            with open(source, "w") as f:
+                f.write("module tested;\n" + text)
+            return server.request("tools/call", {"name": "run_tests", "arguments": arguments})["result"]
+
+        server = Server(program, "--mcp", directory)
+        initialize(server)
+        result = run("unittest {\n    assert(1 + 1 == 2);\n}\n")["structuredContent"]
+        assert result["success"] and result["started"] and result["failures"] == [], result
+        result = run('unittest {\n    assert(1 + 1 == 3, "wrong sum");\n}\n')["structuredContent"]
+        assert not result["success"] and result["started"] and len(result["failures"]) == 1, result
+        failure = result["failures"][0]
+        assert os.path.samefile(failure["file"], source) and failure["line"] == 3, result
+        assert failure["message"] == "wrong sum" and failure["type"].endswith("AssertError"), result
+        result = run("unittest {\n    missing();\n}\n")["structuredContent"]
+        assert not result["started"] and result["errors"] == 1 and result["messages"][0]["line"] == 3, result
+
+        # a test that hangs is stopped, and doesn't block the next run
+        beat = os.path.join(directory, "beat")
+        hang = ("unittest {\n    import core.thread, std.file;\n    for (;;) {\n        append(`" + beat + "`, `x`);\n"
+                "        Thread.sleep(50.msecs);\n    }\n}\n")
+        result = run(hang, timeout=10)
+        assert result["isError"] and "10 seconds" in result["content"][0]["text"], result
+        size = os.path.getsize(beat)
+        time.sleep(1)
+        assert os.path.getsize(beat) == size, "the test still runs"
+        assert run("unittest {}\n")["structuredContent"]["success"]
+        assert run("", timeout=0)["isError"]
+
+        # nor is it kept by a process that a test leaves running, or by endless output
+        start = time.monotonic()
+        child = "ping -n 60 127.0.0.1" if os.name == "nt" else "sleep 60"
+        assert run('unittest {\n    import std.process;\n    spawnShell("' + child + '");\n}\n')["structuredContent"]["success"]
+        assert time.monotonic() - start < 40, "waited for the child process"
+        for function in "writeln", "write":
+            result = run("unittest {\n    import std.stdio;\n    for (;;) " + function + '("waiting");\n}\n')
+            assert result["isError"] and "printed more than" in result["content"][0]["text"], result
+
+        # and when the client goes
+        os.remove(beat)
+        with open(source, "w") as f:
+            f.write("module tested;\n" + hang)
+        server.start("tools/call", {"name": "run_tests", "arguments": {}})
+        end = time.monotonic() + TIMEOUT
+        while not os.path.exists(beat) and time.monotonic() < end:
+            time.sleep(0.1)
+        server.close()
+        size = os.path.getsize(beat)
+        time.sleep(1)
+        assert os.path.getsize(beat) == size, "the test still runs"
 
 
 def test_symbols(program):
@@ -325,7 +383,7 @@ def test_refused(program):
 
 def main():
     program = os.path.abspath(sys.argv[1])
-    for test in test_refused, test_handshake, test_modern, test_build, test_symbols:
+    for test in test_refused, test_handshake, test_modern, test_build, test_symbols, test_run_tests:
         test(program)
         print(test.__name__, "ok", flush=True)
 

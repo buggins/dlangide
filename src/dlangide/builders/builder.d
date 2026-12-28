@@ -103,6 +103,11 @@ class Builder : BackgroundOperationWatcher {
             case Upgrade:
                 opDescriptionId = "BUILD_OP_DESCRIPTION_UPGRADE";
                 break;
+            case Test:
+                opDescriptionId = "BUILD_OP_DESCRIPTION_TEST";
+                _extprocess.killsChildren = true; // a test that hangs would go on without dub
+                _box.maxLength = MAX_TEST_OUTPUT;
+                break;
             default:
                 break;
         }
@@ -117,6 +122,11 @@ class Builder : BackgroundOperationWatcher {
 
     /// an automatic build (#784): it doesn't open the log
     bool automatic;
+
+    /// the most characters of output of a test run: a test can print in an endless loop, and the log is slow with much text
+    enum size_t MAX_TEST_OUTPUT = 2_000_000;
+    /// true if there was more; the caller cancels it
+    @property bool tooMuchOutput() { return _box.full; }
 
     /// log lines
     void pollText() {
@@ -192,6 +202,12 @@ class Builder : BackgroundOperationWatcher {
                     } else {
                         params ~= "run".dup;
                     }
+                } else if (_buildOp == BuildOperation.Test) {
+                    params ~= "test".dup;
+                    if (!_arch.empty)
+                        params ~= ("--arch=" ~ _arch).dup;
+                    if (!_toolchain.empty)
+                        params ~= ("--compiler=" ~ _toolchain).dup;
                 } else if (_buildOp == BuildOperation.Upgrade) {
                     params ~= "upgrade".dup;
                     params ~= "--force-remove".dup;
@@ -208,7 +224,7 @@ class Builder : BackgroundOperationWatcher {
                 if (_buildOp != BuildOperation.Clean && _buildOp != BuildOperation.Upgrade) {
                     if (string name = _project.embeddedSubpackageName) // else dub takes the main package of the folder
                         params ~= (":" ~ name).dup;
-                    switch (_buildConfig) {
+                    if (_buildOp != BuildOperation.Test) switch (_buildConfig) { // tests have a build type of their own
                         default:
                         case BuildConfiguration.Debug:
                             params ~= "--build=debug".dup;
@@ -224,7 +240,8 @@ class Builder : BackgroundOperationWatcher {
                         params ~= _additionalParams.dup;
                 }
 
-                if(_projectConfig.name != ProjectConfiguration.DEFAULT_NAME) {
+                // `dub test` prefers a configuration "unittest" if none is given
+                if (_projectConfig.name != ProjectConfiguration.DEFAULT_NAME && _buildOp != BuildOperation.Test) {
                     params ~= "--config=".dup ~ _projectConfig.name;
                 }
             }
@@ -248,7 +265,16 @@ class Builder : BackgroundOperationWatcher {
                 super.update();
             return;
         }
-        state = _extprocess.poll();
+        if (_extprocess.killsChildren) {
+            // not poll(): it would wait for a child process that a test has left running
+            if (!_extprocess.hasFinished()) {
+                super.update();
+                return;
+            }
+            state = _extprocess.state;
+        } else {
+            state = _extprocess.poll();
+        }
         if (state == ExternalProcessState.Stopped) {
             _exitCode = _extprocess.result;
             _box.writeText(trMsg("MSG_BUILDER_FINISHED", "code", _extprocess.result) ~ "\n"d);

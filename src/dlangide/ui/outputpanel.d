@@ -262,6 +262,19 @@ class OutputPanel : DockWindow {
         return _logWidget ? _logWidget.text : null;
     }
 
+    /// the last line of the compiler log that isn't empty
+    @property dstring lastLogLine() {
+        import std.string : strip;
+        if (!_logWidget)
+            return null;
+        for (int i = _logWidget.content.length - 1; i >= 0; i--) {
+            dstring line = _logWidget.content.line(i).strip;
+            if (line.length)
+                return line;
+        }
+        return null;
+    }
+
     void setLogWidgetBaseDirectory(string baseDir) {
         _logWidget.baseDirectory = baseDir;
     }

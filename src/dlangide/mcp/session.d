@@ -16,6 +16,8 @@ interface McpHost {
     @property Workspace mcpWorkspace();
     /// builds a project (null: the startup project) and answers the call when the build has ended
     void mcpBuild(McpCall call, string projectName, bool rebuild);
+    /// runs the tests of a project (null: the startup project), at most `seconds` with their build
+    void mcpTest(McpCall call, string projectName, int seconds);
     /// the result of the last build
     JSONValue mcpLastBuild();
     @property DCDInterface mcpDcd();
@@ -94,6 +96,18 @@ final class McpSession {
         build.run = &runBuild;
         _server.addTool(build);
 
+        McpTool tests = {
+            name: "run_tests",
+            title: "Run tests",
+            description: "Builds and runs the unit tests of a project of the workspace with `dub test` in DlangIDE, and returns the"
+                ~ " failures with their places in the files. A module's tests end at its first failure. Unsaved changes of the user are"
+                ~ " saved first.",
+            inputSchema: TEST_INPUT_SCHEMA,
+            outputSchema: TEST_SCHEMA
+        };
+        tests.run = &runTests;
+        _server.addTool(tests);
+
         McpTool errors = {
             name: "get_errors",
             title: "Errors of the last build",
@@ -109,16 +123,38 @@ final class McpSession {
             _server.addTool(tool);
     }
 
-    private void runBuild(McpCall call) {
-        string project;
-        bool rebuild;
+    /// the call's `project`, null if it is missing; false if the call was answered: it isn't a string
+    private static bool projectArgument(McpCall call, out string project) {
         if (JSONValue* p = "project" in call.arguments) {
             if (p.type != JSONType.string) {
                 call.fail("project must be a string: the name of a project");
-                return;
+                return false;
             }
             project = p.str;
         }
+        return true;
+    }
+
+    private void runTests(McpCall call) {
+        string project;
+        int seconds = 600;
+        if (!projectArgument(call, project))
+            return;
+        if (JSONValue* t = "timeout" in call.arguments) {
+            if (t.type != JSONType.integer || t.integer < 1 || t.integer > MAX_TEST_SECONDS) {
+                call.fail("timeout must be a number of seconds from 1 to 3600");
+                return;
+            }
+            seconds = cast(int)t.integer;
+        }
+        _host.mcpTest(call, project, seconds);
+    }
+
+    private void runBuild(McpCall call) {
+        string project;
+        bool rebuild;
+        if (!projectArgument(call, project))
+            return;
         if (JSONValue* r = "rebuild" in call.arguments) {
             if (r.type != JSONType.true_ && r.type != JSONType.false_) {
                 call.fail("rebuild must be true or false");

@@ -59,8 +59,9 @@ import std.path;
 import dlangide.mcp.server : emptyJsonObject, McpCall;
 import dlangide.mcp.session;
 import dlangide.mcp.stdio : McpStreams, surviveTermination;
-import dlangide.mcp.tools : buildResult, endOfLog;
+import dlangide.mcp.tools : buildResult, endOfLog, testResult;
 import std.json : JSONValue;
+import core.time : MonoTime, seconds;
 
 // TODO: get version from GIT commit
 //version is now stored in file views/VERSION
@@ -4280,6 +4281,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         McpCall call;
         string projectName;
         bool rebuild;
+        /// it runs the tests, at most `seconds` with their build
+        bool test;
+        int seconds;
+        MonoTime end;
+        /// why it was stopped, null if it wasn't
+        string stopped;
     }
     /// in their order; `_mcpBuilder` builds the first one if it isn't null
     private McpBuild[] _mcpBuilds;
@@ -4288,11 +4295,20 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     private string _mcpProgress;
 
     void mcpBuild(McpCall call, string projectName, bool rebuild) {
+        addMcpBuild(McpBuild(call, projectName, rebuild));
+    }
+
+    void mcpTest(McpCall call, string projectName, int seconds) {
+        addMcpBuild(McpBuild(call, projectName, false, true, seconds));
+    }
+
+    private void addMcpBuild(McpBuild build) {
+        McpCall call = build.call;
         call.onCancel = delegate() {
             if (_mcpBuilder && _mcpBuilds[0].call is call)
                 _mcpBuilder.cancel();
         };
-        _mcpBuilds ~= McpBuild(call, projectName, rebuild);
+        _mcpBuilds ~= build;
         if (!_mcpBuildTimer)
             _mcpBuildTimer = setTimer(200);
     }
@@ -4301,6 +4317,17 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     private bool updateMcpBuilds() {
         import std.algorithm : canFind;
         if (_mcpBuilder) {
+            if (_mcpBuilds[0].test && !_mcpBuilds[0].stopped) {
+                string reason;
+                if ((cast(Builder)_mcpBuilder).tooMuchOutput)
+                    reason = tooMuchOutputText;
+                else if (MonoTime.currTime > _mcpBuilds[0].end)
+                    reason = "they didn't end in " ~ to!string(_mcpBuilds[0].seconds) ~ " seconds";
+                if (reason) {
+                    _mcpBuilds[0].stopped = reason;
+                    _mcpBuilder.cancel();
+                }
+            }
             string text = lastLogLine();
             if (text != _mcpProgress) {
                 _mcpProgress = text;
@@ -4353,33 +4380,60 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             return "Not built: " ~ file ~ " has unsaved changes in DlangIDE that couldn't be saved. If the file was changed on"
                 ~ " disk as well, the user has to choose a version in DlangIDE.";
         }
-        if (project is currentWorkspace.startupProject)
+        if (project is currentWorkspace.startupProject && !build.test)
             dropAutoBuildRequest(); // this build has the saved changes
         _logPanel.activateLogTab();
         Workspace workspace = currentWorkspace;
-        bool started = startBuild(build.rebuild ? BuildOperation.Rebuild : BuildOperation.Build, project,
+        bool started = startBuild(build.test ? BuildOperation.Test
+                : build.rebuild ? BuildOperation.Rebuild : BuildOperation.Build, project,
             delegate(int result) {
-                if (!result)
+                if (!result && !build.test)
                     refreshProject(project); // as after the user's builds; a failed one doesn't move the user's caret
             }, false, delegate(int exitCode) { mcpBuildEnded(workspace, project, exitCode); });
         if (!started)
             return "Not built: the program that would be built is running";
         _mcpBuilder = _currentBackgroundOperation;
         _mcpProgress = null;
-        build.call.progress("Building " ~ project.name8);
+        _mcpBuilds[0].end = MonoTime.currTime + build.seconds.seconds;
+        build.call.progress((build.test ? "Building the tests of " : "Building ") ~ project.name8);
         return null;
     }
 
+    private static @property string tooMuchOutputText() {
+        return "they printed more than " ~ to!string(Builder.MAX_TEST_OUTPUT) ~ " characters";
+    }
+
     private void mcpBuildEnded(Workspace workspace, Project project, int exitCode) {
-        McpCall call = _mcpBuilds[0].call;
+        McpBuild build = _mcpBuilds[0];
+        McpCall call = build.call;
+        Builder builder = cast(Builder)_mcpBuilder;
         _mcpBuilds = _mcpBuilds[1 .. $];
         _mcpBuilder = null;
         if (currentWorkspace !is workspace) {
             call.fail("Another workspace was opened in DlangIDE while the build ran");
             return;
         }
+        if (build.test && exitCode != int.min && exitCode != 0 && builder.tooMuchOutput) {
+            // it ended before it was stopped, but its failures are in the part that was dropped
+            call.fail("The tests failed, and " ~ tooMuchOutputText ~ ". The end of what was kept:\n"
+                ~ endOfLog(to!string(_logPanel.compilerLogText)));
+            return;
+        }
+        if (build.stopped && exitCode == int.min) {
+            call.fail("The tests were stopped: " ~ build.stopped ~ ". The end of the log:\n"
+                ~ endOfLog(to!string(_logPanel.compilerLogText)));
+            return;
+        }
         if (exitCode == int.min) {
             call.fail("The build was cancelled in DlangIDE, or DUB couldn't be started: " ~ lastLogLine());
+            return;
+        }
+        if (build.test) {
+            DubTargets targets;
+            BuildIssue[] issues = _logPanel.compilerLogIssues(targets);
+            findBuildIssueFiles(issues);
+            call.succeed(testResult(project.name8, project.dir, exitCode == 0, to!string(_logPanel.compilerLogText),
+                groupIssuesByFile(issues)));
             return;
         }
         JSONValue result = buildResult(project.name8, exitCode == 0, _buildIssues);
@@ -4389,9 +4443,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     private string lastLogLine() {
-        import std.string : lastIndexOf, strip;
-        dstring text = _logPanel.compilerLogText.strip;
-        return to!string(text[text.lastIndexOf('\n') + 1 .. $]);
+        dstring line = _logPanel.lastLogLine;
+        return to!string(line.length > 300 ? line[0 .. 300] : line);
     }
 
     JSONValue mcpLastBuild() {
@@ -4438,6 +4491,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         Log.i("onWindowClose()");
         if (_mcpSession)
             _mcpSession.stop();
+        if (_mcpBuilder && _mcpBuilds[0].test)
+            (cast(Builder)_mcpBuilder).kill(); // a test that hangs would go on
         stopExecution();
         cancelAutoBuild();
         if (_autoBuilder)
