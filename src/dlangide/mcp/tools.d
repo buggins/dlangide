@@ -1,6 +1,7 @@
 /// The tools of the MCP server (#807): what they return
 module dlangide.mcp.tools;
 
+import dlangide.mcp.buildoptions : buildTypeNames;
 import dlangide.ui.errorspanel : BuildIssue, BuildIssueKind, ColumnUnit;
 import dlangide.workspace.project;
 import dlangide.workspace.workspace;
@@ -12,6 +13,7 @@ enum string WORKSPACE_INFO_SCHEMA = `{
     "properties": {
         "workspace": {"type": "string", "description": "Workspace file; missing if no workspace is open"},
         "buildType": {"type": "string", "enum": ["debug", "release", "release-debug", "unittest", "profile", "profile-gc"]},
+        "buildTypes": {"type": "array", "description": "All build types", "items": {"type": "string"}},
         "startupProject": {"type": "string", "description": "Name of the project that is built and run by default"},
         "projects": {"type": "array", "items": {
             "type": "object",
@@ -21,6 +23,7 @@ enum string WORKSPACE_INFO_SCHEMA = `{
                 "subpackage": {"type": "boolean", "description": "A DUB subpackage; its file can be that of the main package"},
                 "configurations": {"type": "array", "items": {"type": "string"}},
                 "configuration": {"type": "string", "description": "The selected configuration"},
+                "compiler": {"type": "string", "description": "The selected compiler, as in list_compilers; default: DUB chooses"},
                 "sourcePaths": {"type": "array", "items": {"type": "string"}},
                 "stringImportPaths": {"type": "array", "items": {"type": "string"}},
                 "dependencies": {"type": "array", "description": "Direct and indirect ones", "items": {
@@ -34,8 +37,8 @@ enum string WORKSPACE_INFO_SCHEMA = `{
                     "required": ["name", "direct", "sourcePaths"]
                 }}
             },
-            "required": ["name", "file", "subpackage", "configurations", "configuration", "sourcePaths", "stringImportPaths",
-                "dependencies"]
+            "required": ["name", "file", "subpackage", "configurations", "configuration", "compiler", "sourcePaths",
+                "stringImportPaths", "dependencies"]
         }}
     },
     "required": ["projects"]
@@ -50,7 +53,7 @@ JSONValue workspaceInfo(Workspace workspace) {
         if (!project.isDependency) // DUB packages are in this list too
             projects ~= projectInfo(project);
     JSONValue res = ["workspace": JSONValue(workspace.filename), "buildType": JSONValue(buildType(workspace.buildConfiguration).dubName),
-        "projects": JSONValue(projects)];
+        "buildTypes": JSONValue(buildTypeNames), "projects": JSONValue(projects)];
     if (workspace.startupProject)
         res["startupProject"] = JSONValue(workspace.startupProject.name8);
     return res;
@@ -71,7 +74,8 @@ private JSONValue projectInfo(Project project) {
         dependencies ~= d;
     }
     return JSONValue(["name": JSONValue(project.name8), "file": JSONValue(project.packageFile),
-        "subpackage": JSONValue(project.isSubproject),        "configurations": JSONValue(configurations), "configuration": JSONValue(project.projectConfiguration.name),
+        "subpackage": JSONValue(project.isSubproject), "compiler": JSONValue(project.settings.toolchain),
+        "configurations": JSONValue(configurations), "configuration": JSONValue(project.projectConfiguration.name),
         "sourcePaths": JSONValue(project.sourcePaths), "stringImportPaths": JSONValue(project.stringImportPaths),
         "dependencies": JSONValue(dependencies)]);
 }
@@ -88,12 +92,80 @@ private string packageOf(string name) {
     return colon > 0 ? name[0 .. colon] : name;
 }
 
+private enum string COMPILER_OPTION = `
+        "compiler": {"type": "string", "enum": ["default", "dmd", "ldc", "ldmd", "gdc"],
+            "description": "See list_compilers; default: DUB chooses. The selected one if it is missing"}`;
+
+private enum string OTHER_OPTIONS = `
+        "configuration": {"type": "string", "description": "A configuration of the project; the selected one if it is missing"},
+        "buildType": {"type": "string", "enum": ["debug", "release", "release-debug", "unittest", "profile", "profile-gc"],
+            "description": "The selected one if it is missing"}`;
+
+/// input schema of the tool `set_build_options`
+enum string BUILD_OPTIONS_INPUT_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "project": {"type": "string", "description": "Name of the project; the startup project if it is missing"},`
+    ~ COMPILER_OPTION ~ `,`
+    ~ OTHER_OPTIONS ~ `
+    },
+    "additionalProperties": false
+}`;
+
+/// output schema of the tool `set_build_options`
+enum string BUILD_OPTIONS_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "project": {"type": "string"},
+        "compiler": {"type": "string"},
+        "configuration": {"type": "string"},
+        "buildType": {"type": "string", "description": "For all projects"}
+    },
+    "required": ["project", "compiler", "configuration", "buildType"]
+}`;
+
+unittest {
+    // the schemas name what the IDE has
+    import dlangide.workspace.projectsettings : TOOLCHAINS;
+    JSONValue properties = parseJSON(BUILD_INPUT_SCHEMA)["properties"];
+    string[] ids;
+    foreach (ref t; TOOLCHAINS)
+        ids ~= t.id;
+    assert(properties["compiler"]["enum"] == JSONValue(ids));
+    assert(properties["buildType"]["enum"] == JSONValue(buildTypeNames));
+    assert(parseJSON(WORKSPACE_INFO_SCHEMA)["properties"]["buildType"]["enum"] == JSONValue(buildTypeNames));
+    foreach (schema; [BUILD_OPTIONS_INPUT_SCHEMA, BUILD_OPTIONS_SCHEMA, COMPILERS_SCHEMA, TEST_INPUT_SCHEMA])
+        assert(parseJSON(schema)["type"].str == "object");
+}
+
+/// output schema of the tool `list_compilers`
+enum string COMPILERS_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "selected": {"type": "string", "description": "The compiler of the startup project; default: DUB chooses. Missing without one"},
+        "compilers": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "For the parameter compiler of other tools"},
+                "found": {"type": "boolean"},
+                "executable": {"type": "string", "description": "As set in DlangIDE"},
+                "path": {"type": "string", "description": "Missing if it wasn't found"},
+                "version": {"type": "string", "description": "The first line of its --version"}
+            },
+            "required": ["name", "found", "executable"]
+        }}
+    },
+    "required": ["compilers"]
+}`;
+
 /// input schema of the tool `build`
 enum string BUILD_INPUT_SCHEMA = `{
     "type": "object",
     "properties": {
         "project": {"type": "string", "description": "Name of the project; the startup project if it is missing"},
-        "rebuild": {"type": "boolean", "description": "Build again what is up to date, too"}
+        "rebuild": {"type": "boolean", "description": "Build again what is up to date, too"},`
+    ~ COMPILER_OPTION ~ `,`
+    ~ OTHER_OPTIONS ~ `
     },
     "additionalProperties": false
 }`;
@@ -136,7 +208,8 @@ enum string TEST_INPUT_SCHEMA = `{
     "properties": {
         "project": {"type": "string", "description": "Name of the project; the startup project if it is missing"},
         "timeout": {"type": "integer", "minimum": 1, "maximum": 3600,
-            "description": "Seconds after which the tests are stopped, with their build; 600 if it is missing"}
+            "description": "Seconds after which the tests are stopped, with their build; 600 if it is missing"},`
+    ~ COMPILER_OPTION ~ `
     },
     "additionalProperties": false
 }`;

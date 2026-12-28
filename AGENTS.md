@@ -331,6 +331,10 @@ window opens as usual. Not in the console version.
 - `run_tests` (`IDEFrame.mcpTest`): `BuildOperation.Test` in the same queue as `build`. It leaves the Errors tab and `get_errors`
   alone. A test can hang: it has a timeout, and cancelling kills the test program too (`ExternalProcess.killsChildren`: a process
   group, on Windows a job object). Its output is limited (`Builder.MAX_TEST_OUTPUT`). `builders/testresults.d` reads the D runtime's output.
+- Compiler, configuration and build type (`buildoptions.d`): `build` takes them for one build, `run_tests` only the compiler (`BuildChoice`,
+  given to `startBuild`), checked when the build starts, since calls wait in a queue. `set_build_options` changes the IDE's selection, all or
+  nothing, and not during a build (also an automatic one) or with a dialog open. The configurations are read from the
+  project files again for these calls (`Project.reloadConfigurations`). `list_compilers` runs `--version` in a thread of its own.
 - Setting `common/saveBeforeBuild` (off; always on with `--mcp`): `savedBeforeBuild()` before builds and runs the user starts.
 - `symbols.d`: the tools for symbols, all through `DCDInterface` in the DCD thread. They read the files as saved, not the
   editors' text, and only files under the projects' folders and import paths. A symbol is given by file, line and name

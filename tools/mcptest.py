@@ -99,7 +99,7 @@ def make_project(directory):
     project = os.path.join(directory, "dub.json")
     with open(project, "w") as f:
         json.dump({"name": "mcptest", "targetType": "executable", "mainSourceFile": "source/app.d",
-                   "configurations": [{"name": "one"}, {"name": "two"}],
+                   "configurations": [{"name": "one"}, {"name": "two", "versions": ["Two"]}],
                    "dependencies": {"mcplib": {"path": "lib"}},
                    "subPackages": [{"name": "sub", "targetType": "library", "sourcePaths": ["subsource"],
                                     "importPaths": ["subsource"], "configurations": [{"name": "c"}]}]}, f)
@@ -209,6 +209,105 @@ def test_build(program):
         start = time.monotonic()
         server.request("ping")
         assert time.monotonic() - start < 2, "the server is blocked"
+        server.close()
+
+
+def test_build_options(program):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        make_project(directory)
+        # not in app.d, which `dub test` leaves out
+        with open(os.path.join(directory, "source", "used.d"), "w") as f:
+            f.write('module used;\nversion (Two) enum c = "two"; else enum c = "one";\n'
+                    'debug enum t = "debug"; else enum t = "release";\n'
+                    'static assert(0, "used " ~ __VENDOR__ ~ "|" ~ c ~ "|" ~ t);\n')
+        server = Server(program, "--mcp", directory)
+        initialize(server)
+
+        def call(name, /, **arguments):
+            return server.request("tools/call", {"name": name, "arguments": arguments})["result"]
+
+        def used(tool="build", **arguments):
+            result = call(tool, **arguments)
+            assert not result["isError"], result
+            messages = [m["message"] for m in result["structuredContent"]["messages"] if "used " in m["message"]]
+            assert messages, result
+            return messages[0].split("used ")[1].strip(' "`').split("|")
+
+        def selected():
+            info = call("workspace_info")["structuredContent"]
+            project = [p for p in info["projects"] if p["name"] == "mcptest"][0]
+            return project["compiler"], project["configuration"], info["buildType"]
+
+        listed = call("list_compilers")["structuredContent"]
+        assert listed["selected"] == "default", listed
+        found = [c for c in listed["compilers"] if c["found"]]
+        missing = [c["name"] for c in listed["compilers"] if not c["found"]]
+        assert found and all(c["version"] and os.path.exists(c["path"]) for c in found), listed
+        assert "release-debug" in call("workspace_info")["structuredContent"]["buildTypes"]
+        vendor = {"dmd": "Digital Mars D", "ldc": "LDC", "ldmd": "LDC", "gdc": "GNU D"}
+
+        # for one build each; the selection stays
+        for compiler in found:
+            name = compiler["name"]
+            assert used(compiler=name, configuration="two", buildType="release") == [vendor[name], "two", "release"], name
+        assert used("run_tests", compiler=found[-1]["name"])[0] == vendor[found[-1]["name"]]
+        assert used()[1:] == ["one", "debug"] and selected() == ("default", "one", "debug"), selected()
+
+        # what is wrong is refused with what is possible, and nothing is changed
+        for tool in "build", "set_build_options":
+            for wrong, listing in (({"compiler": "tcc"}, found[0]["name"]), ({"configuration": "three"}, "one, two"),
+                                   ({"buildType": "fast"}, "release-debug"), ({"buildType": ""}, ""), ({"compiler": 1}, "")):
+                result = call(tool, **{"buildType": "release", **wrong})
+                assert result["isError"] and listing in result["content"][0]["text"], result
+            for name in missing:
+                assert "wasn't found" in call(tool, compiler=name)["content"][0]["text"], name
+        assert selected() == ("default", "one", "debug"), selected()
+
+        # the IDE's selection; what is left out stays
+        name = found[0]["name"]
+        result = call("set_build_options", compiler=name, buildType="release")["structuredContent"]
+        assert result == {"project": "mcptest", "compiler": name, "configuration": "one", "buildType": "release"}, result
+        call("set_build_options", configuration="two")
+        assert selected() == (name, "two", "release") and used() == [vendor[name], "two", "release"], selected()
+        assert call("list_compilers")["structuredContent"]["selected"] == name
+
+        # `dub test` can't choose these
+        for option in {"configuration": "two"}, {"buildType": "release"}:
+            assert "run_tests can't" in call("run_tests", **option)["content"][0]["text"], option
+
+        # configurations added while the IDE runs, also of a subpackage
+        path = os.path.join(directory, "dub.json")
+        with open(path) as f:
+            project = json.load(f)
+        project["configurations"].append({"name": "three", "versions": ["Two"]})
+        project["subPackages"][0]["configurations"].append({"name": "d"})
+        with open(path, "w") as f:
+            json.dump(project, f)
+        assert used(configuration="three")[1] == "two"
+        assert not call("build", project="mcptest:sub", configuration="d")["isError"]
+        configurations = {p["name"]: p["configurations"] for p in call("workspace_info")["structuredContent"]["projects"]}
+        assert configurations["mcptest"] == ["one", "two", "three"], configurations
+        assert configurations["mcptest:sub"] == ["c", "d"], configurations
+        for text in "{", "{}":  # half written
+            with open(path, "w") as f:
+                f.write(text)
+            assert call("set_build_options", configuration="two")["structuredContent"]["configuration"] == "two"
+        with open(path, "w") as f:
+            json.dump(project, f)
+
+        # not while something is built
+        server.start("tools/call", {"name": "build", "arguments": {}})
+        build = server.last_id
+        server.start("tools/call", {"name": "set_build_options", "arguments": {"buildType": "debug"}})
+        server.last_id, change = build, server.last_id
+        answers = {}
+        while len(answers) < 2:
+            answer = json.loads(server.lines.get(timeout=TIMEOUT))
+            if "id" in answer:
+                answers[answer["id"]] = answer["result"]
+        assert answers[change]["isError"] and "Not changed" in answers[change]["content"][0]["text"], answers
+        server.last_id = change
+        assert selected()[2] == "release"
         server.close()
 
 
@@ -383,7 +482,7 @@ def test_refused(program):
 
 def main():
     program = os.path.abspath(sys.argv[1])
-    for test in test_refused, test_handshake, test_modern, test_build, test_symbols, test_run_tests:
+    for test in test_refused, test_handshake, test_modern, test_build, test_build_options, test_symbols, test_run_tests:
         test(program)
         print(test.__name__, "ok", flush=True)
 
