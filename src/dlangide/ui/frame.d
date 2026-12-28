@@ -1,6 +1,7 @@
 module dlangide.ui.frame;
 
 import dlangui.widgets.menu;
+import dlangui.widgets.statusline : StatusLineTextPanel;
 import dlangui.widgets.tabs;
 import dlangui.widgets.layouts;
 import dlangui.widgets.editors;
@@ -1769,7 +1770,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _cbBuildConfiguration = new ToolBarComboBox("buildConfig", buildTypeLabels());
         _cbBuildConfiguration.itemClick = delegate(Widget source, int index) {
             if (currentWorkspace && index >= 0 && index < BUILD_TYPES.length)
-                currentWorkspace.buildConfiguration = BUILD_TYPES[index].config;
+                setBuildType(BUILD_TYPES[index].config);
             return true;
         };
         _cbBuildConfiguration.action = ACTION_BUILD_CONFIGURATIONS;
@@ -1858,6 +1859,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     a.state = currentWorkspace.buildConfiguration == a.longParam ? ACTION_STATE_CHECKED : ACTION_STATE_ENABLED;
                 else
                     a.state = ACTION_STATE_DISABLE;
+                return true;
+            case IDEActions.ProjectSetToolchain:
+                Project built = currentWorkspace ? currentWorkspace.startupProject : null;
+                // the parent item has no toolchain
+                a.state = ActionState(built && !_currentBackgroundOperation && (!a.stringParam || toolchainFound(a.stringParam)),
+                    true, built && a.stringParam && built.settings.toolchain == a.stringParam);
                 return true;
             case IDEActions.ProjectSetConfiguration:
                 // enable when project exists
@@ -2055,12 +2062,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 case IDEActions.BuildSetConfiguration:
                     // set build configuration
                     if (currentWorkspace && a.longParam >= BuildConfiguration.min && a.longParam <= BuildConfiguration.max) {
-                        if (currentWorkspace.buildConfiguration != a.longParam) {
-                            currentWorkspace.buildConfiguration = cast(BuildConfiguration)a.longParam;
-                            Log.d("Changing build configuration to ", currentWorkspace.buildConfiguration);
-                            _cbBuildConfiguration.selectedItemIndex = cast(int)buildTypeIndex(currentWorkspace.buildConfiguration);
-                        }
+                        setBuildType(cast(BuildConfiguration)a.longParam);
                     }
+                    return true;
+                case IDEActions.ProjectSetToolchain:
+                    if (currentWorkspace && currentWorkspace.startupProject && a.stringParam)
+                        setToolchain(currentWorkspace.startupProject, a.stringParam);
                     return true;
                 case IDEActions.ProjectSetConfiguration:
                     if (currentWorkspace && currentWorkspace.startupProject && a.stringParam) {
@@ -3195,8 +3202,11 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         dlg.dialogResult = delegate(Dialog dlg, const Action result) {
             if (result.id == ACTION_APPLY.id) {
                 //Log.d("settings after edit:\n", s.toJSON(true));
+                immutable string toolchain = project.settings.toolchain;
                 project.settings.applySettings(s);
                 project.settings.save();
+                if (toolchain != project.settings.toolchain)
+                    onToolchainChanged(project);
             }
         };
         dlg.show();
@@ -3206,6 +3216,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     void applySettings(IDESettings settings) {
         _toolbarHost.visibility = _settings.showToolbar ? Visibility.Visible : Visibility.Gone;
         _statusLine.visibility = _settings.showStatusbar ? Visibility.Visible : Visibility.Gone;
+        scope(exit) updateBuildChoices(); // the toolbar can have been hidden, or the language changed
         for (int i = _tabs.tabCount - 1; i >= 0; i--) {
             DSourceEdit ed = cast(DSourceEdit)_tabs.tabBody(i);
             if (ed) {
@@ -4128,7 +4139,79 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         openBuildIssue(issue);
     }
 
+    /// selects the type of the next builds, as the menu and the toolbar show it
+    void setBuildType(BuildConfiguration config) {
+        if (!currentWorkspace)
+            return;
+        currentWorkspace.buildConfiguration = config;
+        immutable int index = cast(int)buildTypeIndex(config);
+        if (_cbBuildConfiguration.selectedItemIndex != index)
+            _cbBuildConfiguration.selectedItemIndex = index;
+        updateBuildChoices();
+    }
+
+    /// selects the compiler of a project: the same as in its settings
+    void setToolchain(Project project, string id) {
+        if (project.settings.toolchain == id)
+            return;
+        project.settings.toolchain = id;
+        project.settings.save();
+        onToolchainChanged(project);
+    }
+
+    private void onToolchainChanged(Project project) {
+        updateBuildChoices();
+        warmUpImportPaths(project); // it has its own druntime and Phobos
+    }
+
+    private static struct FoundExecutable {
+        bool found;
+        MonoTime time;
+    }
+    /// by the name or path in the settings; the menu asks often, and PATH can have many slow folders
+    private FoundExecutable[string] _foundCompilers;
+
+    /// true if the compiler set in Preferences for the toolchain exists; "default" always
+    bool toolchainFound(string id) {
+        if (id == "default")
+            return true;
+        string executable = _settings.getToolchainCompilerExecutable(id);
+        FoundExecutable* known = executable in _foundCompilers;
+        if (!known || MonoTime.currTime - known.time > 10.seconds) {
+            _foundCompilers[executable] = FoundExecutable(executableExists(executable), MonoTime.currTime);
+            known = executable in _foundCompilers;
+        }
+        return known.found;
+    }
+
+    /// shows the selected compiler, project configuration and build type in the Build menu and, if the toolbar is
+    /// hidden, in the status line (#842)
+    private void updateBuildChoices() {
+        if (!mainMenuItems || !_statusLine)
+            return; // the window is being created
+        Project project = currentWorkspace ? currentWorkspace.startupProject : null;
+        dstring toolchain, configuration, type;
+        if (project) {
+            toolchain = toolchainLabel(project.settings.toolchain);
+            configuration = project.projectConfiguration.name.toUTF32;
+            type = buildType(currentWorkspace.buildConfiguration).label;
+        }
+        showChoiceInMenu(mainMenuItems, IDEActions.ProjectSetToolchain, "MENU_PROJECT_TOOLCHAIN", toolchain);
+        showChoiceInMenu(mainMenuItems, IDEActions.ProjectSetConfiguration, "MENU_PROJECT_CONFIGURATION", configuration);
+        showChoiceInMenu(mainMenuItems, IDEActions.BuildSetConfiguration, "MENU_BUILD_CONFIGURATION", type);
+        if (!_buildChoicesPanel) {
+            _buildChoicesPanel = new StatusLineTextPanel("BUILD_CHOICES");
+            _statusLine.insertChild(_buildChoicesPanel, _statusLine.childCount - 1); // before the caret's position
+        }
+        _buildChoicesPanel.visibility = project && !_settings.showToolbar ? Visibility.Visible : Visibility.Gone;
+        if (project)
+            _buildChoicesPanel.text = " "d ~ project.settings.toolchain.toUTF32 ~ " | "d ~ configuration ~ " | "d
+                ~ buildType(currentWorkspace.buildConfiguration).dubName.toUTF32 ~ " "d;
+    }
+    private StatusLineTextPanel _buildChoicesPanel;
+
     void updateProjectConfigurations() {
+        scope(exit) updateBuildChoices();
         if (currentWorkspace && currentWorkspace.startupProject) {
             if (_projectConfigurationCombo) {
                 _projectConfigurationCombo.enabled = true;
@@ -4138,7 +4221,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 _projectConfigurationCombo.selectedItemIndex = currentWorkspace.startupProject.projectConfigurationIndex;
                 _projectConfigurationCombo.itemClick = delegate(Widget source, int index) {
                     if (currentWorkspace) {
-                        currentWorkspace.setStartupProjectConfiguration(_projectConfigurationCombo.selectedItem.to!string); 
+                        currentWorkspace.setStartupProjectConfiguration(_projectConfigurationCombo.selectedItem.to!string);
+                        updateBuildChoices();
                     }
                     return true;
                 };
@@ -4541,6 +4625,55 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     CaretHistory caretHistory;
 }
 
+/// the name of a toolchain for the user
+private dstring toolchainLabel(string id) {
+    foreach (ref t; TOOLCHAINS)
+        if (t.id == id && t.label)
+            return t.label;
+    return id == "default" ? UIString.fromId("OPTION_DEFAULT"c).value : id.toUTF32;
+}
+
+/// true if `name`, a path or the name of a program in PATH, exists
+private bool executableExists(string name) {
+    import std.file : exists, isFile;
+    import std.path : baseName;
+    import dlangui.core.files : findExecutablePath;
+    if (!name.length)
+        return false;
+    if (name.baseName == name)
+        return findExecutablePath(name) !is null;
+    version (Windows)
+        if (exists(name ~ ".exe"))
+            return true;
+    return exists(name) && isFile(name);
+}
+
+unittest {
+    import std.file : thisExePath;
+    assert(executableExists(thisExePath) && !executableExists(thisExePath ~ "-missing"));
+    assert(!executableExists("") && !executableExists("no-such-compiler-842"));
+}
+
+/// sets the text of the submenu with the action `actionId` to its name and the current choice, e.g. "Build type: Debug"
+private void showChoiceInMenu(MenuItem menu, int actionId, string labelId, dstring choice) {
+    foreach (i; 0 .. menu.subitemCount) {
+        MenuItem item = menu.subitem(i);
+        if (!item.isSubmenu)
+            continue;
+        if (item.id != actionId) {
+            showChoiceInMenu(item, actionId, labelId, choice);
+            continue;
+        }
+        Action a = item.action.clone;
+        a.label = UIString.fromId(labelId).value ~ (choice.length ? ": "d ~ choice : null);
+        item.action = a;
+        // dlangui loses the mark if the choice changed in the menu and then back in the toolbar (dlangui #1509)
+        foreach (k; 0 .. item.subitemCount)
+            if (choice.length && item.subitem(k).label.value == choice)
+                item.subitem(k).checked = true; // and the others false
+    }
+}
+
 /// the items of the toolbar's build type box
 private dstring[] buildTypeLabels() {
     dstring[] res;
@@ -4614,7 +4747,21 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out 
     }
     buildItem.add(buildConfiguration);
 
-    projectConfigurationItem = new MenuItem(ACTION_PROJECT_CONFIGURATION);
+    MenuItem toolchain = new MenuItem(ACTION_PROJECT_TOOLCHAIN.clone);
+    foreach (ref t; TOOLCHAINS) {
+        Action a = ACTION_PROJECT_TOOLCHAIN.clone;
+        if (t.label)
+            a.label = t.label;
+        else
+            a.label = "OPTION_DEFAULT"c; // translated when it is shown
+        a.stringParam = t.id;
+        MenuItem child = new MenuItem(a);
+        child.type = MenuItemType.Radio;
+        toolchain.add(child);
+    }
+    buildItem.add(toolchain);
+
+    projectConfigurationItem = new MenuItem(ACTION_PROJECT_CONFIGURATION.clone);
     fillProjectConfigurationMenu(projectConfigurationItem, null); // until a startup project is loaded (#686)
     buildItem.add(projectConfigurationItem);
     buildItem.addSeparator();
@@ -4857,6 +5004,14 @@ unittest {
     }
     assert(items(buildType) == ["Debug=0", "Release=1", "Release-debug=3", "Unittest=2", "Profile=4", "Profile-GC=5"], items(buildType).to!string);
     assert(items(configurations) == ["default=default"], items(configurations).to!string);
+    showChoiceInMenu(menu, IDEActions.BuildSetConfiguration, "MENU_BUILD_CONFIGURATION", "Debug"d);
+    assert(buildType.label.value.endsWith(": Debug"d) && buildType.id == IDEActions.BuildSetConfiguration);
+    assert(buildType.action.longParam == -1 && buildType.subitem(1).label.value == "Release"d);
+    assert(buildType.subitem(0).checked && !buildType.subitem(1).checked);
+    showChoiceInMenu(menu, IDEActions.BuildSetConfiguration, "MENU_BUILD_CONFIGURATION", "Release"d);
+    assert(!buildType.subitem(0).checked && buildType.subitem(1).checked);
+    showChoiceInMenu(menu, IDEActions.BuildSetConfiguration, "MENU_BUILD_CONFIGURATION", null);
+    assert(!buildType.label.value.endsWith(": Debug"d));
     fillProjectConfigurationMenu(configurations, ["application", "library"]);
     assert(items(configurations) == ["application=application", "library=library"]);
     fillProjectConfigurationMenu(configurations, null);
@@ -4969,7 +5124,7 @@ unittest {
     foreach (id; [IDEActions.FileOpen, IDEActions.DebugToggleBreakpoint, IDEActions.WindowSelectTab9,
             IDEActions.ProjectFolderRenameItem, EditorActions.DeleteLine, EditorActions.Copy, EditorActions.SelectAll])
         assert(model.find(id), actionIdToName(id));
-    foreach (id; [IDEActions.FileOpenRecent, IDEActions.BuildSetConfiguration])
+    foreach (id; [IDEActions.FileOpenRecent, IDEActions.BuildSetConfiguration, IDEActions.ProjectSetToolchain])
         assert(!model.find(id));
     foreach (a; STD_IDE_ACTIONS ~ STD_EDITOR_ACTIONS)
         assert(model.find(a.id), actionIdToName(a.id));

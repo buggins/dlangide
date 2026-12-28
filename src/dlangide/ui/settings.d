@@ -207,12 +207,10 @@ SettingsPage createProjectSettingsPages() {
     SettingsPage res = new SettingsPage("", UIString.fromRaw(""d));
 
     SettingsPage build = res.addChild("build", UIString.fromId("OPTION_BUILD"c));
-    build.addStringComboBox("build/toolchain", UIString.fromId("OPTION_TOOLCHAIN"c), [
-            StringListValue("default", UIString.fromId("OPTION_DEFAULT"c)),
-            StringListValue("dmd", "DMD"d),
-            StringListValue("ldc", "LDC"d),
-            StringListValue("ldmd", "LDMD"d),
-            StringListValue("gdc", "GDC"d)]);
+    StringListValue[] toolchains;
+    foreach (ref t; TOOLCHAINS)
+        toolchains ~= StringListValue(t.id, t.label ? UIString.fromRaw(t.label) : UIString.fromId("OPTION_DEFAULT"c));
+    build.addStringComboBox("build/toolchain", UIString.fromId("OPTION_TOOLCHAIN"c), toolchains);
     build.addStringComboBox("build/arch", UIString.fromId("OPTION_ARCHITECTURE"c), [
             StringListValue("default", UIString.fromId("OPTION_DEFAULT"c)),
             StringListValue("x86", "x86"d),

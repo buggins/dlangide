@@ -618,7 +618,7 @@ private void addMenu(ShortcutModel model, MenuItem menu, dstring group) {
         switch (a.id) {
             // lists of files and configurations
             case IDEActions.FileOpenRecent, IDEActions.FileReopenClosed, IDEActions.BuildSetConfiguration,
-                    IDEActions.ProjectSetConfiguration:
+                    IDEActions.ProjectSetConfiguration, IDEActions.ProjectSetToolchain:
                 continue;
             default:
                 break;

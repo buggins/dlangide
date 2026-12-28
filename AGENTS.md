@@ -249,6 +249,8 @@ Files changed by other programs (#621/#622, #623/#624; dlangui's external change
   - Picks the startup project.
   - Keeps the breakpoints and bookmarks.
   - Defines `BuildOperation` (Build, Clean, Rebuild, Run, Upgrade, Test) and `BuildConfiguration` (a build type of DUB; names and order in `BUILD_TYPES`).
+  - The compiler is a setting of each project (`TOOLCHAINS` in `projectsettings.d`). Change the selection with
+    `IDEFrame.setToolchain` and `setBuildType`: they update the menu texts, the toolbar and the status line (#842).
 - `project.d`: `Project`, `ProjectFolder`, `ProjectSourceFile`. `Project.stringImportPaths` (#348): the folders of
   `stringImportPaths` in dub.json, or DUB's default `views`, shown in the tree after the source folders. They are not in
   `sourcePaths` (DCD, module names), and `.d` files there are no modules (`IDEFrame.workspaceSourceFiles` skips them).

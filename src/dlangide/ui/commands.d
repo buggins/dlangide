@@ -35,6 +35,7 @@ enum IDEActions : int {
 
     BuildSetConfiguration,
     ProjectSetConfiguration,
+    ProjectSetToolchain,
 
     DebugStart,
     DebugRestart,
@@ -196,6 +197,7 @@ const Action ACTION_PROJECT_UPDATE_DEPENDENCIES = new Action(IDEActions.UpdatePr
 const Action ACTION_RUN_WITH_RDMD = new Action(IDEActions.RunWithRdmd, "MENU_BUILD_RUN_WITH_RDMD"c, "run-rdmd").disableByDefault();
 
 const Action ACTION_PROJECT_BUILD_CONFIGURATION = new Action(IDEActions.BuildSetConfiguration, "MENU_BUILD_CONFIGURATION"c).disableByDefault();
+const Action ACTION_PROJECT_TOOLCHAIN = new Action(IDEActions.ProjectSetToolchain, "MENU_PROJECT_TOOLCHAIN"c).disableByDefault();
 const Action ACTION_PROJECT_CONFIGURATION = new Action(IDEActions.ProjectSetConfiguration, "MENU_PROJECT_CONFIGURATION"c).disableByDefault();
 
 const Action ACTION_DEBUG_START = new Action(IDEActions.DebugStart, "MENU_DEBUG_START_DEBUGGING"c, "debug-start"c, KeyCode.F5, KeyFlag.Control | KeyFlag.Shift);
