@@ -39,8 +39,9 @@ private class ShortcutKeyField : TextWidget {
         layoutWidth = FILL_PARENT;
     }
 
-    void start(bool twoSteps, dstring prompt) {
-        _recorder = ShortcutRecorder(twoSteps);
+    /// `heldKey`: the key that starts it, still held; 0 if it isn't a key
+    void start(bool twoSteps, dstring prompt, uint heldKey) {
+        _recorder = ShortcutRecorder(twoSteps, heldKey);
         _prompt = prompt;
         text = prompt;
         focusable = true;
@@ -93,6 +94,7 @@ private class ShortcutsWidget : VerticalLayout {
     private enum NO_MESSAGE = " "d; // keeps the line's height, so that nothing moves when a message appears
     private ShortcutEntry[string] _shown; // by tree item id
     private int _columns; // for shortcuts, one each
+    private uint _gridKey; // the key held in the grid, 0 if it was the mouse last
 
     this(string id, UIString caption, ShortcutModel model) {
         super(id);
@@ -127,7 +129,15 @@ private class ShortcutsWidget : VerticalLayout {
             _grid.setColTitle(1 + i, UIString.fromId(i ? "SHORTCUTS_COL_OTHER"c : "SHORTCUTS_COL_SHORTCUT"c));
             _grid.setColWidth(1 + i, pointsToPixels(100));
         }
-        _grid.cellActivated = delegate(GridWidgetBase source, int col, int row) { startRecording(false); };
+        _grid.keyEvent = delegate(Widget source, KeyEvent event) {
+            _gridKey = event.action == KeyAction.KeyDown ? event.keyCode : 0;
+            return false;
+        };
+        _grid.mouseEvent = delegate(Widget source, MouseEvent event) {
+            _gridKey = 0;
+            return false;
+        };
+        _grid.cellActivated = delegate(GridWidgetBase source, int col, int row) { startRecording(false, _gridKey); };
         addChild(_grid);
 
         auto keysRow = new HorizontalLayout();
@@ -214,7 +224,7 @@ private class ShortcutsWidget : VerticalLayout {
     private ShortcutEntry _recordedEntry;
     private size_t _recordedIndex;
 
-    private void startRecording(bool add) {
+    private void startRecording(bool add, uint heldKey = 0) {
         _message.text = NO_MESSAGE;
         _recordedEntry = selectedEntry();
         if (!_recordedEntry) {
@@ -226,19 +236,30 @@ private class ShortcutsWidget : VerticalLayout {
             _message.text = UIString.fromId("SHORTCUTS_NO_MORE"c);
             return;
         }
-        _keys.start(_twoSteps.checked, UIString.fromId("SHORTCUTS_PRESS_KEYS"c).value);
+        _keys.start(_twoSteps.checked, UIString.fromId("SHORTCUTS_PRESS_KEYS"c).value, heldKey);
     }
 
     private void onRecorded(Accelerator key) {
         import std.array : replace;
         _grid.setFocus();
         ShortcutEntry entry = _recordedEntry;
-        final switch (checkShortcut(key, entry.where)) {
+        string problem;
+        final switch (_model.check(entry, key)) {
             case ShortcutCheck.ok:
                 break;
             case ShortcutCheck.notAllowed:
-                _message.text = UIString.fromId("SHORTCUTS_NOT_ALLOWED"c).value.replace("%s"d, key.label);
-                return;
+                problem = "SHORTCUTS_NOT_ALLOWED";
+                break;
+            case ShortcutCheck.menuKey:
+                problem = "SHORTCUTS_MENU_KEY";
+                break;
+            case ShortcutCheck.typesCharacter:
+                problem = "SHORTCUTS_TYPES_CHARACTER";
+                break;
+        }
+        if (problem) {
+            _message.text = UIString.fromId(problem).value.replace("%s"d, key.label);
+            return;
         }
         immutable size_t index = _recordedIndex;
         confirmTaking(_model.conflicts(entry, key), key.label, {
