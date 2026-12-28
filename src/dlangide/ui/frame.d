@@ -4340,6 +4340,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             return "Not built: the program that would be built is running";
         _mcpBuilder = _currentBackgroundOperation;
         _mcpProgress = null;
+        build.call.progress("Building " ~ project.name8);
         return null;
     }
 
