@@ -14,6 +14,13 @@ class WorkspaceSettings : SettingsFile {
         super(filename);
     }
 
+    /// a workspace without a file yet keeps its settings in memory: they are saved together with it
+    override bool save(string filename = null, bool pretty = true) {
+        if (!filename.length && !_filename.length)
+            return false;
+        return super.save(filename, pretty);
+    }
+
     private Breakpoint[] _breakpoints;
     private EditorBookmark[] _bookmarks;
     /// Last opened files in workspace
