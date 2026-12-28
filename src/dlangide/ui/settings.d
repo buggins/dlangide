@@ -162,6 +162,7 @@ SettingsPage createSettingsPages(ShortcutModel shortcuts, string shortcutPresetD
     SettingsPage common = res.addChild("common", UIString.fromId("OPTION_COMMON"c));
     common.addCheckbox("common/autoOpenLastProject", UIString.fromId("OPTION_AUTO_OPEN_LAST_PROJECT"c));
     common.addCheckbox("common/watchProjectFolders", UIString.fromId("OPTION_WATCH_PROJECT_FOLDERS"c));
+    common.addCheckbox("common/saveBeforeBuild", UIString.fromId("OPTION_SAVE_BEFORE_BUILD"c));
     common.addCheckbox("common/autoBuild", UIString.fromId("OPTION_AUTO_BUILD"c));
     common.addNumberEdit("common/closedFilesCount", UIString.fromId("OPTION_CLOSED_FILES_COUNT"c), 0,
         MAX_CLOSED_FILES_COUNT, DEFAULT_CLOSED_FILES_COUNT);

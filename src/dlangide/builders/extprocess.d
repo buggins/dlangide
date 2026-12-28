@@ -429,6 +429,12 @@ class ExternalProcess {
         return true;
     }
 
+    /// true if the process has exited and its output has ended: no child process (a compiler started by dub) that
+    /// inherited the pipes runs any more. Doesn't wait
+    bool hasFinished() {
+        return hasExited() && (!_stdoutReader || _stdoutReader.finished) && (!_stderrReader || _stderrReader.finished);
+    }
+
     /// true if the process has exited: sets the state and the result. Unlike `poll()`, doesn't wait for the output
     /// readers, which a child process still holding the pipes (a compiler started by dub) can keep running.
     private bool exitedNoWait() {

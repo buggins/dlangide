@@ -585,8 +585,10 @@ class Workspace : WorkspaceItem {
                 Log.d("project: ", key, " path:", path);
                 if (!isAbsolute(path))
                     path = buildNormalizedPath(_dir, path); //, "dub.json"
-                if (findProjectInWorkspace(path))
+                if (Project loaded = findProjectInWorkspace(path)) {
+                    loaded.becomeWorkspaceProject(); // else it would be missing, and save() would drop it from the file
                     continue;
+                }
                 Project project = new Project(this, path);
                 _projects ~= project;
                 project.load();
@@ -633,6 +635,45 @@ unittest {
     foreach (text; [`{"description": "no name", "projects": {"first": "first/dub.json"}}`, `["test"]`]) {
         std.file.write(fn, text);
         assert(!new Workspace(null).load(fn));
+    }
+}
+
+/// a workspace project that is also a path dependency of one before it stays a project of the workspace (#807)
+unittest {
+    import std.algorithm : canFind, find;
+    import std.process : thisProcessID;
+    string dir = buildPath(tempDir, "dlangide-wsdep-test-" ~ to!string(thisProcessID));
+    scope(exit) if (exists(dir)) rmdirRecurse(dir);
+    foreach (name; ["app", "lib", "base"]) {
+        mkdirRecurse(buildPath(dir, name, "source"));
+        std.file.write(buildPath(dir, name, "source", name ~ ".d"), "module " ~ name ~ ";\n");
+    }
+    std.file.write(buildPath(dir, "app", "dub.json"), `{"name": "app", "configurations": [{"name": "c",
+        "dependencies": {"lib:sub": {"path": "../lib"}}}]}`);
+    std.file.write(buildPath(dir, "lib", "dub.json"), `{"name": "lib", "subPackages": [{"name": "sub"}]}`);
+    std.file.write(buildPath(dir, "base", "dub.json"), `{"name": "base"}`);
+    std.file.write(buildPath(dir, "app", "dub.selections.json"),
+        `{"fileVersion": 1, "versions": {"lib": {"path": "../lib"}}}`);
+    std.file.write(buildPath(dir, "lib", "dub.selections.json"),
+        `{"fileVersion": 1, "versions": {"base": {"path": "../base"}}}`);
+    string fn = buildPath(dir, "test" ~ WORKSPACE_EXTENSION);
+    std.file.write(fn, `{"name": "test", "projects": {"app": "app/dub.json", "lib": "lib/dub.json"}}`);
+    foreach (i; 0 .. 2) { // the second time as it was saved
+        auto ws = new Workspace(null);
+        assert(ws.load(fn));
+        string[] names;
+        foreach (p; ws.projects)
+            if (!p.isDependency)
+                names ~= p.name8;
+        assert(names.length == 3 && names.canFind("app") && names.canFind("lib") && names.canFind("lib:sub"));
+        Project app = ws.projects.find!(p => p.name8 == "app")[0];
+        Project lib = ws.projects.find!(p => p.name8 == "lib")[0];
+        assert(app.dependencies == [lib] && !lib.isPathDependency);
+        assert(!lib.embeddedSubpackageName);
+        assert(ws.projects.find!(p => p.name8 == "lib:sub")[0].embeddedSubpackageName == "sub");
+        assert(lib.dependencies.length == 1 && lib.dependencies[0].isDependency); // "base"
+        assert(app.directDependencyNames.length == 0 && app.configurationDependencyNames == ["lib"]);
+        assert(ws.save());
     }
 }
 
