@@ -399,7 +399,9 @@ def test_dependencies(program):
         write("", {"name": "app", "targetType": "library", "dependencies": {package: "~>1.0.0"}})
         # as if DUB had downloaded them for this project
         for version in "1.0.0", "1.0.1", "1.1.0":
-            write(os.path.join(".dub", "packages", package, version, package), {"name": package, "version": version})
+            # DUB before 1.31 knows only the second folder, newer ones only the first
+            for folder in os.path.join(package, version), package + "-" + version:
+                write(os.path.join(".dub", "packages", folder, package), {"name": package, "version": version})
         write("local", {"name": package})
         write("other", {"name": "other"})
         selections = os.path.join(project, "dub.selections.json")
