@@ -134,7 +134,7 @@ unittest {
     assert(properties["compiler"]["enum"] == JSONValue(ids));
     assert(properties["buildType"]["enum"] == JSONValue(buildTypeNames));
     assert(parseJSON(WORKSPACE_INFO_SCHEMA)["properties"]["buildType"]["enum"] == JSONValue(buildTypeNames));
-    foreach (schema; [BUILD_OPTIONS_INPUT_SCHEMA, BUILD_OPTIONS_SCHEMA, COMPILERS_SCHEMA, TEST_INPUT_SCHEMA])
+    foreach (schema; [BUILD_OPTIONS_INPUT_SCHEMA, BUILD_OPTIONS_SCHEMA, COMPILERS_SCHEMA, TEST_INPUT_SCHEMA, CHECK_INPUT_SCHEMA, CHECK_SCHEMA])
         assert(parseJSON(schema)["type"].str == "object");
 }
 
@@ -170,6 +170,20 @@ enum string BUILD_INPUT_SCHEMA = `{
     "additionalProperties": false
 }`;
 
+/// input schema of the tool `check`
+enum string CHECK_INPUT_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "project": {"type": "string", "description": "Name of the project; the startup project if it is missing"},
+        "files": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+            "description": "Only these D files; absolute, or relative to the project's folder. All of the project if it is missing"},
+        "tests": {"type": "boolean", "description": "True: also the code of the unit tests; with the configuration unittest if the project has it and none is given"},`
+    ~ COMPILER_OPTION ~ `,`
+    ~ OTHER_OPTIONS ~ `
+    },
+    "additionalProperties": false
+}`;
+
 private enum string ISSUE_PROPERTIES = `
         "project": {"type": "string"},
         "errors": {"type": "integer"},
@@ -197,6 +211,18 @@ enum string BUILD_SCHEMA = `{
     ~ ISSUE_PROPERTIES ~ `
     },
     "required": ["success", "project", "errors", "warnings", "deprecations", "messages"]
+}`;
+
+/// output schema of the tool `check`
+enum string CHECK_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "success": {"type": "boolean"},
+        "files": {"type": "integer", "description": "How many files were checked"},
+        "log": {"type": "string", "description": "The end of the log, if it failed without an error at a place in a file"},`
+    ~ ISSUE_PROPERTIES ~ `
+    },
+    "required": ["success", "files", "project", "errors", "warnings", "deprecations", "messages"]
 }`;
 
 /// the longest `timeout` of the tool `run_tests`, as in its schema

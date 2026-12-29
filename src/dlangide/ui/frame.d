@@ -46,6 +46,7 @@ import dlangide.workspace.workspace;
 import dlangide.workspace.settingsmerge : lockOpenWorkspace;
 import dlangide.workspace.project;
 import dlangide.builders.builder;
+import dlangide.builders.check : CheckRequest, describeParameters, ProjectCheck;
 import dlangide.tools.editortool;
 
 import ddebug.common.execution;
@@ -4794,6 +4795,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         MonoTime end;
         /// why it was stopped, null if it wasn't
         string stopped;
+        /// it only looks for errors: in `files`, or in the whole project if that is null
+        bool check;
+        string[] files;
+        bool withTests;
     }
     /// in their order; `_mcpBuilder` builds the first one if it isn't null
     private McpBuild[] _mcpBuilds;
@@ -4807,6 +4812,14 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     void mcpTest(McpCall call, string projectName, int seconds, BuildOptions options) {
         addMcpBuild(McpBuild(call, projectName, false, true, seconds, options));
+    }
+
+    void mcpCheck(McpCall call, string projectName, string[] files, bool tests, BuildOptions options) {
+        auto build = McpBuild(call, projectName, false, false, 0, options);
+        build.check = true;
+        build.files = files;
+        build.withTests = tests;
+        addMcpBuild(build);
     }
 
     CompilerInfo[] mcpCompilers(out string selected) {
@@ -5064,12 +5077,19 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         error = resolve(build.options, project, currentWorkspace.buildConfiguration, &toolchainFound, choice);
         if (error)
             return error;
-        if (_debugHandler)
-            return "Not built: a program is being debugged in DlangIDE. The user has to end the debug session first.";
+        string[] files;
+        if (build.check && !checkedFiles(project, build.files, files, error))
+            return error;
+        if (_debugHandler) // a check would clear the log with the debugger's messages
+            return (build.check ? "Not checked" : "Not built") ~ ": a program is being debugged in DlangIDE. The user has to end the debug session first.";
         if (string file = saveAllForAgent()) {
             _logPanel.logLine(trMsg("MSG_BUILD_NOT_SAVED", "file", file));
-            return "Not built: " ~ file ~ " has unsaved changes in DlangIDE that couldn't be saved. If the file was changed on"
+            return (build.check ? "Not checked: " : "Not built: ") ~ file ~ " has unsaved changes in DlangIDE that couldn't be saved. If the file was changed on"
                 ~ " disk as well, the user has to choose a version in DlangIDE.";
+        }
+        if (build.check) {
+            startMcpCheck(build, project, choice, files);
+            return null;
         }
         if (project is currentWorkspace.startupProject && !build.test && build.options.empty)
             dropAutoBuildRequest(); // this build has the saved changes
@@ -5088,6 +5108,90 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _mcpBuilds[0].end = MonoTime.currTime + build.seconds.seconds;
         build.call.progress((build.test ? "Building the tests of " : "Building ") ~ project.name8);
         return null;
+    }
+
+    /// the files that the agent names, as absolute names; false and `error` if there is no such D file
+    private static bool checkedFiles(Project project, string[] names, out string[] files, out string error) {
+        import dlangide.tools.d.dcdreferences : fileKey;
+        import std.file : exists, isFile;
+        bool[string] known; // the compiler refuses a file that is named twice
+        foreach (name; names) {
+            string file = buildNormalizedPath(absolutePath(name, absolutePath(project.dir)));
+            if (!file.endsWith(".d") && !file.endsWith(".di"))
+                error = "Not checked: " ~ file ~ " isn't a D file";
+            else if (!exists(file) || !isFile(file))
+                error = "Not checked: there is no file " ~ file;
+            if (error)
+                return false;
+            if (fileKey(file) !in known)
+                files ~= file;
+            known[fileKey(file)] = true;
+        }
+        return true;
+    }
+
+    /// `files`: null for the whole project
+    private void startMcpCheck(McpBuild build, Project project, BuildChoice choice, string[] files) {
+        ProjectSettings settings = project.settings;
+        CheckRequest request = {
+            dub: _settings.dubExecutable.length ? _settings.dubExecutable : "dub",
+            dir: project.dir,
+            compiler: settings.getToolchain(_settings, choice.toolchain),
+            files: files,
+            tests: build.withTests
+        };
+        if (string name = project.embeddedSubpackageName)
+            request.dubParameters ~= ":" ~ name;
+        request.dubParameters ~= "--build=" ~ buildType(choice.type).dubName;
+        if (request.compiler.length)
+            request.dubParameters ~= "--compiler=" ~ request.compiler;
+        string arch = settings.getArch(_settings);
+        if (arch.length)
+            request.dubParameters ~= "--arch=" ~ arch;
+        request.dubParameters ~= describeParameters(settings.getDubAdditionalParams(_settings, choice.toolchain), request.compiler);
+        string configuration = choice.configuration.name;
+        if (build.withTests && !build.options.configuration)
+            foreach (ref c; project.configurations)
+                if (c.name == "unittest") // `dub test` takes it, too
+                    configuration = c.name;
+        if (configuration != ProjectConfiguration.DEFAULT_NAME)
+            request.dubParameters ~= "--config=" ~ configuration;
+        _logPanel.setLogWidgetBaseDirectory(project.dir);
+        _logPanel.activateLogTab();
+        auto op = new ProjectCheck(this, _logPanel, project.name, request);
+        Workspace workspace = currentWorkspace;
+        op.ended = delegate() { mcpCheckEnded(workspace, project, op); };
+        setBackgroundOperation(op);
+        _mcpBuilder = op;
+        _mcpProgress = null;
+        build.call.progress("Checking " ~ project.name8);
+    }
+
+    private void mcpCheckEnded(Workspace workspace, Project project, ProjectCheck op) {
+        McpCall call = _mcpBuilds[0].call;
+        _mcpBuilds = _mcpBuilds[1 .. $];
+        _mcpBuilder = null;
+        if (currentWorkspace !is workspace) {
+            call.fail("Another workspace was opened in DlangIDE while the project was checked");
+            return;
+        }
+        if (op.error) {
+            call.fail(op.error);
+            return;
+        }
+        if (op.exitCode == int.min) {
+            call.fail("The check was cancelled in DlangIDE, or a program couldn't be started: " ~ lastLogLine());
+            return;
+        }
+        DubTargets targets;
+        BuildIssue[] issues = _logPanel.compilerLogIssues(targets);
+        findBuildIssueFiles(issues);
+        issues = groupIssuesByFile(issues);
+        JSONValue result = buildResult(project.name8, op.exitCode == 0, issues);
+        result["files"] = JSONValue(op.fileCount);
+        if (op.exitCode && !issues.countIssues(BuildIssueKind.error))
+            result["log"] = JSONValue(endOfLog(to!string(_logPanel.compilerLogText)));
+        call.succeed(result);
     }
 
     private static @property string tooMuchOutputText() {
@@ -5186,6 +5290,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             _mcpSession.stop();
         if (_mcpBuilder && _mcpBuilds[0].test)
             (cast(Builder)_mcpBuilder).kill(); // a test that hangs would go on
+        if (auto check = cast(ProjectCheck)_mcpBuilder)
+            check.kill();
         undoDependenciesUpdate();
         stopExecution();
         cancelAutoBuild();
