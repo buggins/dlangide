@@ -21,6 +21,7 @@ enum BuildOperation {
     Clean,
     Rebuild,
     Run,
+    /// `dub upgrade`: it replaces local folders and repository commits in `dub.selections.json`, too
     Upgrade,
     /// selects versions for the dependencies that have none in `dub.selections.json` (#844)
     ResolveDependencies,

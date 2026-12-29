@@ -107,6 +107,28 @@ class DependencyList {
         d.current = DependencySelection.init;
     }
 
+    /// for an upgrade: lets DUB select all versions again. Local folders and repository commits stay: their names are the result
+    string[] resetVersions() {
+        string[] kept;
+        foreach (i, ref d; _items) {
+            if (!d.saved.name)
+                continue;
+            if (d.saved.kind == DependencySelection.Kind.release)
+                reset(i);
+            else
+                kept ~= d.name;
+        }
+        return kept;
+    }
+
+    /// how many requirements aren't met
+    size_t unmetCount() const {
+        size_t res;
+        foreach (ref d; _items)
+            res += d.unmet.length;
+        return res;
+    }
+
     /// for `SelectionsUpdate.write()`
     SelectionChange[] changes() const {
         SelectionChange[] res;
@@ -126,6 +148,104 @@ class DependencyList {
     }
 }
 
+/// Whether the packages of a project's `dub.selections.json` are still used. In doubt they are
+struct PackageUse {
+    private bool[string] _used;
+    private bool _unknown;
+
+    /// by the project, its subpackages, or a package they use; as the project files are now
+    this(Project project) {
+        // of an embedded subpackage, the main package isn't known here; a package that isn't downloaded could use any
+        _unknown = project.embeddedSubpackageName || project.dependencies.length != DependencyList.savedSelections(project).length;
+        if (!_unknown)
+            visit(project, project);
+    }
+
+    private void visit(Project p, Project project) {
+        import std.algorithm : findSplitBefore;
+        import std.utf : toUTF8;
+        void add(const(string)[] names) {
+            foreach (name; names) {
+                if (!name.length || name in _used)
+                    continue;
+                _used[name] = true;
+                foreach (dependency; project.dependencies)
+                    if (dependency.packageName.toUTF8.findSplitBefore(":")[0] == name)
+                        visit(dependency, project);
+            }
+        }
+        add(p.currentDependencyNames);
+        // also subpackages that aren't used: DUB can have selected versions for them
+        size_t inFolders;
+        add(p.currentSubpackageDependencyNames(inFolders));
+        foreach (sub; p.subPackages) {
+            if (!sub.embeddedSubpackageName) {
+                visit(sub, project);
+                inFolders -= inFolders ? 1 : 0;
+            }
+        }
+        if (inFolders) // one wasn't loaded, or is new
+            _unknown = true;
+    }
+
+    bool opCall(string name) const {
+        return _unknown || name in _used;
+    }
+}
+
+/// the packages with a version in `dub.selections.json` that nothing uses any more
+string[] unusedSelections(Project project) {
+    auto isUsed = PackageUse(project);
+    string[] res;
+    foreach (ref s; DependencyList.savedSelections(project))
+        if (s.kind == DependencySelection.Kind.release && !isUsed(s.name))
+            res ~= s.name;
+    return res;
+}
+
+unittest {
+    import dlangide.workspace.workspace : Workspace, WORKSPACE_EXTENSION;
+    import std.conv : to;
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    string dir = buildPath(tempDir, "dlangide-unused-test-" ~ to!string(thisProcessID));
+    scope(exit) rmdirRecurse(dir);
+    void project(string name, string text) {
+        mkdirRecurse(buildPath(dir, name, "source"));
+        write(buildPath(dir, name, "dub.json"), text);
+    }
+    // the packages as DUB stores them for the project (`DubPackageFinder`)
+    void dependency(string name, string text) {
+        project(buildPath("app", ".dub", "packages", name, "1.0.0", name), text);
+    }
+    project("app", `{"name": "app", "dependencies": {"used": "*"}, "subPackages": [{"name": "own", "dependencies": {"insub": "*"}}]}`);
+    dependency("used", `{"name": "used", "configurations": [{"name": "c", "dependencies": {"inconfig": "*"}}]}`);
+    foreach (name; ["insub", "inconfig", "low"])
+        dependency(name, `{"name": "` ~ name ~ `"}`);
+    dependency("stale", `{"name": "stale", "dependencies": {"low": "*"}}`);
+    void select(string more) {
+        write(buildPath(dir, "app", "dub.selections.json"), `{"fileVersion": 1, "versions": {"used": "1.0.0", "insub": "1.0.0",
+            "inconfig": "1.0.0", "stale": "1.0.0", "low": "1.0.0"` ~ more ~ `}}`);
+    }
+    select(null);
+    auto ws = new Workspace(null, buildPath(dir, "test" ~ WORKSPACE_EXTENSION));
+    auto p = new Project(ws, buildPath(dir, "app", "dub.json"));
+    assert(p.load() && p.dependencies.length == 5);
+    assert(unusedSelections(p) == ["stale", "low"]);
+    // a subpackage that was added after the project was loaded: in the project file, and in a folder
+    immutable string subs = `{"name": "app", "dependencies": {"used": "*"}, "subPackages": [{"name": "own", "dependencies": {"insub": "*"}}, `;
+    project("app", subs ~ `{"name": "new", "dependencies": {"stale": "*"}}]}`);
+    assert(!unusedSelections(p).length);
+    project("app", subs ~ `"./folder"]}`);
+    assert(!unusedSelections(p).length);
+    project("app", subs[0 .. $ - 2] ~ "]}");
+    assert(unusedSelections(p) == ["stale", "low"]);
+    // not downloaded: it could use the others
+    select(`, "dlangide-not-downloaded": "1.0.0"`);
+    assert(p.loadSelections() && !unusedSelections(p).length);
+}
+
 unittest {
     alias S = DependencySelection;
     alias R = VersionRequirement;
@@ -137,6 +257,7 @@ unittest {
         names ~= d.name;
     assert(names == ["absent", "lib", "local", "low"] && list.items[1].direct && !list.items[3].direct);
     assert(!list.changes.length && list.unmetNames == ["low"]);
+    assert(list.unmetCount == 1);
     assert(list.items[1].unmet("1.1.0") == [R("app", "~>1.0.0")] && !list.items[1].unmet("1.0.5").length);
     // changed, and changed back
     list.set(1, S.ofVersion("lib", "1.1.0"));
@@ -151,4 +272,6 @@ unittest {
     assert(list.changes == [SelectionChange(S("low"), true)] && !list.unmetNames.length);
     list.set(3, S.ofVersion("low", "2.0.0"));
     assert(!list.changes.length);
+    assert(list.resetVersions == ["local"]);
+    assert(list.changes == [SelectionChange(S("lib"), true), SelectionChange(S("low"), true)]);
 }

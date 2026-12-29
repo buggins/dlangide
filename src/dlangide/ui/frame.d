@@ -40,7 +40,7 @@ import dlangide.ui.shortcutmodel : checkShortcut, createShortcutModel, ShortcutC
 import dlangide.ui.stepstatus : ShortcutStepStatus;
 import dlangide.ui.debuggerui;
 
-import dlangide.workspace.dependencylist : DependencyList;
+import dlangide.workspace.dependencylist : DependencyList, PackageUse, unusedSelections;
 import dlangide.workspace.selections : SelectionsUpdate;
 import dlangide.workspace.workspace;
 import dlangide.workspace.settingsmerge : lockOpenWorkspace;
@@ -2262,7 +2262,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                         stopExecution();
                     return true;
                 case IDEActions.UpdateProjectDependencies:
-                    buildProject(BuildOperation.Upgrade, cast(Project)a.objectParam);
+                    upgradeDependencies(cast(Project)a.objectParam);
                     return true;
                 case IDEActions.ProjectDependencies:
                     showDependencies(cast(Project)a.objectParam);
@@ -3808,27 +3808,42 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _dependenciesUpdate = null;
     }
 
-    /// the Dependencies dialog (#844); null: the startup project
-    private void showDependencies(Project project) {
-        import dlangide.ui.dependenciesdialog : DependenciesDialog;
-        if (!project && currentWorkspace)
-            project = currentWorkspace.startupProject;
-        if (!project)
-            return;
-        DependencyList list;
+    /// the dependencies of a project as its files are now; null after a message if they can't be read
+    private DependencyList readDependencies(Project project) {
         try {
             string text = selectedVersions(project);
             if (text.length && _shownSelections.get(project.filename, null) != text) { // changed since it was loaded
                 DependencyList.check(project); // a file that isn't complete would leave the project without dependencies
                 refreshProject(project, false);
             }
-            list = DependencyList.of(project);
+            return DependencyList.of(project);
         } catch (Exception e) { // no access, or it isn't JSON
             Log.e("Cannot read the dependencies of ", project.filename, ": ", e.msg);
             window.showMessageBox(UIString.fromRaw(trMsg("DEPENDENCIES_TITLE", "project", project.packageName)),
                 UIString.fromRaw(trMsg("DEPENDENCIES_CANNOT_READ")));
-            return;
+            return null;
         }
+    }
+
+    /// Project > Upgrade dependencies: the newest versions; local folders and repository commits stay (#844). null: the startup project
+    private void upgradeDependencies(Project project) {
+        if (!project && currentWorkspace)
+            project = currentWorkspace.startupProject;
+        DependencyList list = project ? readDependencies(project) : null;
+        if (!list)
+            return;
+        string[] kept = list.resetVersions();
+        changeDependencies(project, list, true, kept);
+    }
+
+    /// the Dependencies dialog (#844); null: the startup project
+    private void showDependencies(Project project) {
+        import dlangide.ui.dependenciesdialog : DependenciesDialog;
+        if (!project && currentWorkspace)
+            project = currentWorkspace.startupProject;
+        DependencyList list = project ? readDependencies(project) : null;
+        if (!list)
+            return;
         auto dlg = new DependenciesDialog(window, project.packageName.to!string, project.dir, list);
         Workspace workspace = currentWorkspace;
         dlg.apply = delegate(DependencyList changed) {
@@ -3838,15 +3853,21 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         dlg.show();
     }
 
-    /// writes the changes to `dub.selections.json`, and lets DUB select the other versions; the file is put back if that fails
-    private void changeDependencies(Project project, DependencyList list) {
+    /// writes the changes to `dub.selections.json`, and lets DUB select the other versions; the file is put back if that fails.
+    /// `upgrade`: all versions are selected again; `kept`: the packages without a version, which stay as they are
+    private void changeDependencies(Project project, DependencyList list, bool upgrade = false, string[] kept = null) {
         import std.algorithm : canFind, filter;
         import std.array : array, join;
         void show(dstring message) {
             window.showMessageBox(UIString.fromRaw(trMsg("DEPENDENCIES_TITLE", "project", project.packageName)), UIString.fromRaw(message));
         }
         if (_autoBuilder) { // as in buildProject()
-            _afterAutoBuild = delegate() { changeDependencies(project, list); };
+            _afterAutoBuild = delegate() {
+                if (upgrade)
+                    upgradeDependencies(project); // reads the files again: they can have changed meanwhile
+                else
+                    changeDependencies(project, list);
+            };
             requestActionsUpdate();
             return;
         }
@@ -3855,7 +3876,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             return;
         }
         auto update = new SelectionsUpdate(project.dir);
-        if (!update.write(list.changes)) {
+        // without packages to keep, `dub upgrade` does it all, also for optional packages and those only a subpackage uses
+        immutable bool plainUpgrade = upgrade && !kept.length;
+        if (!update.write(plainUpgrade ? null : list.changes)) {
             show(trMsg(update.undoFailed ? "DEPENDENCIES_UNDO_FAILED" : "DEPENDENCIES_NOT_WRITTEN", "file", update.filename));
             return;
         }
@@ -3866,8 +3889,13 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             _dependenciesUpdate = null;
             string[] refused;
             immutable bool ok = update.finish(exitCode, refused);
-            if (currentWorkspace !is workspace)
+            if (currentWorkspace !is workspace) {
+                if (ok && upgrade && !plainUpgrade) {
+                    Log.w("Another workspace was opened during the upgrade: it is undone, since DUB can have dropped versions");
+                    update.restore();
+                }
                 return;
+            }
             if (!ok) {
                 if (update.undoFailed)
                     show(trMsg("DEPENDENCIES_UNDO_FAILED", "file", update.filename));
@@ -3877,18 +3905,42 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     show(trMsg("DEPENDENCIES_FAILED"));
                 return;
             }
+            project.loadSelections();
+            bool written = true;
+            try {
+                if (plainUpgrade) { // DUB leaves the packages in the file that aren't used any more
+                    string[] unused = unusedSelections(project);
+                    written = !unused.length || update.takeOut(unused);
+                } else if (upgrade) {
+                    written = putBackNeeded(project, update, kept);
+                }
+            } catch (Exception e) { // the versions of DUB stay; the message below names the packages without one
+                Log.w("Cannot check the dependencies after the upgrade: ", e.msg);
+            }
             refreshProject(project);
+            if (!written) {
+                show(trMsg(update.undoFailed ? "DEPENDENCIES_UNDO_FAILED" : "DEPENDENCIES_NOT_WRITTEN", "file", update.filename));
+                return;
+            }
+            if (kept.length)
+                _logPanel.logLine(trMsg("DEPENDENCIES_KEPT", "packages", kept.join(", ")));
             dstring[] notes;
-            if (update.alsoChanged.length)
+            if (update.alsoChanged.length && !plainUpgrade)
                 notes ~= trMsg("DEPENDENCIES_ALSO_CHANGED", "packages", update.alsoChanged.join(", "));
-            if (update.removed.length)
-                notes ~= trMsg("DEPENDENCIES_REMOVED", "packages", update.removed.join(", "));
+            const(string)[] removed = update.removed;
             string[] unmet;
             try {
-                unmet = DependencyList.of(project).unmetNames.filter!(name => !known.canFind(name)).array;
+                auto now = DependencyList.of(project);
+                unmet = now.unmetNames.filter!(name => !known.canFind(name)).array;
+                if (upgrade) { // new versions can do without a package: nothing to tell
+                    auto isUsed = PackageUse(project);
+                    removed = removed.filter!(name => isUsed(name)).array;
+                }
             } catch (Exception e) { // only a hint is missing
                 Log.w("Cannot check the versions of the dependencies: ", e.msg);
             }
+            if (removed.length)
+                notes ~= trMsg("DEPENDENCIES_REMOVED", "packages", removed.join(", "));
             if (unmet.length)
                 notes ~= trMsg("DEPENDENCIES_NOT_FITTING", "packages", unmet.join(", "));
             if (notes.length)
@@ -3897,11 +3949,39 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _logPanel.activateLogTab();
         // no listener: the result is known only after finish()
         _dependenciesUpdate = update;
-        if (startBuild(BuildOperation.ResolveDependencies, project, null, false, &ended)) {
+        if (startBuild(plainUpgrade ? BuildOperation.Upgrade : BuildOperation.ResolveDependencies, project, null, false, &ended)) {
             builder = cast(Builder)_currentBackgroundOperation;
         } else {
             _dependenciesUpdate = null;
             update.restore();
+        }
+    }
+
+    /// After an upgrade that kept packages: DUB selects no version for an optional package, or for one that only a subpackage uses.
+    /// They get their old ones again if they are still used and fit the others; their names are added to `kept`. Returns false if
+    /// the file couldn't be written, see `SelectionsUpdate.putBack()`
+    private bool putBackNeeded(Project project, SelectionsUpdate update, ref string[] kept) {
+        import std.algorithm : canFind, filter;
+        import std.array : array;
+        string[] tried;
+        while (true) { // again: a package that was put back can use others
+            auto now = DependencyList.of(project);
+            auto isUsed = PackageUse(project);
+            const(string)[] needed = update.removed.filter!(name => isUsed(name) && !tried.canFind(name)).array;
+            if (!needed.length)
+                return true;
+            string name = needed[0];
+            tried ~= name;
+            if (!update.putBack(name))
+                return false;
+            project.loadSelections();
+            if (DependencyList.of(project).unmetCount <= now.unmetCount) {
+                kept ~= name;
+                continue;
+            }
+            if (!update.takeOut([name])) // it stays without a version
+                return false;
+            project.loadSelections();
         }
     }
 
@@ -3952,12 +4032,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     private bool startBuild(BuildOperation buildOp, Project project, BuildResultListener listener, bool automatic,
             void delegate(int exitCode) ended = null, const(BuildChoice)* other = null) {
         if (!listener) {
-            if (buildOp == BuildOperation.Upgrade || buildOp == BuildOperation.Build || buildOp == BuildOperation.Rebuild) {
+            if (buildOp == BuildOperation.Build || buildOp == BuildOperation.Rebuild) {
                 listener = delegate(int result) {
                     if (!result) {
                         // success: update workspace
                         refreshProject(project);
-                    } else if (buildOp != BuildOperation.Upgrade) { // (its log has no compiler messages)
+                    } else {
                         handleBuildError(result, project);
                     }
                 };
