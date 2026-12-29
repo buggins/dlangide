@@ -1,6 +1,7 @@
 module dlangide.workspace.workspace;
 
 import dlangide.workspace.project;
+import dlangide.workspace.settingsmerge : SharedSettingsFile;
 import dlangide.workspace.workspacesettings;
 import dlangide.ui.frame;
 import dlangui.core.logger;
@@ -135,9 +136,13 @@ class Workspace : WorkspaceItem {
     /// `fname`: null if the workspace has no file until load() or save(): nothing is read or written before
     this(IDEFrame frame, string fname = null) {
         super(fname);
-        _workspaceFile = new SettingsFile(fname);
+        _workspaceFile = new SharedSettingsFile(fname);
         _settings = new WorkspaceSettings(fname ? fname ~ WORKSPACE_SETTINGS_EXTENSION : null);
         _frame = frame;
+    }
+
+    @property WorkspaceSettings settings() {
+        return _settings;
     }
 
     /// finds a source file by its full path, else by its path relative to a project (startup project first)

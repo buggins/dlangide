@@ -6,6 +6,7 @@ usage: mcptest.py <dlangide program>
 
 DlangIDE opens its window: on Linux without a display, run it with xvfb-run."""
 
+import glob
 import json
 import os
 import queue
@@ -588,10 +589,61 @@ def test_shared_settings(program):
         assert sorted(recent(shared)) == ["first", "second"], recent(shared)
 
 
+def test_same_workspace(program):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        make_project(directory)
+        workspace = os.path.join(directory, "test.dlangidews")
+
+        def open_ide():
+            server = Server(program, "--mcp", directory)
+            initialize(server)
+            return server
+
+        def select(server, **options):
+            result = server.request("tools/call", {"name": "set_build_options", "arguments": options})["result"]
+            assert not result["isError"], result
+
+        def read(file):
+            with open(file) as f:
+                return json.load(f)
+
+        def change(file, edit):
+            """as another IDE does"""
+            content = read(file)
+            edit(content)
+            with open(file, "w") as f:
+                json.dump(content, f)
+
+        first = open_ide()
+        second = open_ide()
+        result = first.request("tools/call", {"name": "list_compilers"})["result"]["structuredContent"]
+        compiler = [c["name"] for c in result["compilers"] if c["found"] and c["name"] != "default"][0]
+        select(first, configuration="two", buildType="release")
+        select(second, compiler=compiler)
+        file = [f for f in glob.glob(os.path.join(directory, "**", "*.settings"), recursive=True)
+                if "configuration" in read(f).get("build", {})]
+        assert len(file) == 1, file
+        build = read(file[0])["build"]
+        assert build["configuration"] == "two" and build["toolchain"] == compiler, build
+
+        settings = workspace + ".wssettings"
+        release = read(settings)["buildConfiguration"]
+        change(settings, lambda s: s.update(watchExpressions=["x"], buildConfiguration=0))
+        change(workspace, lambda s: s["projects"].update(mcplib="lib/dub.json"))
+        # the user's change stays, as these IDEs are an agent's
+        select(second, buildType="release")
+        first.close()
+        second.close()
+        saved = read(settings)
+        assert release and saved["buildConfiguration"] == 0 and saved["watchExpressions"] == ["x"], saved
+        assert {"mcplib", "mcptest"} <= set(read(workspace)["projects"]), read(workspace)
+        assert not glob.glob(os.path.join(directory, "**", "*.lock"), recursive=True)
+
+
 def main():
     program = os.path.abspath(sys.argv[1])
     for test in test_refused, test_handshake, test_modern, test_build, test_build_options, test_symbols, test_run_tests, test_command_line, \
-            test_shared_settings:
+            test_shared_settings, test_same_workspace:
         test(program)
         print(test.__name__, "ok", flush=True)
 

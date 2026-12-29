@@ -4,6 +4,7 @@ import dlangui.core.settings;
 import dlangui.core.i18n;
 
 import dlangide.workspace.idesettings;
+import dlangide.workspace.settingsmerge;
 
 import std.string;
 import std.array;
@@ -23,7 +24,7 @@ immutable Toolchain[] TOOLCHAINS = [Toolchain("default"), Toolchain("dmd", "DMD"
 const AVAILABLE_ARCH = ["default", "x86", "x86_64", "arm", "arm64"];
 
 /// local settings for project (not supposed to put under source control)
-class ProjectSettings : SettingsFile {
+class ProjectSettings : SharedSettingsFile {
 
     this(string filename) {
         super(filename);
@@ -33,7 +34,7 @@ class ProjectSettings : SettingsFile {
     override void afterLoad() {
     }
 
-    override void updateDefaults() {
+    override protected void setDefaults() {
         Setting build = buildSettings();
         build.setStringDef("toolchain", "default");
         build.setStringDef("arch", "default");
