@@ -10,6 +10,7 @@ import glob
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -380,6 +381,115 @@ def test_run_tests(program):
         assert os.path.getsize(beat) == size, "the test still runs"
 
 
+def test_check(program):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        make_project(directory)
+        os.mkdir(os.path.join(directory, "my views"))
+        with open(os.path.join(directory, "my views", "a.txt"), "w") as f:
+            f.write("text")
+        with open(os.path.join(directory, "dub.json")) as f:
+            project = json.load(f)
+        project["stringImportPaths"] = ["my views"]
+
+        def write_project():
+            with open(os.path.join(directory, "dub.json"), "w") as f:
+                json.dump(project, f)
+
+        def write(name, text):
+            with open(os.path.join(directory, "source", name), "w") as f:
+                f.write(text)
+
+        write_project()
+        write("used.d", 'module used;\nenum text = import("a.txt");\nversion (Two) static assert(0, "in two");\n'
+                        'debug {} else static assert(0, "in release");\nunittest { int x = "in a test"; }\n')
+        server = Server(program, "--mcp", directory)
+        initialize(server)
+
+        def call(name, /, **arguments):
+            return server.request("tools/call", {"name": name, "arguments": arguments})["result"]
+
+        def check(**arguments):
+            result = call("check", **arguments)
+            assert not result["isError"], result
+            return result["structuredContent"]
+
+        def refused(**arguments):
+            result = call("check", **arguments)
+            assert result["isError"], result
+            return result["content"][0]["text"]
+
+        def files():
+            return {os.path.join(folder, name) for folder, _, names in os.walk(directory) for name in names}
+
+        version = subprocess.run(["dub", "--version"], stdout=subprocess.PIPE).stdout.decode()
+        dub_version = [int(n) for n in re.search(r"(\d+)\.(\d+)", version).groups()]
+        before = files()
+        result = check()
+        assert result["success"] and result["files"] == 2 and not result["messages"], result
+        assert not [n for n in files() - before if n.endswith((".o", ".obj", ".exe", ".a", ".lib", "mcptest"))], files() - before
+        assert "success" not in call("get_errors")["structuredContent"]  # it isn't a build
+
+        # each compiler gets its own flags
+        compilers = [c["name"] for c in call("list_compilers")["structuredContent"]["compilers"] if c["found"]]
+        for compiler in compilers:
+            assert check(compiler=compiler)["success"], compiler
+            result = check(compiler=compiler, tests=True)
+            message = result["messages"][0]
+            assert not result["success"] and result["errors"] and message["line"] == 5, (compiler, result)
+            assert os.path.samefile(message["file"], os.path.join(directory, "source", "used.d")), (compiler, message)
+        assert "in two" in str(check(configuration="two")["messages"])
+        assert "in release" in str(check(buildType="release")["messages"])
+
+        # some files; others aren't looked at
+        write("broken.d", "module broken;\nint x = y;\n")
+        assert not check()["success"]
+        result = check(files=["source/app.d", os.path.join(directory, "source", "used.d")])
+        assert result["success"] and result["files"] == 2, result
+        assert check(files=["source/broken.d"])["messages"][0]["line"] == 2
+        assert "no file" in refused(files=["source/nothing.d"]) and "isn't a D file" in refused(files=["dub.json"])
+        for wrong in [], "source/app.d", [1], [""]:
+            assert "files must be" in refused(files=wrong), wrong
+        assert "tests must be" in refused(tests="yes") and "no project" in refused(project="nothing")
+        os.remove(os.path.join(directory, "source", "broken.d"))
+        assert check(project="mcptest:sub")["files"] == 1
+        assert check(files=["source/app.d", os.path.join(directory, "source", "app.d")])["files"] == 1  # named twice
+
+        # C files; the configuration that `dub test` prefers
+        os.mkdir(os.path.join(directory, "csource"))
+        with open(os.path.join(directory, "csource", "cfile.c"), "w") as f:
+            f.write("int fromC(void) { return 1; }\n")
+        write("usesc.d", "module usesc;\nimport cfile;\nint x() { return fromC(); }\n")
+        write("used.d", 'module used;\nversion (unittest) { version (ForTests) {} else static assert(0, "not for tests"); }\n')
+        project["cSourcePaths"] = project["cImportPaths"] = ["csource"]
+        project["configurations"].append({"name": "unittest", "versions": ["ForTests"]})
+        write_project()
+        if dub_version >= [1, 33]:  # older ones don't know C files
+            for compiler in set(compilers) & {"dmd", "ldc"}:
+                result = check(compiler=compiler)
+                assert result["success"], (compiler, result)
+        os.remove(os.path.join(directory, "source", "usesc.d"))
+        del project["cSourcePaths"], project["cImportPaths"]
+        write_project()
+        assert check(tests=True)["success"] and not check(tests=True, configuration="one")["success"]
+
+        # too long for a command line on Windows
+        project["versions"] = ["AVeryLongVersionIdentifier%d" % i for i in range(1500)]
+        write_project()
+        assert check()["success"]
+        del project["versions"]
+
+        # a source library is only compiled with a project; DUB's own errors
+        project["targetType"] = "sourceLibrary"
+        project["configurations"] = []
+        write_project()
+        assert "by itself" in refused() and "by itself" in refused(files=["source/used.d"])
+        project["dependencies"]["dlangide-no-such-package"] = {"path": "nothing"}
+        write_project()
+        result = check()
+        assert not result["success"] and not result["files"] and result["log"], result
+        server.close()
+
+
 def test_dependencies(program):
     package = "dlangide-mcptest-package"
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
@@ -634,7 +744,7 @@ def test_allowed(program):
                 assert not changing and "doesn't allow build" in text, (changing, text)
             else:
                 edit = {"set_dependency"} if allow == "edit" and option is None else set()
-                assert changing == {"build", "run_tests", "set_build_options"} | edit and "No workspace" in text, (changing, text)
+                assert changing == {"build", "check", "run_tests", "set_build_options"} | edit and "No workspace" in text, (changing, text)
                 result = server.request("tools/call", {"name": "set_dependency", "arguments": {"name": "a", "reset": True}})["result"]
                 assert result["isError"] and ("No workspace" if edit else "that change no files") in result["content"][0]["text"], result
             server.close()
@@ -867,7 +977,7 @@ def test_same_workspace(program):
 
 def main():
     program = os.path.abspath(sys.argv[1])
-    for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_dependencies, test_symbols, test_run_tests, test_command_line, \
+    for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_check, test_dependencies, test_symbols, test_run_tests, test_command_line, \
             test_shared_settings, test_same_workspace:
         test(program)
         print(test.__name__, "ok", flush=True)

@@ -113,27 +113,90 @@ private bool isProgram(string path) {
     return exists(path) && isFile(path);
 }
 
-/// where DUB reads its settings, without those of a project
+/// The program that DUB takes if no compiler is named; null if it isn't found. As `determineDefaultCompiler()` in DUB: the variable
+/// `DC`, else `defaultCompiler` in its settings, else a known one; beside DUB first, then in `PATH`
+string compilerOfDub(string dub, string projectFolder) {
+    import std.algorithm.iteration : splitter;
+    import std.algorithm.searching : startsWith;
+    import std.path : buildNormalizedPath, buildPath, dirName, expandTilde, isAbsolute, pathSeparator;
+    import std.process : environment;
+    string beside = dub.length ? realPathOf(dub).dirName : null;
+    string name = environment.get("DC");
+    if (!name.length) {
+        foreach (file; dubSettingsFiles(dub.length ? realPathOf(dub) : null) ~ buildPath(projectFolder, "dub.settings.json"))
+            if (string value = compilerIn(file)) // a later file counts more
+                name = value;
+        name = name.expandTilde;
+    }
+    static string programIn(string folder, string name) {
+        string path = buildPath(folder, name);
+        return isProgram(path) ? path : null;
+    }
+    enum string BESIDE = "$DUB_BINARY_PATH";
+    if (name.startsWith(BESIDE))
+        name = buildNormalizedPath(beside ~ name[BESIDE.length .. $]);
+    if (name.isAbsolute)
+        return isProgram(name) ? name : null;
+    static immutable string[] KNOWN = ["dmd", "gdc", "gdmd", "ldc2", "ldmd2"];
+    if (beside.length)
+        foreach (n; name.length ? [name] : KNOWN)
+            if (string path = programIn(beside, n))
+                return path;
+    if (name.length)
+        foreach (folder; environment.get("PATH").splitter(pathSeparator))
+            if (folder.length)
+                if (string path = programIn(folder, name))
+                    return path;
+    foreach (folder; environment.get("PATH").splitter(pathSeparator))
+        if (folder.length)
+            foreach (n; KNOWN)
+                if (string path = programIn(folder, n))
+                    return path;
+    return null;
+}
+
+/// `defaultCompiler` in one of DUB's settings files, null if it isn't there
+private string compilerIn(string settingsFile) {
+    import std.array : replace;
+    import std.file : exists, readText;
+    import std.regex : matchFirst, regex;
+    try {
+        if (!exists(settingsFile))
+            return null;
+        // JSON with comments, as in setsCompiler()
+        auto m = readText(settingsFile).matchFirst(regex(`"defaultCompiler"\s*:\s*"([^"]+)"`));
+        return m ? m[1].replace(`\\`, `\`) : null;
+    } catch (Exception e) { // DUB reports it itself
+        return null;
+    }
+}
+
+/// where DUB reads its settings, without those of a project; a later one counts more
 private string[] dubSettingsFiles(string dub) {
     import std.path : buildNormalizedPath, dirName;
     import std.process : environment;
     string[] folders;
-    if (dub)
-        folders ~= buildNormalizedPath(dub.dirName, "..", "etc", "dub");
+    string besideDub = dub ? buildNormalizedPath(dub.dirName, "..", "etc", "dub") : null;
     string home = environment.get("DUB_HOME");
     if (!home.length && environment.get("DPATH").length)
         home = buildNormalizedPath(environment.get("DPATH"), "dub");
-    if (home.length)
-        folders ~= home;
     version (Windows) {
-        foreach (name; ["ProgramData", "LOCALAPPDATA", "APPDATA"])
-            if ((name == "ProgramData" || !home.length) && environment.get(name).length)
+        if (environment.get("ProgramData").length)
+            folders ~= buildNormalizedPath(environment.get("ProgramData"), "dub");
+        if (besideDub)
+            folders ~= besideDub;
+        foreach (name; ["LOCALAPPDATA", "APPDATA"])
+            if (!home.length && environment.get(name).length)
                 folders ~= buildNormalizedPath(environment.get(name), "dub");
     } else {
-        folders ~= ["/etc/dub", "/var/lib/dub"];
+        folders ~= ["/var/lib/dub", "/etc/dub"];
+        if (besideDub)
+            folders ~= besideDub;
         if (!home.length && environment.get("HOME").length)
             folders ~= buildNormalizedPath(environment.get("HOME"), ".dub");
     }
+    if (home.length)
+        folders ~= home;
     foreach (ref folder; folders)
         folder = buildNormalizedPath(folder, "settings.json");
     return folders;
@@ -218,10 +281,10 @@ unittest {
     environment["DC"] = "my-compiler";
     assert(!dubFindsCompiler(dub));
     environment["DC"] = compiler;
-    assert(dubFindsCompiler(dub));
+    assert(dubFindsCompiler(dub) && compilerOfDub(dub, dir) == compiler);
     environment["DC"] = "my-compiler";
     environment["PATH"] = buildPath(dir, "bin");
-    assert(dubFindsCompiler(dub));
+    assert(dubFindsCompiler(dub) && compilerOfDub(dub, dir) == buildPath(dir, "bin", "my-compiler"));
     environment.remove("DC");
     assert(!dubFindsCompiler(dub));
     // its settings
@@ -230,6 +293,8 @@ unittest {
     assert(dubFindsCompiler(dub));
     write(settings, "{ # my compiler\n\"defaultCompiler\":\"ldc2\"}");
     assert(dubFindsCompiler(dub));
+    write(settings, `{"defaultCompiler" : "my-compiler"}`);
+    assert(compilerOfDub(dub, dir) == buildPath(dir, "bin", "my-compiler"));
     write(settings, `{"dubHome":"/data/dub"}`);
     assert(dubFindsCompiler(dub));
     write(settings, `{"defaultArchitecture":"x86"}`);

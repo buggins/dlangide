@@ -22,6 +22,8 @@ interface McpHost {
     void mcpReadConfigurations();
     /// builds a project (null: the startup project) and answers the call when the build has ended
     void mcpBuild(McpCall call, string projectName, bool rebuild, BuildOptions options);
+    /// looks for errors in a project (null: the startup project) or only in `files`, without building; answers the call then
+    void mcpCheck(McpCall call, string projectName, string[] files, bool tests, BuildOptions options);
     /// runs the tests of a project (null: the startup project), at most `seconds` with their build
     void mcpTest(McpCall call, string projectName, int seconds, BuildOptions options);
     /// selects the options in the IDE, all or none, and answers the call
@@ -122,6 +124,20 @@ final class McpSession {
         };
         build.run = &runBuild;
         _server.addTool(build);
+
+        McpTool check = {
+            name: "check",
+            title: "Check for errors",
+            description: "Finds the errors, warnings and deprecations in a project of the workspace, or only in some of its files,"
+                ~ " without building it: much faster than `build`, and no program is written. Templates that nothing uses and errors of"
+                ~ " the linker aren't found, nor errors in other files that use the given ones. Unsaved changes of the user are saved first."
+                ~ " Runs the preGenerateCommands in the project's dub.json, if any; if one fails, it isn't reported.",
+            inputSchema: CHECK_INPUT_SCHEMA,
+            outputSchema: CHECK_SCHEMA,
+            access: McpAccess.build
+        };
+        check.run = &runCheck;
+        _server.addTool(check);
 
         McpTool tests = {
             name: "run_tests",
@@ -283,19 +299,46 @@ final class McpSession {
         _host.mcpTest(call, project, seconds, options);
     }
 
+    private void runCheck(McpCall call) {
+        string project;
+        string[] files;
+        BuildOptions options;
+        if (!projectArgument(call, project) || !optionArguments(call, options))
+            return;
+        if (JSONValue* list = "files" in call.arguments) {
+            if (list.type == JSONType.array)
+                foreach (ref f; list.array)
+                    files ~= f.type == JSONType.string ? f.str : null;
+            import std.algorithm : any;
+            if (!files.length || files.any!(f => !f.length)) {
+                call.fail("files must be a list of file names that isn't empty");
+                return;
+            }
+        }
+        bool tests;
+        if (!flagArgument(call, "tests", tests))
+            return;
+        _host.mcpCheck(call, project, files, tests, options);
+    }
+
+    /// ditto
+    private static bool flagArgument(McpCall call, string name, out bool value) {
+        if (JSONValue* v = name in call.arguments) {
+            if (v.type != JSONType.true_ && v.type != JSONType.false_) {
+                call.fail(name ~ " must be true or false");
+                return false;
+            }
+            value = v.type == JSONType.true_;
+        }
+        return true;
+    }
+
     private void runBuild(McpCall call) {
         string project;
         bool rebuild;
         BuildOptions options;
-        if (!projectArgument(call, project) || !optionArguments(call, options))
+        if (!projectArgument(call, project) || !optionArguments(call, options) || !flagArgument(call, "rebuild", rebuild))
             return;
-        if (JSONValue* r = "rebuild" in call.arguments) {
-            if (r.type != JSONType.true_ && r.type != JSONType.false_) {
-                call.fail("rebuild must be true or false");
-                return;
-            }
-            rebuild = r.type == JSONType.true_;
-        }
         _host.mcpBuild(call, project, rebuild, options);
     }
 }
