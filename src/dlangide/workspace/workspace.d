@@ -22,6 +22,8 @@ enum BuildOperation {
     Rebuild,
     Run,
     Upgrade,
+    /// selects versions for the dependencies that have none in `dub.selections.json` (#844)
+    ResolveDependencies,
     /// `dub test`; it isn't a build of the project: the Errors tab and get_errors don't change
     Test
 }

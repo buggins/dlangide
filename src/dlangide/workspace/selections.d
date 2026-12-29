@@ -276,6 +276,8 @@ class SelectionsUpdate {
     private bool _written;
     private bool _undoFailed;
     private SelectionChange[] _changes;
+    private string[] _alsoChanged;
+    private string[] _removed;
 
     this(string projectDir) {
         import std.path : buildNormalizedPath;
@@ -290,6 +292,16 @@ class SelectionsUpdate {
     /// the old file couldn't be put back after something failed: it has the changes, or is incomplete
     @property bool undoFailed() const {
         return _undoFailed;
+    }
+
+    /// after a successful `finish()`: other packages for which DUB selected another version, e.g. because it didn't find the old one
+    @property const(string)[] alsoChanged() const {
+        return _alsoChanged;
+    }
+
+    /// ditto: the packages that have no entry any more, also after a reset: DUB selects none for an optional package
+    @property const(string)[] removed() const {
+        return _removed;
     }
 
     /// writes the changes to the file. If it can't be read or written, returns false and leaves it as it was (`undoFailed`)
@@ -325,9 +337,18 @@ class SelectionsUpdate {
     */
     bool finish(int exitCode, out string[] refused) {
         import std.file : readText;
+        import std.algorithm : canFind;
         assert(_written);
+        _alsoChanged = _removed = null;
         try {
             auto text = SelectionsText(readText(_filename));
+            foreach (old; SelectionsText(cast(string)_oldData.idup).entries) {
+                DependencySelection now = text.entry(old.name);
+                if (!now.name)
+                    _removed ~= old.name;
+                else if (!_changes.canFind!(c => c.selection.name == old.name) && !isSame(old, now))
+                    _alsoChanged ~= old.name;
+            }
             foreach (change; _changes)
                 if (!change.reset && !isSame(change.selection, text.entry(change.selection.name)))
                     refused ~= change.selection.name;
@@ -461,6 +482,7 @@ struct VersionRequirement {
     those loaded with `project.loadSelections()`. A dependency given as a path or repository asks for no version.
 */
 VersionRequirement[][string] versionRequirements(Project project) {
+    import std.algorithm : findSplitBefore;
     import std.string : indexOf;
     import std.utf : toUTF8;
     VersionRequirement[][string] res;
@@ -478,7 +500,7 @@ VersionRequirement[][string] versionRequirements(Project project) {
             immutable ptrdiff_t colon = key.indexOf(':');
             string base = colon < 0 ? key : key[0 .. colon];
             Project package_;
-            if (!base.length || base == nameOf(main)) { // a subpackage of the same package
+            if (!base.length || base == nameOf(main).findSplitBefore(":")[0]) { // a subpackage of the same package
                 package_ = main;
             } else {
                 string range = value.isString ? value.str : value.isObject ? value.getString("version") : null;
@@ -503,7 +525,7 @@ VersionRequirement[][string] versionRequirements(Project project) {
         if (nameOf(p) in visited)
             return;
         visited[nameOf(p)] = true;
-        Setting settings = p.content.setting;
+        Setting settings = p.currentSetting;
         if (!settings.isObject)
             return;
         addDependencies(settings, p, main, configurations);
@@ -562,6 +584,13 @@ bool isInVersionRange(string ver, string range) {
             return false;
     }
     return true;
+}
+
+/// a version that can be selected: a release, or a branch like `~master`
+bool isSelectableVersion(string ver) {
+    import std.algorithm : any, startsWith;
+    import std.ascii : isWhite;
+    return isReleaseVersion(ver) || (ver.length > 1 && ver.startsWith("~") && ver[1] != '>' && !ver.any!isWhite);
 }
 
 /// `1.2.3`, also with a pre-release and build metadata
@@ -700,6 +729,17 @@ unittest {
     string absolute = toForwardSlashSeparator(buildNormalizedPath(absolutePath(dir), "b"));
     string resolved = `{"versions": {"a": "2.0.0", "b": {"path": "` ~ absolute ~ `"}, "c": "1.0.1"}}`;
     assert(update(0, resolved) && readText(file) == resolved && !refused.length);
+    // a package that wasn't changed: its version doesn't exist any more
+    write(file, `{"versions": {"a": "1.0.0", "x": "1.0.0", "y": "1.0.0"}}`);
+    auto other = new SelectionsUpdate(buildPath(dir, "app"));
+    assert(other.write([SelectionChange(S.ofVersion("a", "2.0.0"))]));
+    write(file, `{"versions": {"a": "2.0.0", "x": "0.9.0", "y": "1.0.0", "z": "1.0.0"}}`);
+    assert(other.finish(0, refused) && other.alsoChanged == ["x"] && !other.removed.length);
+    // DUB selects no version for an optional package: one that was reset, and one whose version doesn't exist any more
+    write(file, `{"versions": {"a": "1.0.0", "x": "1.0.0", "y": "1.0.0"}}`);
+    assert(other.write([SelectionChange(S("a"), true)]));
+    write(file, `{"versions": {"y": "1.0.0"}}`);
+    assert(other.finish(0, refused) && other.removed == ["a", "x"] && !other.alsoChanged.length);
     // a file that isn't DUB's stays; a new file is removed
     write(file, "x");
     assert(!new SelectionsUpdate(buildPath(dir, "app")).write(changes) && readText(file) == "x");
@@ -786,6 +826,10 @@ unittest {
     check(">=1.0.0", ["1.0.0", "3.0.0"], ["0.9.0"]);
     check("*", ["1.0.0", "~master"], []);
     check("~master", ["~master"], ["1.0.0", "~develop"]);
+    foreach (v; ["1.2.3", "1.2.3-beta.1+x", "~master"])
+        assert(isSelectableVersion(v), v);
+    foreach (v; ["", "1.2", "~", "~>1.2.3", "~a b", "1.2.3 ", "*", "../x"])
+        assert(!isSelectableVersion(v), v);
     // not understood: no warning
     check("~>x", ["1.0.0"], []);
     check("=1.0.0", ["2.0.0"], []);
@@ -810,7 +854,7 @@ unittest {
     string app = project("app", `{"name": "app", "dependencies": {"lib:part": "~>1.0.0", ":own": "*", "local": {"path": "../local"},
         "opt": {"version": "^2.0.0", "optional": true}},
         "configurations": [{"name": "x", "dependencies": {"extra": ">=1.0.0"}}],
-        "subPackages": [{"name": "own", "dependencies": {"extra": "~>1.1"}},
+        "subPackages": [{"name": "own", "dependencies": {"extra": "~>1.1", "app": "*"}},
             {"name": "unused", "dependencies": {"nothing": "1.0.0"}}]}`);
     project("lib", `{"name": "lib", "dependencies": {"main": "1.0.0"}, "subPackages": [
         {"name": "part", "dependencies": {"lib:base": "*", "extra": "~>1.2.0"}},
@@ -833,4 +877,20 @@ unittest {
     // not used: the main package of lib, the subpackage `unused`, the configuration of a dependency; a path has no version
     foreach (name; ["main", "nothing", "other", "local", "app", ""])
         assert(name !in res, name);
+    // a subpackage: its main package isn't a dependency
+    import dlangide.workspace.dependencylist : DependencyList;
+    Project own;
+    foreach (sub; p.subPackages)
+        if (sub.packageName == "app:own")
+            own = sub;
+    assert(own && "app" !in versionRequirements(own));
+    foreach (ref d; DependencyList.of(own).items)
+        assert(d.name != "app");
+    // the project file was changed since; while it isn't complete, the old text counts
+    project("app", `{"name": "app", "dependencies": {"lib": "~>2.0.0"}}`);
+    assert(versionRequirements(p)["lib"] == [R("app", "~>2.0.0")] && p.currentDependencyNames == ["lib"]);
+    write(buildPath(dir, "app", "dub.selections.json"), `{"fileVersion": 1}`); // no "versions"
+    assert(!p.loadSelections() && !p.dependencies.length);
+    project("app", `{"name": "app", "depen`);
+    assert(versionRequirements(p)["lib"] == [R("app", "~>1.0.0")]);
 }
