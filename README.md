@@ -238,8 +238,10 @@ Command line
 A folder is opened with its workspace, or with its `dub.json` or `dub.sdl` and a new workspace next to it. A workspace file
 (`.dlangidews`) that doesn't exist is created, with the DUB project in its folder if there is one.
 
-Several IDEs can run at the same time, with different projects. Each saves only the settings that were changed in it, and doesn't
-use changes made in another one before its next start. If you log to a file, give each its own `--log-file`. For an agent that must
+Several IDEs can run at the same time, also with the same workspace. Each saves only the settings that were changed in it, and
+doesn't use changes made in another one before its next start. If the same setting was changed in several IDEs, the last one saved
+is kept; for the settings of a workspace, such as open files and breakpoints, yours goes before the one of an IDE that an AI agent
+has started. If you log to a file, give each its own `--log-file`. For an agent that must
 not change your settings, use `--settings-dir`.
 
 
