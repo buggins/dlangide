@@ -488,8 +488,13 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             else if (project.runInExternalConsole)
                 tty = null; // a console program started by the IDE gets its own console window
         } else {
-            if (project.runInExternalConsole)
-                externalConsoleExecutable = _settings.terminalExecutable;
+            if (project.runInExternalConsole) {
+                externalConsoleExecutable = toolPath(_settings.terminalExecutable);
+                if (externalConsoleExecutable)
+                    tty = null; // it's used if there is one (#861)
+                else
+                    _logPanel.logLine(trMsg("MSG_TERMINAL_NOT_FOUND", "tool", _settings.terminalExecutable));
+            }
         }
         if (!program.isDebugger)
             _logPanel.logLine(UIString.fromId("MSG_STARTING"c).value ~ " "d ~ toUTF32(executableFileName));

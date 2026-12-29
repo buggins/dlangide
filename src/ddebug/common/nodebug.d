@@ -2,7 +2,10 @@ module ddebug.common.nodebug;
 
 import ddebug.common.execution;
 
+import ddebug.common.externalterminal : startScript, TerminalScript;
+
 import core.thread;
+import core.time : MonoTime, seconds;
 import std.process;
 import dlangui.core.logger;
 
@@ -140,6 +143,43 @@ class ProgramExecutionNoDebug : Thread, ProgramExecution {
         }
     }
 
+    /// in an external console: files for the script that starts the program
+    private TerminalScript _script;
+    private MonoTime _terminalEnded;
+
+    /// The terminal program has ended; its exit code isn't the program's. Returns true while the program still runs, else sets the
+    /// result
+    private bool isScriptActive() {
+        import std.conv : to;
+        import std.path : baseName;
+        if (_terminalEnded == MonoTime.init)
+            _terminalEnded = MonoTime.currTime;
+        // before the others are read: the script writes them before it ends
+        immutable bool started = _script.read("pid") !is null;
+        immutable bool running = _script.running;
+        if (string code = _script.read("code")) {
+            try {
+                _exitCode = code.to!int;
+            } catch (Exception e) { // half written: next time
+                return true;
+            }
+            return false;
+        }
+        if (running)
+            return true;
+        if (started) {
+            // the window was closed
+            _status = ExecutionStatus.Killed;
+            return false;
+        }
+        // a server can need a moment to run it
+        if (_exitCode == 0 && MonoTime.currTime - _terminalEnded < 5.seconds)
+            return true;
+        _errorMessage = _terminalExecutable.baseName ~ " -e";
+        _status = ExecutionStatus.Error;
+        return false;
+    }
+
     private void killProcess() {
         version (Windows) {
             if (_hProcess) {
@@ -179,44 +219,21 @@ class ProgramExecutionNoDebug : Thread, ProgramExecution {
         params ~= _executableFile;
         params ~= _executableArgs;
 
+        scope(exit) {
+            if (_script)
+                _script.close();
+        }
         // external console support
         if (!_terminalExecutable.empty) {
-            import ddebug.common.programenv : withEnvironment;
-            // not the terminal: it needs the IDE's, and some have a server that starts the program
-            string cmdline = escapeShellCommand(withEnvironment(_executableEnvironment, params));
-            string shellScript = `
-rm $0
-` ~ cmdline ~ `
-exit_code=$?
-echo "
------------------------
-(program returned exit code: $exit_code)"
-echo "Press return to continue..."
-dummy_var=""
-read dummy_var
-exit $exit_code
-`;
-            static import std.file;
-            static import std.path;
-            string scriptFile = std.path.buildPath(_executableWorkingDir, "dlangide_run_script.sh");
             try {
-                std.file.write(scriptFile, "");
-                version (Posix) {
-                    import std.conv : octal;
-                    // before the text is written: the environment can have passwords
-                    try {
-                        std.file.setAttributes(scriptFile, octal!700);
-                    } catch (Exception e) { // some mounted folders don't have permissions; it may be executable there anyway
-                        Log.w("ProgramExecutionNoDebug: cannot change the permissions of ", scriptFile, ": ", e.msg);
-                    }
-                }
-                std.file.write(scriptFile, shellScript);
+                // the program's variables aren't for the terminal: it needs the IDE's, and some have a server that starts the program
+                _script = new TerminalScript(startScript(_executableEnvironment, params, _executableWorkingDir));
+                params = [_terminalExecutable, "-e", _script.file];
             } catch (Exception e) {
-                Log.e("ProgramExecutionNoDebug: cannot write ", scriptFile, ": ", e.msg);
+                Log.e("ProgramExecutionNoDebug: cannot write the start script: ", e.msg);
                 _errorMessage = e.msg;
                 _status = ExecutionStatus.Error;
             }
-            params = [_terminalExecutable, "-e", "./dlangide_run_script.sh"];
         }
 
         File newstdin;
@@ -289,12 +306,15 @@ exit $exit_code
             // thread loop: poll process status
             while (!_stopRequested) {
                 Thread.sleep(dur!"msecs"(50));
-                if (!isProcessActive()) {
-                    _status = ExecutionStatus.Finished;
+                if (!isProcessActive() && !(_script && isScriptActive())) {
+                    if (_status == ExecutionStatus.Running)
+                        _status = ExecutionStatus.Finished;
                     break;
                 }
             }
             if (_stopRequested) {
+                if (_script)
+                    _script.kill(); // the terminal can be the window of a server
                 killProcess();
                 _status = ExecutionStatus.Killed;
             }
