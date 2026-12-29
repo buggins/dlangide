@@ -737,7 +737,11 @@ int z;
 };
     FileOutline o = collectFileOutline("mod.d", text);
     assert(o.moduleName == "pkg.mod" && o.documentation == "The module's comment");
-    string source(const OutlineSymbol s) { return text[s.begin .. s.end]; }
+    // the text above has the line ends of this file, CRLF in a checkout on Windows
+    string source(const OutlineSymbol s) {
+        import std.array : replace;
+        return text[s.begin .. s.end].replace("\r\n", "\n");
+    }
     const c = o.symbols[0];
     assert(c.label == "C(T) : Base, I" && c.attributes == "@safe" && !c.protection, c.label ~ c.attributes);
     assert(c.documentation == "A class.\nWith more text.");
