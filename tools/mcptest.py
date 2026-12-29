@@ -324,6 +324,25 @@ def test_build_options(program):
         server.close()
 
 
+def test_additional_parameters(program):
+    """several additional DUB parameters in the project settings, one of them quoted (#877)"""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        make_project(directory)
+        with open(os.path.join(directory, "source", "used.d"), "w") as f:
+            f.write('module used;\ndebug (A) debug (B) static assert(0, "both parameters");\n')
+        with open(os.path.join(directory, "mcptest.settings"), "w") as f:
+            json.dump({"build": {"dub_additional_params": '--force --debug=A "--debug=B"', "verbose": True}}, f)
+        server = Server(program, "--mcp", directory)
+        initialize(server)
+        # DUB before --d-version, e.g. 1.29, leaves --debug out of its description, which `check` uses
+        described = b"--d-version" in subprocess.run(["dub", "build", "-h"], stdout=subprocess.PIPE).stdout
+        for tool in ["build", "run_tests"] + ["check"] * described:
+            result = server.request("tools/call", {"name": tool, "arguments": {}})["result"]
+            messages = [m["message"] for m in result["structuredContent"]["messages"]]
+            assert any("both parameters" in m for m in messages), (tool, result)
+        server.close()
+
+
 def test_run_tests(program):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         make_project(directory)
@@ -977,7 +996,8 @@ def test_same_workspace(program):
 
 def main():
     program = os.path.abspath(sys.argv[1])
-    for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_check, test_dependencies, test_symbols, test_run_tests, test_command_line, \
+    for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_additional_parameters, \
+            test_check, test_dependencies, test_symbols, test_run_tests, test_command_line, \
             test_shared_settings, test_same_workspace:
         test(program)
         print(test.__name__, "ok", flush=True)

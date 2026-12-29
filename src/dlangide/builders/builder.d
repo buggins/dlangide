@@ -89,7 +89,7 @@ class Builder : BackgroundOperationWatcher {
     protected BuildConfiguration _buildConfig;
     protected BuildOperation _buildOp;
     protected string _executable;
-    protected string _additionalParams;
+    protected string[] _additionalParams;
     protected BuildResultListener _listener;
     protected int _exitCode = int.min;
     protected string _toolchain;
@@ -102,7 +102,7 @@ class Builder : BackgroundOperationWatcher {
     this(AppFrame frame, Project project, OutputPanel log, ProjectConfiguration projectConfig, BuildConfiguration buildConfig, 
              BuildOperation buildOp, 
              string dubExecutable,
-             string dubAdditionalParams,
+             string[] dubAdditionalParams,
              string toolchain = null,
              string arch = null,
              BuildResultListener listener = null) {
@@ -269,8 +269,8 @@ class Builder : BackgroundOperationWatcher {
                         params ~= (":" ~ name).dup;
                     if (_buildOp != BuildOperation.Test) // tests have a build type of their own
                         params ~= ("--build=" ~ buildType(_buildConfig).dubName).dup;
-                    if (!_additionalParams.empty)
-                        params ~= _additionalParams.dup;
+                    foreach (param; _additionalParams)
+                        params ~= param.dup;
                 }
 
                 // `dub test` prefers a configuration "unittest" if none is given

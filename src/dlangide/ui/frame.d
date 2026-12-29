@@ -564,10 +564,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         string workingDirectory = dirName(filename);
         string[] args;
         {
-            string rdmdAdditionalParams = _settings.rdmdAdditionalParams;
-            if (!rdmdAdditionalParams.empty)
-                args ~= rdmdAdditionalParams.split();
-
+            args ~= splitCommandLine(_settings.rdmdAdditionalParams);
             auto buildConfig = currentWorkspace ? currentWorkspace.buildConfiguration : BuildConfiguration.Debug;
             args ~= buildType(buildConfig).rdmdParams;
             args ~= sourceFileName;
@@ -4108,7 +4105,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         string toolchain = projectSettings.getToolchain(_settings, choice.toolchain);
         string arch = projectSettings.getArch(_settings);
         string dubExecutable = _settings.dubExecutable;
-        string dubAdditionalParams = projectSettings.getDubAdditionalParams(_settings, choice.toolchain);
+        string[] dubAdditionalParams = projectSettings.getDubAdditionalParams(_settings, choice.toolchain);
 
         if ((buildOp == BuildOperation.Build || buildOp == BuildOperation.Rebuild || buildOp == BuildOperation.Clean || buildOp == BuildOperation.Run)
                 && executableInUse(project)) {
@@ -4134,7 +4131,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             import std.conv : to;
             import std.datetime.systime : Clock;
             immutable string params = [project.filename, choice.configuration.name,
-                choice.type.to!string, toolchain, arch, dubAdditionalParams,
+                choice.type.to!string, toolchain, arch, dubAdditionalParams.join("\n"),
                 textOfFile(project.filename)].join("\n"); // (its versions etc. also apply to its dependencies)
             // with the dependencies' versions and folders, which dub can write
             string buildSettings() { return params ~ "\n" ~ selectedVersions(project); }
