@@ -6,6 +6,8 @@ import dlangui.widgets.scroll;
 import dlangui.widgets.controls;
 import dlangide.ui.frame;
 import dlangide.ui.commands;
+import dlangide.ui.messages : trMsg;
+import dlangide.tools.installhelp;
 import dlangui.core.i18n;
 
 import std.path;
@@ -20,6 +22,7 @@ class HomeScreen : ScrollWidget {
     protected HorizontalLayout _content;
     protected VerticalLayout _startItems;
     protected VerticalLayout _recentItems;
+    private VerticalLayout _missingTools;
     this(string ID, IDEFrame frame) {
         super(ID);
         import dlangide.ui.frame;
@@ -62,11 +65,16 @@ class HomeScreen : ScrollWidget {
         }
         _column1.addChild(_recentItems);
         
+        _missingTools = new VerticalLayout();
+        _column2.addChild(_missingTools);
+        updateMissingTools();
+
         // Useful links
         _column1.addChild(new VSpacer());
         _column2.addChild((new TextWidget(null, UIString.fromId("USEFUL_LINKS"c))).styleId("HOME_SCREEN_TITLE"));
         _column2.addChild(new UrlImageTextButton(null, UIString.fromId("D_LANG"c).value, "http://dlang.org/"));
-        _column2.addChild(new UrlImageTextButton(null, UIString.fromId("DLANG_DOWNLOADS"c).value, "https://dlang.org/download.html"));
+        foreach (c; [["DMD", DMD_DOWNLOAD_URL], ["LDC", LDC_DOWNLOAD_URL], ["GDC", GDC_DOWNLOAD_URL]])
+            _column2.addChild(new UrlImageTextButton(null, trMsg("DOWNLOAD_COMPILER", "compiler", c[0]), c[1]));
         _column2.addChild(new UrlImageTextButton(null, UIString.fromId("DUB_REP"c).value, "http://code.dlang.org/"));
         _column2.addChild(new UrlImageTextButton(null, UIString.fromId("DLANG_UI"c).value, "https://github.com/buggins/dlangui"));
         _column2.addChild(new UrlImageTextButton(null, UIString.fromId("DLANG_IDE"c).value, "https://github.com/buggins/dlangide"));
@@ -80,5 +88,31 @@ class HomeScreen : ScrollWidget {
 
         _column2.addChild(new VSpacer());
         contentWidget = _content;
+    }
+
+    /// says how to install a compiler or DUB if there is none (#851)
+    void updateMissingTools() {
+        bool compiler, dub;
+        _frame.findMissingTools(compiler, dub);
+        _missingTools.removeAllChildren();
+        _missingTools.visibility = compiler || dub ? Visibility.Visible : Visibility.Gone;
+        if (!compiler && !dub)
+            return;
+        void addText(dstring text, string style = null) {
+            auto line = new TextWidget(null, text);
+            if (style)
+                line.styleId = style;
+            _missingTools.addChild(line);
+        }
+        addText(trMsg(compiler ? "NO_COMPILER" : "NO_DUB"), "HOME_SCREEN_TITLE");
+        if (string command = installCommand(!compiler)) {
+            addText(trMsg("INSTALL_WITH"));
+            addText("    "d ~ command.toUTF32);
+        } else {
+            addText(trMsg("INSTALL_FROM_LINKS"));
+        }
+        addText(trMsg("INSTALL_THEN_RESTART"));
+        addText(trMsg("INSTALL_OR_PREFERENCES"));
+        _missingTools.addChild(new VSpacer());
     }
 }
