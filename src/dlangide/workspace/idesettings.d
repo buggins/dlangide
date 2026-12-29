@@ -17,79 +17,18 @@ enum DEFAULT_CLOSED_FILES_COUNT = 10;
 /// ditto
 enum MAX_CLOSED_FILES_COUNT = 30;
 
-class IDESettings : SettingsFile {
-
-    /// the settings as they were loaded or last saved: save() writes the differences
-    private Setting _saved;
+class IDESettings : SharedSettingsFile {
 
     this(string filename) {
         super(filename);
     }
 
-    /// the last load() couldn't read the file, or there was none
-    private bool _loadFailed;
-    /// the lock of lockFile() is held
-    private bool _locked;
-    /// the lock wasn't free in time: the next saves, e.g. while the IDE is closed, don't wait again
-    private bool _lockTimedOut;
-
-    override bool load(string filename = null) {
-        immutable bool res = super.load(filename);
-        _loadFailed = !res;
-        _saved = _setting.clone();
-        return res;
+    /// in the settings folder
+    override protected string lockName() {
+        return _filename;
     }
 
-    /// Writes what was changed in this IDE; what another one has saved in the meantime stays (#850). It isn't used here before
-    /// the next start
-    override bool save(string filename = null, bool pretty = true) {
-        if (filename !is null)
-            _filename = filename;
-        auto _ = lockFile();
-        auto file = new SettingsFile(_filename);
-        if (file.loaded && _saved)
-            mergeChanges(_saved, _setting, file.setting);
-        else // there is no file, or it can't be read: then save() keeps a copy of it
-            file.replaceSetting(_setting.clone());
-        if (!file.save(null, pretty))
-            return false;
-        _saved = _setting.clone();
-        updateModificationTime();
-        afterSave();
-        return true;
-    }
-
-    /// keeps other IDEs from saving until the result is destroyed, see lockSettingsFile(); waits for them only once
-    private auto lockFile() {
-        import std.stdio : File;
-
-        static struct Lock {
-            private File _file;
-            private IDESettings _owner;
-            @disable this(this);
-            ~this() {
-                if (_owner)
-                    _owner._locked = false;
-            }
-        }
-        if (_locked) // on Posix, closing a second File would unlock the first one
-            return Lock();
-        bool free;
-        File file = lockSettingsFile(_filename, !_lockTimedOut, free);
-        _lockTimedOut = !free;
-        _locked = true;
-        return Lock(file, this);
-    }
-
-    override void updateDefaults() {
-        setDefaults();
-        // not changes of the user: if the file is there later, save() must not replace its settings with them
-        if (_loadFailed)
-            _saved = _setting.clone();
-        _loadFailed = false;
-    }
-
-    private void setDefaults() {
+    override protected void setDefaults() {
         Setting ed = editorSettings();
         ed.setBooleanDef("useSpacesForTabs", true);
         ed.setIntegerDef("tabSize", 4);
@@ -444,8 +383,7 @@ class IDESettings : SettingsFile {
             if (!missing.get(fn, false) && !list.canFind(fn))
                 list ~= fn;
         _setting.objectByPath("history", true)["recentWorkspaces"] = list;
-        // written also if it is the list that this IDE knew: another one may have changed the order
-        _saved.objectByPath("history", true).remove("recentWorkspaces");
+        forgetSaved("history", "recentWorkspaces"); // written also if this IDE knew the same list: the file's order may differ
         save();
     }
 
@@ -514,7 +452,6 @@ unittest {
     second.updateRecentWorkspace(ws[1]);
     first.autoOpenLastProject = true;
     first.updateRecentWorkspace(ws[0]);
-    assert(!first._locked);
     second.save();
     IDESettings read = new IDESettings(fn);
     assert(read.uiLanguage == "ru" && read.autoOpenLastProject && read.recentWorkspaces == [ws[0], ws[1]]);

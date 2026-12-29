@@ -4,11 +4,12 @@ import dlangui.core.settings;
 import dlangui.core.i18n;
 import ddebug.common.debugger;
 import dlangide.workspace.project;
+import dlangide.workspace.settingsmerge;
 
 import std.algorithm : equal;
 
 /// local settings for workspace (not supposed to put under source control)
-class WorkspaceSettings : SettingsFile {
+class WorkspaceSettings : SharedSettingsFile {
 
     this(string filename) {
         super(filename);
@@ -247,7 +248,7 @@ class WorkspaceSettings : SettingsFile {
         _buildConfiguration = buildType(_buildConfiguration).config;
     }
 
-    override void updateDefaults() {
+    override protected void setDefaults() {
     }
 
 }

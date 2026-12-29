@@ -40,6 +40,7 @@ import dlangide.ui.stepstatus : ShortcutStepStatus;
 import dlangide.ui.debuggerui;
 
 import dlangide.workspace.workspace;
+import dlangide.workspace.settingsmerge : lockOpenWorkspace;
 import dlangide.workspace.project;
 import dlangide.builders.builder;
 import dlangide.tools.editortool;
@@ -3621,12 +3622,44 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     //    return true;
     //}
 
+    /// the IDE was started by an AI agent (`--mcp`); set before a workspace is opened
+    bool startedByAgent;
+
+    /// see lockOpenWorkspace()
+    private imported!"std.stdio".File _workspaceLock;
+
+    /// tells the user if `ws` is open in another of the user's IDEs (#850); null: none is opened. An agent's IDE neither tells nor
+    /// counts, and yields to the user's one in the settings that both have changed
+    private void checkOpenedTwice(Workspace ws) {
+        _workspaceLock.close(); // first: closing it would release a new one for the same workspace, too
+        if (!ws || !ws.filename.length)
+            return;
+        ws.settings.yields = startedByAgent;
+        if (startedByAgent)
+            return;
+        bool first;
+        _workspaceLock = lockOpenWorkspace(ws.filename.toAbsolutePath, first);
+        Log.i("Workspace opened, first: ", first);
+        if (first)
+            return;
+        dstring message = trMsg("MSG_WORKSPACE_OPEN_TWICE", "file", ws.filename);
+        _logPanel.logLine(message);
+        // later: the main window isn't shown yet if the workspace is from the command line
+        window.executeInUiThread(delegate() {
+            window.showMessageBox(UIString.fromId("MSG_OPEN_PROJECT"c), UIString.fromRaw(message));
+        });
+    }
+
     void setWorkspace(Workspace ws) {
         Workspace old = currentWorkspace;
         closeAllDocuments();
         // saved again: closing the editors put back the breakpoints and bookmarks of discarded changes (#708)
-        if (old && old !is ws)
+        if (old && old !is ws) {
             old.save();
+            if (ws && ws.filename == old.filename)
+                ws.settings.load(); // what was just saved isn't another IDE's change
+        }
+        checkOpenedTwice(ws);
         cancelRestart(); // its project is the old workspace's (#728)
         cancelAutoBuild(); // (#784)
         currentWorkspace = ws;
@@ -4724,6 +4757,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         window.saveWindowState(_settings.uiState);
         _settings.save();
         Log.i("onWindowClose()");
+        _workspaceLock.close();
         if (_mcpSession)
             _mcpSession.stop();
         if (_mcpBuilder && _mcpBuilds[0].test)
