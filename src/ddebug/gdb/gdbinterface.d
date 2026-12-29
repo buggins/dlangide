@@ -9,6 +9,7 @@ import ddebug.gdb.gdbmiparser;
 import std.utf;
 import std.conv : to;
 import std.array : empty;
+import ddebug.common.programenv : commandForLog, gdbEnvironmentCommands;
 import std.algorithm : startsWith, endsWith, equal;
 import core.thread;
 
@@ -17,6 +18,11 @@ abstract class ConsoleDebuggerInterface : DebuggerBase, TextWriter {
 
     protected ExternalProcessState runDebuggerProcess(string executable, string[]args, string dir) {
         _debuggerProcess = new ExternalProcess();
+        // mago-mi and lldb-mi have no command for the variables: the program gets theirs. GDB: submitInitRequests()
+        if (_executableEnvironment.own && (isMagoDebugger || isLldbDebugger)) {
+            _debuggerProcess.ownEnvironment = true;
+            _debuggerProcess.environment = _executableEnvironment.variables;
+        }
         // posted from the reader thread after its last output, so it is handled after that output
         _debuggerProcess.onStdoutFinished = delegate() {
             postRequest(&onDebuggerOutputFinished);
@@ -120,7 +126,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         if (!id)
             id = reserveCommandId();
         string cmd = to!string(id) ~ text;
-        Log.d("GDB command[", id, "]> ", text);
+        Log.d("GDB command[", id, "]> ", commandForLog(text));
         sendLine(cmd);
         return id;
     }
@@ -1090,6 +1096,11 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 buf ~= quotePathIfNeeded(_executableArgs[i]);
             }
             submitRequest(new GDBInitRequest(("-exec-arguments " ~ buf).dup, true));
+        }
+        if (!isMagoDebugger && !isLldbDebugger) {
+            string[] notExact; // the IDE has told the user
+            foreach (command; gdbEnvironmentCommands(_executableEnvironment, environment.toAA, notExact))
+                submitRequest(new GDBInitRequest(command, false));
         }
         submitRequest(new GDBInitRequest("-file-exec-and-symbols " ~ quotePathIfNeeded(_executableFile), true));
 
@@ -2173,7 +2184,7 @@ struct GDBRequestList {
     /// sends the request; false if it was skipped (`GDBRequest.beforeSend`) or not sent (the debugger is gone)
     private bool executeRequest(GDBRequest request) {
         if (!request.beforeSend()) {
-            Log.v("request skipped: ", request.command);
+            Log.v("request skipped: ", commandForLog(request.command));
             return false;
         }
         request.id = _target.sendCommand(request.command, request.id);
@@ -2196,7 +2207,7 @@ struct GDBRequestList {
         if (!request.id)
             request.id = _target.reserveCommandId();
         if (Log.traceEnabled)
-            Log.v("submitting request " ~ to!string(request.id) ~ " " ~ request.command);
+            Log.v("submitting request " ~ to!string(request.id) ~ " " ~ commandForLog(request.command));
         if (_ready || _synchronousMode || forceNoWaitDebuggerReady) {
             if (!forceNoWaitDebuggerReady)
                 _ready = _synchronousMode;

@@ -497,8 +497,21 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             _logPanel.logLine(UIString.fromId("MSG_STARTING_DEBUGGER"c).value ~ " "d ~ toUTF32(executableFileName));
         const auto status =  program.isDebugger ?  UIString.fromId("DEBUGGING"c).value : UIString.fromId("RUNNING"c).value;
         _statusLine.setBackgroundOperationStatus("debug-start", status);
-        string[string] env;
-        program.setExecutableParams(executableFileName, args, workingDirectory, env);
+        import ddebug.common.programenv : gdbEnvironmentCommands, programEnvironment;
+        import std.process : environment;
+        auto variables = project.settings.environmentVariables;
+        foreach (ref variable; variables)
+            if (!variable.valid)
+                _logPanel.logLine(trMsg("MSG_INVALID_ENVIRONMENT_VARIABLE", "name", variable.name));
+        auto programVariables = programEnvironment(variables, project.settings.inheritEnvironment, environment.toAA);
+        import std.algorithm.searching : canFind;
+        if (program.isDebugger && !program.isMagoDebugger && !_settings.debuggerExecutable.canFind("lldb-mi")) {
+            string[] notExact;
+            gdbEnvironmentCommands(programVariables, environment.toAA, notExact);
+            foreach (name; notExact)
+                _logPanel.logLine(trMsg("MSG_GDB_ENVIRONMENT", "name", name));
+        }
+        program.setExecutableParams(executableFileName, args, workingDirectory, programVariables);
         if (!tty.empty) {
             Log.d("Terminal window device name: ", tty);
             program.setTerminalTty(tty);
@@ -539,7 +552,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         }
         _logPanel.logLine(trMsg("MSG_STARTING_RDMD", "file", sourceFileName));
         _statusLine.setBackgroundOperationStatus("run-rdmd", UIString.fromId("RUNNING"c).value);
-        program.setExecutableParams(rdmdExecutable, args, workingDirectory, null);
+        program.setExecutableParams(rdmdExecutable, args, workingDirectory, ProgramEnvironment());
         // run in the internal terminal (Output panel) like Run project; external terminal only if there is none
         string tty = _logPanel.terminalDeviceName;
         _logPanel.resetTerminalMode();

@@ -12,6 +12,8 @@ enum ExecutionStatus {
     Error     // error while trying to start program
 }
 
+public import ddebug.common.programenv : ProgramEnvironment;
+
 interface ProgramExecutionStatusListener {
     /// called when program execution is stopped
     void onProgramExecutionStatus(ProgramExecution process, ExecutionStatus status, int exitCode);
@@ -20,7 +22,7 @@ interface ProgramExecutionStatusListener {
 // Interface to run program and control program execution
 interface ProgramExecution {
     /// set executable parameters before execution
-    void setExecutableParams(string executableFile, string[] args, string workingDir, string[string] envVars);
+    void setExecutableParams(string executableFile, string[] args, string workingDir, ProgramEnvironment environment);
     /// set external terminal parameters before execution
     void setTerminalExecutable(string terminalExecutable);
     /// set external terminal tty before execution
@@ -40,19 +42,19 @@ interface ProgramExecution {
     void stop();
 }
 
-/// provides _executableFile, _executableArgs, _executableWorkingDir, _executableEnvVars parameters and setter function setExecutableParams
+/// provides _executableFile, _executableArgs, _executableWorkingDir, _executableEnvironment parameters and setter function setExecutableParams
 mixin template ExecutableParams() {
     protected string _executableFile;
     protected string[] _executableArgs;
     protected string _executableWorkingDir;
-    protected string[string] _executableEnvVars;
+    protected ProgramEnvironment _executableEnvironment;
 
     /// set executable parameters before execution
-    void setExecutableParams(string executableFile, string[] args, string workingDir, string[string] envVars) {
+    void setExecutableParams(string executableFile, string[] args, string workingDir, ProgramEnvironment environment) {
         _executableFile = executableFile;
         _executableArgs = args;
         _executableWorkingDir = workingDir;
-        _executableEnvVars = envVars;
+        _executableEnvironment = environment;
     }
 }
 

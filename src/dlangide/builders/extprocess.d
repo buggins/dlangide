@@ -284,7 +284,6 @@ class ExternalProcess {
     protected char[][] _args;
     protected char[] _workDir;
     protected char[] _program;
-    protected string[string] _env;
     protected TextWriter _stdout;
     protected TextWriter _stderr;
     protected BackgroundReader _stdoutReader;
@@ -301,6 +300,9 @@ class ExternalProcess {
     /// The processes it has started end with it, also after `kill()`; set before `run()`. Use `hasFinished()` then, not `poll()`,
     /// which waits for those that couldn't be ended
     bool killsChildren;
+    /// it gets only the variables in `environment`; set before `run()`
+    bool ownEnvironment;
+    string[string] environment;
     /// when its end was noticed
     private MonoTime _exitTime;
     /// returns process result for stopped process
@@ -347,7 +349,9 @@ class ExternalProcess {
                 if (killsChildren)
                     config.preExecFunction = () @trusted => setpgid(0, 0) == 0; // no memory is passed
             }
-            _pipes = pipeProcess(params, redirect, _env, config, _workDir);
+            if (ownEnvironment)
+                config.flags |= Config.Flags.newEnv;
+            _pipes = pipeProcess(params, redirect, environment, config, _workDir);
             _state = ExternalProcessState.Running;
             version (Windows) {
                 import core.sys.windows.winbase : AssignProcessToJobObject, CreateJobObjectW;

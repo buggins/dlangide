@@ -5,6 +5,7 @@ import dlangui.core.i18n;
 import dlangui.graphics.fonts;
 import dlangui.widgets.lists;
 import dlangui.dialogs.settingsdialog;
+import dlangide.ui.environmentitem : EnvironmentItem;
 import dlangide.ui.shortcutmodel : ShortcutModel;
 import dlangide.ui.shortcutspage : ShortcutsPage;
 
@@ -225,6 +226,8 @@ SettingsPage createProjectSettingsPages() {
     dbg.addStringEdit("debug/run_args", UIString.fromId("OPTION_COMMAND_LINE"c), "");
     dbg.addDirNameEdit("debug/working_dir", UIString.fromId("OPTION_WORKING_DIR"c), "");
     dbg.addCheckbox("debug/external_console", UIString.fromId("OPTION_RUN_IN_EXTERNAL_CONSOLE"c), false);
+    dbg.addCheckbox("debug/inherit_environment", UIString.fromId("OPTION_INHERIT_ENVIRONMENT"c), false);
+    dbg.addItem(new EnvironmentItem("debug/environment", UIString.fromId("OPTION_ENVIRONMENT"c)));
 
     return res;
 }

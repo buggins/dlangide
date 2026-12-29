@@ -3,6 +3,7 @@ module dlangide.workspace.projectsettings;
 import dlangui.core.settings;
 import dlangui.core.i18n;
 
+import ddebug.common.programenv : EnvironmentVariable;
 import dlangide.workspace.idesettings;
 import dlangide.workspace.settingsmerge;
 
@@ -41,6 +42,7 @@ class ProjectSettings : SharedSettingsFile {
         build.setBooleanDef("verbose", false);
         build.setStringDef("dub_additional_params", "");
         Setting dbg = debugSettings();
+        dbg.setBooleanDef("inherit_environment", true);
         dbg.setBooleanDef("external_console", false); // the Output panel terminal
     }
 
@@ -126,6 +128,57 @@ class ProjectSettings : SharedSettingsFile {
     @property string workingDir() {
         return debugSettings.getString("working_dir", "");
     }
+
+    /// Project Settings -> Run/Debug: the program gets the IDE's environment variables too (#852)
+    @property bool inheritEnvironment() {
+        return debugSettings.getBoolean("inherit_environment", true);
+    }
+
+    /// environment variables for running and debugging, in the order of the table
+    @property EnvironmentVariable[] environmentVariables() {
+        return readEnvironment(debugSettings.settingByPath("environment", SettingType.ARRAY, false));
+    }
+}
+
+/// `setting`: an array of objects with name and value, or null
+EnvironmentVariable[] readEnvironment(Setting setting) {
+    EnvironmentVariable[] res;
+    if (setting && setting.isArray)
+        foreach (item; setting.array)
+            if (item.isObject)
+                res ~= EnvironmentVariable(item.getString("name", "").strip, item.getString("value", ""));
+    return res;
+}
+
+/// rows without a name and a value aren't saved
+void writeEnvironment(Setting setting, const EnvironmentVariable[] variables) {
+    Setting[] list;
+    foreach (ref variable; variables) {
+        if (!variable.name.length && !variable.value.length)
+            continue;
+        auto item = new Setting();
+        item.setString("name", variable.name);
+        item.setString("value", variable.value);
+        list ~= item;
+    }
+    setting.clear(SettingType.ARRAY);
+    setting.array = list;
+}
+
+unittest {
+    auto settings = new ProjectSettings(null);
+    scope(exit) destroy(settings);
+    settings.updateDefaults();
+    assert(settings.inheritEnvironment && !settings.environmentVariables.length);
+    auto copy = settings.copySettings();
+    auto rows = [EnvironmentVariable("B", " x=\"1\""), EnvironmentVariable("A", "")];
+    writeEnvironment(copy.settingByPath("debug/environment", SettingType.ARRAY), [EnvironmentVariable(" B ", rows[0].value), rows[1], EnvironmentVariable()]);
+    settings.applySettings(copy);
+    assert(settings.environmentVariables == rows);
+    copy = settings.copySettings();
+    writeEnvironment(copy.settingByPath("debug/environment", SettingType.ARRAY), null);
+    settings.applySettings(copy);
+    assert(!settings.environmentVariables.length);
 }
 
 /// join parameter lists separating with space
