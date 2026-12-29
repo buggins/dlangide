@@ -9,6 +9,7 @@ import ddebug.gdb.gdbmiparser;
 import std.utf;
 import std.conv : to;
 import std.array : empty;
+import ddebug.common.externalterminal : HOLD_SCRIPT, TerminalScript;
 import ddebug.common.programenv : commandForLog, gdbEnvironmentCommands;
 import std.algorithm : startsWith, endsWith, equal;
 import core.thread;
@@ -138,88 +139,83 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         if (!_terminalTty.empty)
             return _terminalTty;
         Log.d("Starting terminal ", _terminalExecutable);
-        import std.random;
-        import std.file;
-        import std.path;
-        import std.string;
-        import core.thread;
-        uint n = uniform(0, 0x10000000, rndGen());
         externalTerminalTty = null;
-        string termfile = buildPath(tempDir, format("dlangide-term-name-%07x.tmp", n));
-        Log.d("temp file for tty name: ", termfile);
         try {
-            string[] args = [
-                _terminalExecutable,
-                "-title",
-                "DLangIDE External Console",
-                "-e",
-                "echo 'DlangIDE External Console' && tty > " ~ termfile ~ " && sleep 1000000"
-            ];
-            Log.d("Terminal command line: ", args);
-            terminalPid = spawnProcess(args);
-            for (int i = 0; i < 80; i++) {
+            _terminalScript = new TerminalScript(HOLD_SCRIPT);
+            terminalPid = spawnProcess([_terminalExecutable, "-e", _terminalScript.file]);
+            for (int i = 0; i < 80 && !_stopRequested; i++) {
                 Thread.sleep(dur!"msecs"(100));
-                if (!isTerminalActive) {
-                    Log.e("Failed to get terminal TTY");
-                    return null;
-                }
-                if (exists(termfile)) {
-                    Thread.sleep(dur!"msecs"(20));
+                if (string tty = _terminalScript.read("tty")) {
+                    if (tty.startsWith("/")) // else "not a tty"
+                        externalTerminalTty = tty;
                     break;
                 }
-            }
-            // read TTY from file
-            if (exists(termfile)) {
-                externalTerminalTty = readText(termfile);
-                if (externalTerminalTty.endsWith("\n"))
-                    externalTerminalTty = externalTerminalTty[0 .. $-1];
-                // delete file
-                remove(termfile);
-                Log.d("Terminal tty: ", externalTerminalTty);
+                // some terminal programs end at once and leave the window to a server
+                if (terminalPid is null)
+                    continue;
+                auto res = tryWait(terminalPid);
+                if (res.terminated) {
+                    terminalPid = Pid.init; // there is no process to kill
+                    if (res.status != 0)
+                        break;
+                }
             }
         } catch (Exception e) {
             Log.e("Failed to start terminal ", e);
-            killTerminal();
         }
         if (externalTerminalTty.length == 0) {
             Log.i("Cannot start terminal");
             killTerminal();
+            if (!_stopRequested)
+                _callback.onDebuggerMessage("Cannot open an external console with " ~ _terminalExecutable ~ " -e");
         } else {
             Log.i("Terminal: ", externalTerminalTty);
         }
         return externalTerminalTty;
     }
 
-    bool isTerminalActive() {
-        if (!_terminalTty.empty)
-            return true;
-        if (_terminalExecutable.empty)
-            return true;
-        if (terminalPid is null)
-            return false;
-        auto res = tryWait(terminalPid);
-        if (res.terminated) {
-            Log.d("isTerminalActive: Terminal is stopped");
-            wait(terminalPid);
-            terminalPid = Pid.init;
-            return false;
-        } else {
-            return true;
+    /// in an external console: files for the script that keeps it open
+    private TerminalScript _terminalScript;
+
+    /// the program has ended: the console stays open until the user presses Return
+    private void leaveTerminal() {
+        if (_terminalScript) {
+            _terminalScript.close();
+            _terminalScript = null;
         }
+        if (terminalPid is null)
+            return;
+        // takes the exit code when the user closes it, or the process would stay as a zombie
+        Pid pid = terminalPid;
+        terminalPid = Pid.init;
+        auto thread = new Thread(delegate() {
+            try {
+                wait(pid);
+            } catch (Exception e) { // it has ended before
+                Log.d("External console: ", e.msg);
+            }
+        });
+        thread.isDaemon = true;
+        thread.start();
     }
 
     void killTerminal() {
         if (!_terminalTty.empty)
             return;
-        if (_terminalExecutable.empty)
-            return;
+        if (_terminalScript) {
+            _terminalScript.kill();
+            _terminalScript.close();
+            _terminalScript = null;
+        }
         if (terminalPid is null)
             return;
         try {
             Log.d("Trying to kill terminal");
-            kill(terminalPid, 9);
-            Log.d("Waiting for terminal process termination");
-            wait(terminalPid);
+            if (!tryWait(terminalPid).terminated) { // the id of an ended one is -2, a group of processes for kill()
+                kill(terminalPid, 9);
+                Log.d("Waiting for terminal process termination");
+                wait(terminalPid);
+            }
             terminalPid = Pid.init;
             Log.d("Killed");
         } catch (Exception e) {
@@ -233,6 +229,8 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         string[] debuggerArgs;
         if (!_terminalExecutable.empty || !_terminalTty.empty) {
             externalTerminalTty = startTerminal();
+            if (_stopRequested)
+                return;
             if (externalTerminalTty.length == 0) {
                 //_callback.onResponse(ResponseCode.CannotRunDebugger, "Cannot start terminal");
                 _status = ExecutionStatus.Error;
@@ -293,7 +291,10 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             if (!_debuggerProcess.hasExited())
                 Log.w("Debugger process is still running after it was killed");
         }
-        killTerminal();
+        if (_exitReported)
+            leaveTerminal();
+        else
+            killTerminal();
         Log.d("Sending execution status");
         _callback.onProgramExecutionStatus(this, _status, _exitCode);
     }
@@ -914,6 +915,12 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         if (msgId == AsyncClass.other)
             Log.d("GDB WARN unknown async class type: ", msgType);
         Log.v("GDB async =[", token, "] ", msgType, " params: ", s);
+        if (msgType == "thread-group-started" && _terminalScript) {
+            MIValue params = parseMI(s);
+            string pid = params ? params.getString("pid") : null;
+            if (pid.length)
+                _terminalScript.write("program", pid); // for Ctrl+C
+        }
         if (msgType == "breakpoint-modified") { // e.g. hit: its new hit count (#78)
             MIValue params = parseMI(s);
             MIValue bkpt = params ? params["bkpt"] : null;

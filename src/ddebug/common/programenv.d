@@ -20,6 +20,10 @@ struct ProgramEnvironment {
     bool own;
     /// all its variables, if `own`
     string[string] variables;
+    /// it gets the variables of what starts it too, if `own`: `variables` has the IDE's
+    bool inherited;
+    /// those of the table, if `own`
+    string[string] changed;
 }
 
 version (Windows)
@@ -34,6 +38,7 @@ ProgramEnvironment programEnvironment(const EnvironmentVariable[] table, bool in
     if (inherit && !table.length)
         return res;
     res.own = true;
+    res.inherited = inherit;
     string[string] known; // for `${NAME}`: those of the IDE too, also if the program doesn't get them
     foreach (name, value; ide) {
         known[name] = value;
@@ -46,6 +51,7 @@ ProgramEnvironment programEnvironment(const EnvironmentVariable[] table, bool in
         string value = expandVariables(row.value, known, ignoreCase);
         setVariable(known, row.name, value, ignoreCase);
         setVariable(res.variables, row.name, value, ignoreCase);
+        setVariable(res.changed, row.name, value, ignoreCase);
     }
     if (ignoreCase && !inherit && !findVariable(res.variables, "SystemRoot", true)) {
         // most programs don't start on Windows without it
@@ -96,21 +102,6 @@ private string expandVariables(string value, string[string] known, bool ignoreCa
         }
     }
     return res;
-}
-
-/// the command line that runs `command` with the environment, for a script on POSIX
-string[] withEnvironment(ProgramEnvironment env, string[] command) {
-    import std.algorithm.searching : canFind;
-    import std.algorithm.sorting : sort;
-    if (!env.own)
-        return command;
-    string[] res = ["env", "-i"];
-    foreach (name; env.variables.keys.sort)
-        res ~= name ~ "=" ~ env.variables[name];
-    // `env` would take a path with '=' as a variable. Not always through sh: it can drop names like "a.b"
-    if (!command[0].canFind('='))
-        return res ~ command;
-    return res ~ ["/bin/sh", "-c", `exec "$0" "$@"`] ~ command;
 }
 
 /// GDB's commands for the program's environment; GDB itself keeps the IDE's (`ide`). GDB drops blanks at the start and at the end of a
@@ -204,14 +195,4 @@ unittest {
     assert(commandForLog("-gdb-set print object on") == "-gdb-set print object on");
     assert(windowsEnvironmentBlock(["b": "2", "A": "1", "C": ""]) == "A=1\0b=2\0C=\0\0"w);
     assert(windowsEnvironmentBlock(null) == "\0\0"w);
-}
-
-version (Posix) unittest {
-    import std.process : escapeShellCommand, executeShell;
-    auto env = ProgramEnvironment(true, ["A": "it's $HOME", "B.C": "2"]);
-    auto res = executeShell(escapeShellCommand(withEnvironment(env, ["/usr/bin/env"])) ~ " | sort");
-    assert(res.output == "A=it's $HOME\nB.C=2\n", res.output);
-    // a path with '='
-    assert(withEnvironment(env, ["/a=b/c", "d"])[$ - 3 .. $] == [`exec "$0" "$@"`, "/a=b/c", "d"]);
-    assert(withEnvironment(ProgramEnvironment(), ["x"]) == ["x"]);
 }

@@ -288,7 +288,7 @@ class IDESettings : SharedSettingsFile {
     }
 
     @property string terminalExecutable() {
-        return terminalSettings.getString("executable", "xterm");
+        return executableOf(terminalSettings, "xterm");
     }
 
     /// the program set in these settings; `name`, which is looked up in PATH, if the field is empty (#851)
