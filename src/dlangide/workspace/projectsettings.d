@@ -84,12 +84,15 @@ class ProjectSettings : SharedSettingsFile {
     }
 
     /// ditto, for the toolchain `cfg` instead of the project's
-    static string getToolchain(IDESettings idesettings, string cfg) {
+    string getToolchain(IDESettings idesettings, string cfg) {
         if (cfg.equal("default")) {
-            // DUB tries dmd first: use the DMD executable from Preferences if it was set (#364),
-            // otherwise DUB finds a compiler in PATH
-            string dmd = idesettings.getToolchainCompilerExecutable("dmd");
-            return dmd.empty || dmd.equal("dmd") ? null : dmd;
+            import dlangide.tools.executables : defaultCompiler;
+            import std.path : dirName;
+            string[] executables;
+            foreach (ref t; TOOLCHAINS)
+                if (t.id != "default")
+                    executables ~= idesettings.getToolchainCompilerExecutable(t.id);
+            return defaultCompiler(executables, idesettings.dubExecutable, filename.length ? filename.dirName : null);
         }
         return idesettings.getToolchainCompilerExecutable(cfg);
     }

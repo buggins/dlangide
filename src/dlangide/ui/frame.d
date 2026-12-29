@@ -34,6 +34,7 @@ import dlangide.ui.newproject;
 import dlangide.ui.dsourceedit;
 import dlangide.ui.messages;
 import dlangide.ui.homescreen;
+import dlangide.tools.executables : executableExists, toolPath;
 import dlangide.ui.settings;
 import dlangide.ui.shortcutmodel : checkShortcut, createShortcutModel, ShortcutCheck, ShortcutModel;
 import dlangide.ui.stepstatus : ShortcutStepStatus;
@@ -1635,15 +1636,6 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _dockHost.addDockedWindow(_logPanel);
 
         return _dockHost;
-    }
-
-    /// the path of a program from the preferences, a path or a name in PATH; null if it doesn't exist
-    private static string toolPath(string executable) {
-        import dlangui.core.files : findExecutablePath;
-        if (!executableExists(executable))
-            return null;
-        string path = findExecutablePath(executable);
-        return path ? path : executable;
     }
 
     /// the compilers and DUB as set in the preferences: names in the order of the output, and executables
@@ -4841,27 +4833,6 @@ private dstring toolchainLabel(string id) {
         if (t.id == id && t.label)
             return t.label;
     return id == "default" ? UIString.fromId("OPTION_DEFAULT"c).value : id.toUTF32;
-}
-
-/// true if `name`, a path or the name of a program in PATH, exists
-private bool executableExists(string name) {
-    import std.file : exists, isFile;
-    import std.path : baseName;
-    import dlangui.core.files : findExecutablePath;
-    if (!name.length)
-        return false;
-    if (name.baseName == name)
-        return findExecutablePath(name) !is null;
-    version (Windows)
-        if (exists(name ~ ".exe"))
-            return true;
-    return exists(name) && isFile(name);
-}
-
-unittest {
-    import std.file : thisExePath;
-    assert(executableExists(thisExePath) && !executableExists(thisExePath ~ "-missing"));
-    assert(!executableExists("") && !executableExists("no-such-compiler-842"));
 }
 
 /// sets the text of the submenu with the action `actionId` to its name and the current choice, e.g. "Build type: Debug"
