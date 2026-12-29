@@ -319,6 +319,10 @@ class SelectionsUpdate {
                     text.set(change.selection);
             }
             _changes = changes.dup;
+            if (!changes.length) { // only `finish()` and `restore()` are needed
+                _written = true;
+                return true;
+            }
             _written = true; // also partly: a link is written in place
             if (writeData(cast(const(ubyte)[])text.toString))
                 return true;
@@ -358,6 +362,39 @@ class SelectionsUpdate {
         }
         if (!exitCode && !refused.length)
             return true;
+        restore();
+        return false;
+    }
+
+    /// after a successful `finish()`: writes the old entry of one of the `removed` packages again. If that fails, puts the file back
+    /// as it was before `write()` (`undoFailed`) and returns false
+    bool putBack(string name) {
+        import std.algorithm : filter;
+        import std.array : array;
+        if (!edit((ref SelectionsText text) { text.set(SelectionsText(cast(string)_oldData.idup).entry(name)); }))
+            return false;
+        _removed = _removed.filter!(n => n != name).array;
+        return true;
+    }
+
+    /// ditto: removes the entries of some packages
+    bool takeOut(const(string)[] names) {
+        if (!edit((ref SelectionsText text) { foreach (name; names) text.remove(name); }))
+            return false;
+        _removed ~= names;
+        return true;
+    }
+
+    private bool edit(scope void delegate(ref SelectionsText text) change) {
+        import std.file : readText;
+        try {
+            auto text = SelectionsText(readText(_filename));
+            change(text);
+            if (writeData(cast(const(ubyte)[])text.toString))
+                return true;
+        } catch (Exception e) { // no access, or not a file of DUB
+            Log.e("Cannot change ", _filename, ": ", e.msg);
+        }
         restore();
         return false;
     }
@@ -740,6 +777,24 @@ unittest {
     assert(other.write([SelectionChange(S("a"), true)]));
     write(file, `{"versions": {"y": "1.0.0"}}`);
     assert(other.finish(0, refused) && other.removed == ["a", "x"] && !other.alsoChanged.length);
+    assert(other.putBack("x") && other.removed == ["a"]);
+    assert(SelectionsText(readText(file)).entries == [S.ofVersion("y", "1.0.0"), S.ofVersion("x", "1.0.0")]);
+    assert(other.takeOut(["x"]) && other.removed == ["a", "x"]);
+    assert(SelectionsText(readText(file)).entries == [S.ofVersion("y", "1.0.0")]);
+    // the disk is full: the old file again
+    int writes;
+    other._testWrite = delegate(const(ubyte)[] data) {
+        write(file, writes++ ? data : data[0 .. 5]);
+        return writes > 1;
+    };
+    assert(!other.putBack("x") && writes == 2 && !other.undoFailed);
+    assert(readText(file) == `{"versions": {"a": "1.0.0", "x": "1.0.0", "y": "1.0.0"}}`);
+    other._testWrite = null;
+    // no changes: the file isn't touched, but is put back if DUB fails
+    write(file, `{"versions": {"a": "1.0.0"}}`);
+    assert(other.write(null) && readText(file) == `{"versions": {"a": "1.0.0"}}`);
+    write(file, `{"versions": {}}`);
+    assert(!other.finish(1, refused) && readText(file) == `{"versions": {"a": "1.0.0"}}`);
     // a file that isn't DUB's stays; a new file is removed
     write(file, "x");
     assert(!new SelectionsUpdate(buildPath(dir, "app")).write(changes) && readText(file) == "x");

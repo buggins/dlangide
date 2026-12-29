@@ -262,15 +262,6 @@ class Builder : BackgroundOperationWatcher {
                         params ~= param.dup;
                 } else if (_buildOp == BuildOperation.Upgrade) {
                     params ~= "upgrade".dup;
-                    params ~= "--force-remove".dup;
-                    import std.path;
-                    import std.file;
-                    string projectFile = project.filename;
-                    string selectionsFile = projectFile.stripExtension ~ ".selections.json";
-                    if (selectionsFile.exists && selectionsFile.isFile) {
-                        Log.i("Removing file ", selectionsFile);
-                        remove(selectionsFile);
-                    }
                 }
 
                 if (!_buildOp.among(BuildOperation.Clean, BuildOperation.Upgrade, BuildOperation.ResolveDependencies)) {

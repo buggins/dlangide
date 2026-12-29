@@ -607,6 +607,22 @@ class Project : WorkspaceItem {
         return dependencyNames(setting) ~ configDependencyNames(setting);
     }
 
+    /// ditto, of the subpackages in the project file; `inFolders`: how many have a file of their own
+    string[] currentSubpackageDependencyNames(out size_t inFolders) {
+        string[] res;
+        Setting subpackages = currentSetting.objectByPath("subPackages");
+        if (subpackages && subpackages.isArray) {
+            foreach (i; 0 .. cast(int)subpackages.length) {
+                Setting sub = subpackages[i];
+                if (sub && sub.isObject)
+                    res ~= dependencyNames(sub) ~ configDependencyNames(sub);
+                else
+                    inFolders++;
+            }
+        }
+        return res;
+    }
+
     private static string[] configDependencyNames(Setting settings) {
         string[] res;
         Setting configs = settings.objectByPath("configurations");
