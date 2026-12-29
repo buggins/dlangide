@@ -64,6 +64,11 @@ private class ShortcutKeyField : TextWidget {
         return _recording;
     }
 
+    /// and its keys come as key events, also those that type a character (dlangui #1499)
+    override @property bool recordsShortcut() {
+        return _recording;
+    }
+
     override bool onKeyEvent(KeyEvent event) {
         if (!_recording)
             return super.onKeyEvent(event);
