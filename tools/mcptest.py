@@ -28,8 +28,12 @@ class Server:
         home = home or self.home.name
         env = dict(os.environ, HOME=home, APPDATA=home, LOCALAPPDATA=home)
         self.log = tempfile.TemporaryFile()
+        self.log_files = [os.path.join(self.home.name, "ui.log")]  # debug builds on Windows
+        self.log_files += [a[len("--log-file="):] for a in args if a.startswith("--log-file=")]
+        # GitHub's shell turns off error reports for the programs it starts: then Windows writes no crash dump (#871)
+        flags = subprocess.CREATE_DEFAULT_ERROR_MODE if os.name == "nt" and "CI" in os.environ else 0
         self.process = subprocess.Popen([program, *args] if args else program, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=self.log, env=env, cwd=self.home.name)
+                                        stderr=self.log, env=env, cwd=self.home.name, creationflags=flags)
         self.lines = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
         self.last_id = 0
@@ -73,10 +77,10 @@ class Server:
         code = self.process.wait(timeout=TIMEOUT)
         self.log.seek(0)
         log = self.log.read().decode(errors="replace")
-        ui_log = os.path.join(self.home.name, "ui.log")  # debug builds on Windows
-        if os.path.exists(ui_log):
-            with open(ui_log, errors="replace") as f:
-                log += f.read()
+        for file in self.log_files:
+            if os.path.exists(file):
+                with open(file, errors="replace") as f:
+                    log += f.read()
         return "exit code %d (0x%X)\n%s" % (code, code & 0xFFFFFFFF, log[-6000:])
 
     def modern_request(self, method, **params):
@@ -88,9 +92,9 @@ class Server:
         """the agent goes away: the IDE has to end by itself, without another word"""
         self.process.stdin.close()
         code = self.process.wait(timeout=TIMEOUT)
+        assert code == 0, self.how_it_ended()
         rest = self.lines.get(timeout=TIMEOUT)
         assert rest is None, rest
-        assert code == 0, code
         self.log.seek(0)
         log = self.log.read().decode(errors="replace")
         for text in "Resource leak", "instance count", "destroyed by the GC":
