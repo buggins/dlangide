@@ -352,8 +352,14 @@ class IDESettings : SettingsFile {
         return terminalSettings.getString("executable", "xterm");
     }
 
+    /// the program set in these settings; `name`, which is looked up in PATH, if the field is empty (#851)
+    private static string executableOf(Setting settings, string name) {
+        string res = settings.getString("executable", name);
+        return res.length ? res : name;
+    }
+
     @property string dubExecutable() {
-        return dubSettings.getString("executable", "dub");
+        return executableOf(dubSettings, "dub");
     }
 
     @property string dubAdditionalParams() {
@@ -361,7 +367,7 @@ class IDESettings : SettingsFile {
     }
 
     @property string rdmdExecutable() {
-        return rdmdSettings.getString("executable", "rdmd");
+        return executableOf(rdmdSettings, "rdmd");
     }
 
     @property string rdmdAdditionalParams() {
@@ -370,13 +376,13 @@ class IDESettings : SettingsFile {
 
     string getToolchainCompilerExecutable(string toolchainName) {
         if (toolchainName.equal("dmd"))
-            return dmdToolchainSettings.getString("executable", "dmd");
+            return executableOf(dmdToolchainSettings, "dmd");
         if (toolchainName.equal("gdc"))
-            return gdcToolchainSettings.getString("executable", "gdc");
+            return executableOf(gdcToolchainSettings, "gdc");
         if (toolchainName.equal("ldc"))
-            return ldcToolchainSettings.getString("executable", "ldc2");
+            return executableOf(ldcToolchainSettings, "ldc2");
         if (toolchainName.equal("ldmd"))
-            return ldmdToolchainSettings.getString("executable", "ldmd2");
+            return executableOf(ldmdToolchainSettings, "ldmd2");
         return null;
     }
 
@@ -545,4 +551,17 @@ unittest {
     fourth.updateDefaults();
     assert(!exists(fn ~ ".bak") && fourth.save());
     assert(readText(fn ~ ".bak") == "{ broken" && new IDESettings(fn).loaded);
+}
+
+// an empty field in the preferences means the program in PATH (#851)
+unittest {
+    auto settings = new IDESettings(null);
+    scope(exit) destroy(settings);
+    settings.dubSettings.setString("executable", "");
+    settings.ldcToolchainSettings.setString("executable", "");
+    settings.gdcToolchainSettings.setString("executable", "/opt/gdc");
+    assert(settings.dubExecutable == "dub");
+    assert(settings.getToolchainCompilerExecutable("ldc") == "ldc2");
+    assert(settings.getToolchainCompilerExecutable("gdc") == "/opt/gdc");
+    assert(settings.getToolchainCompilerExecutable("dmd") == "dmd");
 }

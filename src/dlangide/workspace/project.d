@@ -12,6 +12,7 @@ import std.path;
 import std.process;
 import std.utf;
 import std.ascii : isAlphaNum;
+import core.time : Duration, MonoTime, msecs, seconds;
 
 string[] includePath;
 
@@ -1517,8 +1518,10 @@ struct CompilerImportPathsCache {
         string[] list;
     }
     private Entry[string] _cache;
+    /// stopped once: the first run of a compiler can be slow, so it gets a second try (#851)
+    private bool[string] _stopped;
 
-    string[] getImportPathsFor(string compiler) {
+    string[] getImportPathsFor(string compiler, Duration timeout = 5.seconds) {
         import dlangui.core.files : findExecutablePath;
         if (!compiler.length)
             return [];
@@ -1539,10 +1542,15 @@ struct CompilerImportPathsCache {
         } else if (compilerPath && !compilerPath.isAbsolute)
             compilerPath = findExecutablePath(compiler);
         string[] res;
+        bool stopped;
         if (compilerPath)
-            res = detectImportPathsForCompiler(compilerPath);
+            res = detectImportPathsForCompiler(compilerPath, stopped, timeout);
         else
             Log.w("Compiler executable not found for `", compiler, "`");
+        if (stopped && compiler !in _stopped) {
+            _stopped[compiler] = true;
+            return null;
+        }
         Entry newItem = new Entry();
         newItem.list = res;
         _cache[compiler] = newItem;
@@ -1552,26 +1560,54 @@ struct CompilerImportPathsCache {
 
 __gshared CompilerImportPathsCache compilerImportPathsCache;
 
-string[] detectImportPathsForCompiler(string compiler) {
-    string[] res;
-    import std.process : pipeProcess, Redirect, wait;
+/// The program comes from the preferences and may be anything, e.g. an installer that stays open: it gets no input and is
+/// stopped after `timeout` (`stopped` is set) (#851)
+private string[] detectImportPathsForCompiler(string compiler, out bool stopped, Duration timeout) {
+    import std.process : kill, spawnProcess, tryWait, wait;
     import std.string : startsWith, indexOf;
     import std.conv : text;
     import std.random : uniform;
+    import std.stdio : File;
+    import core.thread : Thread;
+    // names of their own: several IDEs can do this at the same time (#850); only characters of a module name
+    string sourcefilename = buildPath(tempDir, text("dlangide_import_paths_", thisProcessID, "_", uniform!ulong, ".d"));
+    string outputfilename = sourcefilename.setExtension("txt");
+    static void removeFile(string name) {
+        try {
+            if (name.exists)
+                remove(name);
+        } catch (Exception e) { // on Windows, a program started by the stopped one can still have it open
+            Log.w("Cannot remove ", name, ": ", e.msg);
+        }
+    }
+    scope(exit) {
+        removeFile(sourcefilename);
+        removeFile(outputfilename);
+    }
     try {
-        // a name of its own: several IDEs can do this at the same time (#850); only characters of a module name
-        string sourcefilename = buildPath(tempDir, text("dlangide_import_paths_", thisProcessID, "_", uniform!ulong, ".d"));
-        scope(exit) if (sourcefilename.exists) remove(sourcefilename);
         write(sourcefilename, "import module_that_does_not_exist;\n");
-        auto pipes = pipeProcess([compiler, sourcefilename], Redirect.stdin | Redirect.stdout | Redirect.stderrToStdout, null, Config.suppressConsole);
-        char[4096] buffer;
-        char[] s = pipes.stdout.rawRead(buffer);
-        wait(pipes.pid);
-        //auto ls = execute([compiler, sourcefilename]);
-        //string s = ls.output;
-        string[] lines = splitByLines(cast(string)s);
+        version (Windows)
+            enum NO_INPUT = "NUL";
+        else
+            enum NO_INPUT = "/dev/null";
+        // a file for the output: reading from a pipe could wait forever
+        auto output = File(outputfilename, "wb");
+        auto pid = spawnProcess([compiler, sourcefilename], File(NO_INPUT, "rb"), output, output, null, Config.suppressConsole);
+        immutable end = MonoTime.currTime + timeout;
+        while (!tryWait(pid).terminated) {
+            if (MonoTime.currTime >= end) {
+                Log.w("Stopped ", compiler, ": it did not end like a compiler");
+                kill(pid, 9); // SIGKILL; on Windows the exit code
+                wait(pid);
+                stopped = true;
+                return null;
+            }
+            Thread.sleep(5.msecs);
+        }
+        string s = cast(string)read(outputfilename, 65_536);
         debug Log.d("compiler output:\n", s);
-        foreach(line; lines) {
+        string[] res;
+        foreach(line; splitByLines(s)) {
             if (line.startsWith("import path[")) {
                 auto p = line.indexOf("] = ");
                 if (p > 0) {
@@ -1583,9 +1619,44 @@ string[] detectImportPathsForCompiler(string compiler) {
             }
         }
         return res;
-    } catch (Exception e) {
+    } catch (Exception e) { // not a program, or its output isn't text: no import paths
+        Log.w("Cannot get the import paths of ", compiler, ": ", e.msg);
         return null;
     }
+}
+
+version (Posix) unittest {
+    import std.conv : octal, to;
+    string dir = buildPath(tempDir, "dlangide-test-851-" ~ thisProcessID.to!string);
+    mkdirRecurse(dir);
+    scope(exit) rmdirRecurse(dir);
+    string program(string name, string commands) {
+        string fn = buildPath(dir, name);
+        write(fn, "#!/bin/sh\n" ~ commands ~ "\n");
+        fn.setAttributes(octal!755);
+        return fn;
+    }
+    bool stopped;
+    assert(detectImportPathsForCompiler(program("compiler", "echo 'import path[0] = /a/b/../c'; echo 'import path[1] = /d' >&2; exit 1"),
+        stopped, 20.seconds) == ["/a/c", "/d"] && !stopped);
+    // waits for input: there is none
+    assert(detectImportPathsForCompiler(program("reads", "cat; echo 'import path[0] = /e'"), stopped, 20.seconds) == ["/e"]);
+    // stays open
+    immutable start = MonoTime.currTime;
+    assert(detectImportPathsForCompiler(program("stays", "echo 'import path[0] = /f'; exec sleep 30"), stopped, 200.msecs) is null && stopped);
+    assert(MonoTime.currTime - start < 10.seconds);
+    assert(detectImportPathsForCompiler(buildPath(dir, "missing"), stopped, 20.seconds) is null && !stopped);
+    // stopped the first time: tried again once, not more often
+    CompilerImportPathsCache cache;
+    string slow = program("slow", "exec sleep 30");
+    assert(cache.getImportPathsFor(slow, 200.msecs) is null);
+    program("slow", "echo 'import path[0] = /g'");
+    assert(cache.getImportPathsFor(slow, 20.seconds) == ["/g"]);
+    string never = program("never", "exec sleep 30");
+    foreach (_; 0 .. 2)
+        assert(cache.getImportPathsFor(never, 200.msecs) is null);
+    program("never", "echo 'import path[0] = /h'");
+    assert(cache.getImportPathsFor(never, 20.seconds) is null);
 }
 
 // settings file names without ':' (#634); settings saved under the old name are read once

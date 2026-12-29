@@ -1623,21 +1623,66 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         return _dockHost;
     }
 
-    private void dumpCompilerPaths() {
-        string dubPath = findExecutablePath("dub");
-        string rdmdPath = findExecutablePath("rdmd");
-        string dmdPath = findExecutablePath("dmd");
-        string ldcPath = findExecutablePath("ldc2");
-        string gdcPath = findExecutablePath("gdc");
-        _logPanel.logLine(dubPath ? trMsg("MSG_TOOL_PATH", "tool", "dub", "path", dubPath) : trMsg("MSG_DUB_NOT_FOUND"));
-        _logPanel.logLine(rdmdPath ? trMsg("MSG_TOOL_PATH", "tool", "rdmd", "path", rdmdPath)
-            : trMsg("MSG_TOOL_NOT_FOUND", "tool", "rdmd"));
-        foreach (c; [["dmd", dmdPath], ["ldc", ldcPath], ["gdc", gdcPath]]) {
-            _logPanel.logLine(c[1] ? trMsg("MSG_TOOL_PATH", "tool", c[0], "path", c[1])
-                : trMsg("MSG_COMPILER_NOT_FOUND", "tool", c[0]));
-            dumpCompilerPath(c[0], c[1]);
-        }
+    /// the path of a program from the preferences, a path or a name in PATH; null if it doesn't exist
+    private static string toolPath(string executable) {
+        import dlangui.core.files : findExecutablePath;
+        if (!executableExists(executable))
+            return null;
+        string path = findExecutablePath(executable);
+        return path ? path : executable;
     }
+
+    /// the compilers and DUB as set in the preferences: names in the order of the output, and executables
+    private string[2][] tools() {
+        string[2][] res = [["dub", _settings.dubExecutable], ["rdmd", _settings.rdmdExecutable]];
+        foreach (ref t; TOOLCHAINS)
+            if (t.id != "default")
+                res ~= [t.id, _settings.getToolchainCompilerExecutable(t.id)];
+        return res;
+    }
+
+    /// what the user has to install (#851)
+    void findMissingTools(out bool compiler, out bool dub) {
+        dub = !toolPath(_settings.dubExecutable);
+        compiler = true;
+        foreach (ref t; TOOLCHAINS)
+            if (t.id != "default" && toolPath(_settings.getToolchainCompilerExecutable(t.id)))
+                compiler = false;
+    }
+
+    private void dumpCompilerPaths() {
+        foreach (tool; tools()) {
+            immutable string name = tool[0];
+            string path = toolPath(tool[1]);
+            immutable bool isCompiler = name != "dub" && name != "rdmd";
+            _logPanel.logLine(path ? trMsg("MSG_TOOL_PATH", "tool", name, "path", path)
+                : name == "dub" ? trMsg("MSG_DUB_NOT_FOUND")
+                : trMsg(isCompiler ? "MSG_COMPILER_NOT_FOUND" : "MSG_TOOL_NOT_FOUND", "tool", name));
+            if (isCompiler)
+                dumpCompilerPath(name, path);
+        }
+        bool compiler, dub;
+        findMissingTools(compiler, dub);
+        if (!compiler && !dub)
+            return;
+        import dlangide.tools.installhelp : DMD_DOWNLOAD_URL, installCommand;
+        _logPanel.logLine(trMsg(compiler ? "MSG_INSTALL_COMPILER" : "MSG_INSTALL_DUB"));
+        if (string command = installCommand(!compiler))
+            _logPanel.logLine("    "d ~ command.toUTF32);
+        _logPanel.logLine("    "d ~ DMD_DOWNLOAD_URL.toUTF32);
+        _logPanel.logLine(trMsg("MSG_INSTALL_THEN"));
+    }
+
+    /// looks for the compilers again if the preferences have other ones than `before`
+    private void updateTools(string[2][] before) {
+        if (tools() == before)
+            return;
+        dumpCompilerPaths();
+        immutable int index = _tabs.tabIndex(HOME_SCREEN_ID);
+        if (auto home = index >= 0 ? cast(HomeScreen)_tabs.tabBody(index) : null)
+            home.updateMissingTools();
+    }
+
     private void dumpCompilerPath(string compilerName, string compiler) {
         if (!compiler)
             return;
@@ -3161,6 +3206,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         dlg.dialogResult = delegate(Dialog dlg, const Action result) {
             if (result.id == ACTION_APPLY.id) {
                 //Log.d("settings after edit:\n", s.toJSON(true));
+                string[2][] before = tools();
                 _settings.applySettings(s);
                 applySettings(_settings);
                 _settings.save();
@@ -3179,6 +3225,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     }
                     shortcutSettings.replaceSetting(file.setting);
                 }
+                updateTools(before); // last: it can take some seconds
             }
         };
         dlg.show();
@@ -4422,7 +4469,6 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     CompilerInfo[] mcpCompilers(out string selected) {
-        import dlangui.core.files : findExecutablePath;
         if (currentWorkspace && currentWorkspace.startupProject)
             selected = currentWorkspace.startupProject.settings.toolchain;
         CompilerInfo[] res;
@@ -4430,8 +4476,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             if (t.id == "default")
                 continue;
             string executable = _settings.getToolchainCompilerExecutable(t.id);
-            string path = executableExists(executable) ? findExecutablePath(executable) : null;
-            res ~= CompilerInfo(t.id, executable, executableExists(executable) && !path ? executable : path);
+            res ~= CompilerInfo(t.id, executable, toolPath(executable));
         }
         return res;
     }
