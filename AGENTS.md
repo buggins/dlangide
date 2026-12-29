@@ -322,6 +322,11 @@ window opens as usual. Not in the console version.
   2025-11-25/2025-06-18 (`initialize`). A tool gets an `McpCall` and answers it with `succeed` or `fail`, at once or
   later; nothing is sent for a cancelled call. `progress` sends only if the client gave a progress token.
 - `session.d`: messages are handled in the UI thread; the tools are added here. The IDE side is `McpHost` (`IDEFrame`).
+- What the user allows (`McpAccess`: `read` or `build`): a tool names the one it needs, with `read` it's marked as read-only. The lowest one
+  of the setting `mcp/allow`, `--mcp-allow` and, with `--settings-dir`, the user's own setting counts, for each request
+  (`IDEFrame.mcpAllowed`). The setting is read from its file (`workspace/mcpallow.d`), as another IDE can change it; anything damaged
+  means `read`. A call that waits is checked again before it starts (`McpCall.refused`). A level for tools that change files comes
+  with the first such tool (#854).
 - `tools.d`: results and output schemas. `Workspace.projects` contains the DUB packages too (`isDependency`).
 - `build` (`IDEFrame.mcpBuild`): calls wait in `_mcpBuilds` until no other build or task runs, one at a time. It saves all
   files first (`saveAllForAgent`: no questions or message boxes) and fails if one was changed on disk too, or during a debug

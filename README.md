@@ -231,6 +231,7 @@ Command line
 | Option | |
 |---|---|
 | `--mcp` | serves an AI agent, see below |
+| `--mcp-allow=read` | with `--mcp`: the agent can't build or run anything, whatever the preferences say |
 | `--settings-dir=<folder>` | uses the settings in this folder instead of yours; a folder without settings gets a copy of them |
 | `--log-file=<file>` | writes the log to this file |
 | `--log-level=<level>` | `error`, `warn`, `info`, `debug` or `trace` |
@@ -284,6 +285,11 @@ Other programs have a configuration file, often in this form:
 | `find_definition`, `find_references`, `get_documentation` | for a symbol given by file, line and name |
 | `find_type` | types by name, also in libraries |
 | `file_outline` | the declarations of a file |
+
+What an agent can do is set in the preferences, "AI agents (MCP)": only read, or also build, run tests and select build options (the
+default). It takes effect at once, also for agents that use another DlangIDE window; only a build that has begun goes on. `--mcp-allow=read`
+limits a single agent to reading. Your preferences count for all agents, also with `--settings-dir`. Tools that aren't
+allowed aren't offered to the agent.
 
 An icon in the status line shows that an agent can use the IDE. It is green while the agent does something; its tooltip has the
 agent's name.

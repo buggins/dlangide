@@ -34,6 +34,7 @@ class Server:
         threading.Thread(target=self._read, daemon=True).start()
         self.last_id = 0
         self.progress = []
+        self.tools_changed = 0
 
     def _read(self):
         for line in self.process.stdout:
@@ -59,7 +60,11 @@ class Server:
             answer = json.loads(line)  # fails for anything that isn't a message
             if "method" not in answer:
                 break
-            assert answer["method"] == "notifications/progress" and "id" not in answer, answer
+            assert "id" not in answer, answer
+            if answer["method"] == "notifications/tools/list_changed":
+                self.tools_changed += 1
+                continue
+            assert answer["method"] == "notifications/progress", answer
             self.progress.append(answer["params"])
         assert answer["jsonrpc"] == "2.0" and answer["id"] == self.last_id, answer
         return answer
@@ -477,6 +482,93 @@ def test_modern(program):
     server.close()
 
 
+def test_allowed(program):
+    """the tools offered: the lower one of `--mcp-allow` and the settings"""
+    def tools(server):
+        return {t["name"]: t["annotations"]["readOnlyHint"] for t in server.request("tools/list")["result"]["tools"]}
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        for allow, option in (None, "build"), (None, "read"), ("read", "build"), ("read", None), ("later", None):
+            folder = os.path.join(directory, "%s-%s" % (allow, option))
+            os.mkdir(folder)
+            with open(os.path.join(folder, "settings.json"), "w") as f:
+                json.dump({"mcp": {"allow": allow}} if allow else {}, f)
+            server = Server(program, "--mcp", "--settings-dir=" + folder, *(["--mcp-allow=" + option] if option else []))
+            initialize(server)
+            offered = tools(server)
+            assert offered["workspace_info"] and offered["get_errors"] and offered["find_type"], offered
+            changing = {name for name, only_reads in offered.items() if not only_reads}
+            result = server.request("tools/call", {"name": "build"})["result"]
+            assert result["isError"], result
+            text = result["content"][0]["text"]
+            if allow or option == "read":
+                assert not changing and "doesn't allow build" in text, (changing, text)
+            else:
+                assert changing == {"build", "run_tests", "set_build_options"} and "No workspace" in text, (changing, text)
+            server.close()
+
+        # damaged settings, also after the IDE has saved them; another folder's settings can't allow more than the user's
+        def write(folder, text):
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, "settings.json"), "w") as f:
+                f.write(text)
+
+        home = os.path.join(directory, "home")
+        user = os.path.join(home, ".dlangide")
+        other = os.path.join(directory, "other")
+        write(other, '{"mcp": {"allow": "build"}}')
+        for text, args in ('{"mcp": "build"}', []), ("{ broken", []), ('{"mcp": {"allow": "read"}}', ["--settings-dir=" + other]):
+            write(user, text)
+            for _ in range(2):
+                server = Server(program, "--mcp", *args, home=home)
+                initialize(server)
+                assert all(tools(server).values()), (text, tools(server))
+                server.close()
+
+        # changed by another IDE: noticed at once, and the client is told
+        project = os.path.join(directory, "project")
+        os.mkdir(project)
+        make_project(project)
+        write(user, '{"mcp": {"allow": "build"}}')
+        server = Server(program, "--mcp", project, home=home)
+        initialize(server)
+        assert "build" in tools(server)
+
+        def allow(value):
+            with open(os.path.join(user, "settings.json")) as f:
+                settings = json.load(f)
+            settings["mcp"]["allow"] = value
+            write(user, json.dumps(settings))
+
+        def told(times):
+            end = time.time() + TIMEOUT
+            while server.tools_changed < times:
+                assert time.time() < end
+                time.sleep(0.2)
+                server.request("ping")
+
+        # a call that waits: for the first build
+        for name in "build", "build":
+            server.start("tools/call", {"name": name, "arguments": {"rebuild": True}})
+        time.sleep(0.05)
+        allow("read")
+        answers = {}
+        while len(answers) < 2:
+            message = json.loads(server.lines.get(timeout=TIMEOUT))
+            if "id" in message:
+                answers[message["id"]] = message["result"]
+            else:
+                server.tools_changed += message["method"] == "notifications/tools/list_changed"
+        last = answers[server.last_id]
+        assert last["isError"] and "doesn't allow build" in last["content"][0]["text"], last
+        told(1)
+        assert "build" not in tools(server)
+        allow("build")
+        told(2)
+        assert "build" in tools(server)
+        server.close()
+
+
 def test_refused(program):
     result = subprocess.run([program, "--mcp=http"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, timeout=TIMEOUT)
@@ -495,6 +587,7 @@ def test_command_line(program):
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         assert "--what" in refused("--what")
+        assert "--mcp-allow" in refused("--mcp", "--mcp-allow=all")
         assert "log file" in refused("--log-file=" + os.path.join(directory, "missing", "a.log"))
         assert "missing" in refused(os.path.join(directory, "missing", "a.dlangidews"))
 
@@ -642,7 +735,7 @@ def test_same_workspace(program):
 
 def main():
     program = os.path.abspath(sys.argv[1])
-    for test in test_refused, test_handshake, test_modern, test_build, test_build_options, test_symbols, test_run_tests, test_command_line, \
+    for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_symbols, test_run_tests, test_command_line, \
             test_shared_settings, test_same_workspace:
         test(program)
         print(test.__name__, "ok", flush=True)

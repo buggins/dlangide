@@ -60,9 +60,10 @@ import std.array : empty;
 import std.string : split;
 import std.path;
 import dlangide.mcp.buildoptions : BuildChoice, BuildOptions, CompilerInfo, resolve;
-import dlangide.mcp.server : emptyJsonObject, McpCall;
+import dlangide.mcp.server : emptyJsonObject, McpAccess, McpCall, readMcpAccess;
 import dlangide.mcp.session;
 import dlangide.ui.mcpstatus : McpStatusPanel;
+import dlangide.workspace.mcpallow : McpAllowFile, mcpAllowValue;
 import dlangide.mcp.stdio : McpStreams, surviveTermination;
 import dlangide.mcp.tools : buildResult, endOfLog, testResult;
 import std.json : JSONValue;
@@ -343,6 +344,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             _mcpCloseTimer = 0;
             onMcpClientGone();
             return false;
+        }
+        if (timerId == _mcpAllowTimer) {
+            _mcpSession.checkAllowed();
+            return true;
         }
         if (timerId == _mcpBuildTimer) {
             if (updateMcpBuilds())
@@ -3211,6 +3216,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         //Log.d("settings before copy:\n", _settings.setting.toJSON(true));
         Setting s = _settings.copySettings();
         //Log.d("settings after copy:\n", s.toJSON(true));
+        // what counts is in the file, as another IDE can have changed it, or was chosen here and couldn't be saved
+        auto allowFile = McpAllowFile(_settings.filename, mcpAllowValue(_settings.setting));
+        immutable string shownAllow = _mcpNotSaved < allowFile.access ? "read" : allowFile.value;
+        s.objectByPath("mcp", true).setString("allow", shownAllow);
         ShortcutModel shortcuts = createShortcutModel(mainMenuItems);
         SettingsDialog dlg = new SettingsDialog(UIString.fromId("HEADER_SETTINGS"c), window, s,
             createSettingsPages(shortcuts, buildNormalizedPath(settingsDir, "shortcuts")));
@@ -3218,9 +3227,17 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             if (result.id == ACTION_APPLY.id) {
                 //Log.d("settings after edit:\n", s.toJSON(true));
                 string[2][] before = tools();
+                immutable bool allowChosen = mcpAllowValue(s) != shownAllow || _mcpNotSaved != McpAccess.max;
+                if (!allowChosen) // another IDE can have changed it while the dialog was open
+                    s.objectByPath("mcp", true).setString("allow", allowFile.value);
                 _settings.applySettings(s);
                 applySettings(_settings);
-                _settings.save();
+                if (allowChosen)
+                    _settings.mcpAllowChosen();
+                immutable bool saved = _settings.save();
+                McpAccess allow;
+                if (allowChosen)
+                    _mcpNotSaved = saved ? McpAccess.max : readMcpAccess(mcpAllowValue(s), allow) ? allow : McpAccess.read;
                 if (shortcuts.changed) {
                     // the file may have been edited since the start: only the changed actions are replaced. If it can't
                     // be read, save() backs it up
@@ -4447,13 +4464,37 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     private ulong _mcpCloseTimer;
-    /// serves an AI agent on the program's stdin and stdout (#807)
-    void startMcpServer(McpStreams streams) {
+    /// `--mcp-allow`
+    private McpAccess _mcpMostAllowed;
+    /// lower than that if the user has chosen it in the preferences, and it couldn't be saved
+    private McpAccess _mcpNotSaved = McpAccess.max;
+    /// the preferences of this IDE, and with `--settings-dir` also the user's own ones
+    private McpAllowFile[] _mcpAllowFiles;
+    private ulong _mcpAllowTimer;
+
+    /// serves an AI agent on the program's stdin and stdout (#807); `mostAllowed`: also if the preferences allow more
+    void startMcpServer(McpStreams streams, McpAccess mostAllowed) {
+        _mcpMostAllowed = mostAllowed;
+        _mcpAllowFiles = [McpAllowFile(_settings.filename, mcpAllowValue(_settings.setting))];
+        string own = buildNormalizedPath(appDataPath(".dlangide"), "settings.json");
+        if (own != _settings.filename)
+            _mcpAllowFiles ~= McpAllowFile(own);
         _mcpSession = new McpSession(streams, this, window, to!string(DLANGIDE_VERSION));
         _mcpSession.start();
+        _mcpAllowTimer = setTimer(2000);
         _mcpStatus = new McpStatusPanel();
         _statusLine.insertChild(_mcpStatus, _statusLine.childCount - 1); // before the caret's position
         _logPanel.logLine(trMsg("MSG_MCP_STARTED"));
+    }
+
+    /// the lowest one of the preferences and `--mcp-allow`: the options may come from a file that the agent can write. The
+    /// preferences are read from their files, as the user can change them in another IDE
+    @property McpAccess mcpAllowed() {
+        import std.algorithm.comparison : min;
+        McpAccess res = min(_mcpMostAllowed, _mcpNotSaved);
+        foreach (ref file; _mcpAllowFiles)
+            res = min(res, file.access);
+        return res;
     }
 
     @property Workspace mcpWorkspace() { return currentWorkspace; }
@@ -4633,6 +4674,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             }
             return true;
         }
+        if (build.call.refused) // the user has changed the preferences since
+            return true;
         if (string error = startMcpBuild(build)) {
             _mcpBuilds = _mcpBuilds[1 .. $];
             build.call.fail(error);
