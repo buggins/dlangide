@@ -353,7 +353,7 @@ class SelectionsUpdate {
                     remove(_filename);
                 ok = true;
             } else {
-                ok = _filename.exists && cast(const(ubyte)[])read(_filename) == _oldData || writeData(_oldData);
+                ok = (_filename.exists && cast(const(ubyte)[])read(_filename) == _oldData) || writeData(_oldData);
             }
         } catch (Exception e) { // no access
             Log.e("Cannot put back ", _filename, ": ", e.msg);
@@ -529,13 +529,13 @@ bool isInVersionRange(string ver, string range) {
     range = range.strip;
     if (range == "*" || !range.length)
         return true;
-    if (range.startsWith("~") && !range.startsWith("~>") || ver.startsWith("~"))
+    if ((range.startsWith("~") && !range.startsWith("~>")) || ver.startsWith("~"))
         return ver == range;
     if (!isReleaseVersion(ver))
         return true;
     bool isBetween(string from, string to) { // without pre-releases of `to`
         return !isReleaseVersion(from) || !to.length
-            || compareDependencyVersions(ver, from) >= 0 && compareDependencyVersions(ver, to ~ "-0") < 0;
+            || (compareDependencyVersions(ver, from) >= 0 && compareDependencyVersions(ver, to ~ "-0") < 0);
     }
     if (range.startsWith("~>")) {
         string from = range[2 .. $].strip;
