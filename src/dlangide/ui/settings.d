@@ -173,7 +173,8 @@ SettingsPage createSettingsPages(ShortcutModel shortcuts, string shortcutPresetD
         SettingsPage mcp = res.addChild("mcp", UIString.fromId("OPTION_MCP"c));
         mcp.addStringComboBox("mcp/allow", UIString.fromId("OPTION_MCP_ALLOW"c), [
                 StringListValue("read", "OPTION_MCP_ALLOW_READ"c),
-                StringListValue("build", "OPTION_MCP_ALLOW_BUILD"c)]);
+                StringListValue("build", "OPTION_MCP_ALLOW_BUILD"c),
+                StringListValue("edit", "OPTION_MCP_ALLOW_EDIT"c)]);
     }
 
     res.addChild(new ShortcutsPage("shortcuts", UIString.fromId("OPTION_SHORTCUTS"c), shortcuts, shortcutPresetDir));

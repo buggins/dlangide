@@ -40,7 +40,7 @@ import dlangide.ui.shortcutmodel : checkShortcut, createShortcutModel, ShortcutC
 import dlangide.ui.stepstatus : ShortcutStepStatus;
 import dlangide.ui.debuggerui;
 
-import dlangide.workspace.dependencylist : DependencyList, PackageUse, unusedSelections;
+import dlangide.workspace.dependencylist : DependenciesChange, DependencyList, isTrackedByGit, PackageUse, unusedSelections;
 import dlangide.workspace.selections : SelectionsUpdate;
 import dlangide.workspace.workspace;
 import dlangide.workspace.settingsmerge : lockOpenWorkspace;
@@ -62,7 +62,8 @@ import std.array : empty;
 import std.string : split;
 import std.path;
 import dlangide.mcp.buildoptions : BuildChoice, BuildOptions, CompilerInfo, resolve;
-import dlangide.mcp.server : emptyJsonObject, McpAccess, McpCall, readMcpAccess;
+import dlangide.mcp.dependencies : changeDependency, changeFailedText, dependencyJson, DependencyArguments;
+import dlangide.mcp.server : emptyJsonObject, mcpAccessName, McpAccess, McpCall, readMcpAccess;
 import dlangide.mcp.session;
 import dlangide.ui.mcpstatus : McpStatusPanel;
 import dlangide.workspace.mcpallow : McpAllowFile, mcpAllowValue;
@@ -355,6 +356,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             if (updateMcpBuilds())
                 return true;
             _mcpBuildTimer = 0;
+            return false;
+        }
+        if (timerId == _mcpChangeTimer) {
+            if (updateMcpChange())
+                return true;
+            _mcpChangeTimer = 0;
             return false;
         }
         if (timerId == _autoBuildTimer) {
@@ -3228,7 +3235,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         //Log.d("settings after copy:\n", s.toJSON(true));
         // what counts is in the file, as another IDE can have changed it, or was chosen here and couldn't be saved
         auto allowFile = McpAllowFile(_settings.filename, mcpAllowValue(_settings.setting));
-        immutable string shownAllow = _mcpNotSaved < allowFile.access ? "read" : allowFile.value;
+        immutable string shownAllow = _mcpNotSaved < allowFile.access ? mcpAccessName(_mcpNotSaved) : allowFile.value;
         s.objectByPath("mcp", true).setString("allow", shownAllow);
         ShortcutModel shortcuts = createShortcutModel(mainMenuItems);
         SettingsDialog dlg = new SettingsDialog(UIString.fromId("HEADER_SETTINGS"c), window, s,
@@ -3808,15 +3815,21 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _dependenciesUpdate = null;
     }
 
-    /// the dependencies of a project as its files are now; null after a message if they can't be read
+    /// the dependencies of a project as its files are now. Throws an exception if they can't be read. `reload`: also shows them
+    /// in the IDE if the file was changed; without it, the requirements can be older than the file
+    private DependencyList loadDependencies(Project project, bool reload = true) {
+        string text = selectedVersions(project);
+        if (reload && text.length && _shownSelections.get(project.filename, null) != text) { // changed since it was loaded
+            DependencyList.check(project); // a file that isn't complete would leave the project without dependencies
+            refreshProject(project, false);
+        }
+        return DependencyList.of(project);
+    }
+
+    /// ditto; null after a message if they can't be read
     private DependencyList readDependencies(Project project) {
         try {
-            string text = selectedVersions(project);
-            if (text.length && _shownSelections.get(project.filename, null) != text) { // changed since it was loaded
-                DependencyList.check(project); // a file that isn't complete would leave the project without dependencies
-                refreshProject(project, false);
-            }
-            return DependencyList.of(project);
+            return loadDependencies(project);
         } catch (Exception e) { // no access, or it isn't JSON
             Log.e("Cannot read the dependencies of ", project.filename, ": ", e.msg);
             window.showMessageBox(UIString.fromRaw(trMsg("DEPENDENCIES_TITLE", "project", project.packageName)),
@@ -3854,32 +3867,39 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     /// writes the changes to `dub.selections.json`, and lets DUB select the other versions; the file is put back if that fails.
-    /// `upgrade`: all versions are selected again; `kept`: the packages without a version, which stay as they are
-    private void changeDependencies(Project project, DependencyList list, bool upgrade = false, string[] kept = null) {
+    /// `upgrade`: all versions are selected again; `kept`: the packages without a version, which stay as they are.
+    /// `done` gets the result; null: messages for the user
+    private void changeDependencies(Project project, DependencyList list, bool upgrade = false, string[] kept = null,
+            void delegate(DependenciesChange) done = null) {
+        alias State = DependenciesChange.State;
         import std.algorithm : canFind, filter;
         import std.array : array, join;
-        void show(dstring message) {
-            window.showMessageBox(UIString.fromRaw(trMsg("DEPENDENCIES_TITLE", "project", project.packageName)), UIString.fromRaw(message));
+        auto update = new SelectionsUpdate(project.dir);
+        void report(DependenciesChange change) {
+            change.filename = update.filename;
+            if (done)
+                done(change);
+            else
+                showDependenciesChange(project, change);
         }
         if (_autoBuilder) { // as in buildProject()
             _afterAutoBuild = delegate() {
                 if (upgrade)
                     upgradeDependencies(project); // reads the files again: they can have changed meanwhile
                 else
-                    changeDependencies(project, list);
+                    changeDependencies(project, list, false, null, done);
             };
             requestActionsUpdate();
             return;
         }
         if (!buildActionsEnabled) { // started while the dialog was open
-            show(trMsg("DEPENDENCIES_BUSY"));
+            report(DependenciesChange(State.busy));
             return;
         }
-        auto update = new SelectionsUpdate(project.dir);
         // without packages to keep, `dub upgrade` does it all, also for optional packages and those only a subpackage uses
         immutable bool plainUpgrade = upgrade && !kept.length;
         if (!update.write(plainUpgrade ? null : list.changes)) {
-            show(trMsg(update.undoFailed ? "DEPENDENCIES_UNDO_FAILED" : "DEPENDENCIES_NOT_WRITTEN", "file", update.filename));
+            report(DependenciesChange(update.undoFailed ? State.undoFailed : State.notWritten));
             return;
         }
         Workspace workspace = currentWorkspace;
@@ -3894,15 +3914,14 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     Log.w("Another workspace was opened during the upgrade: it is undone, since DUB can have dropped versions");
                     update.restore();
                 }
+                report(DependenciesChange(State.otherWorkspace));
                 return;
             }
             if (!ok) {
-                if (update.undoFailed)
-                    show(trMsg("DEPENDENCIES_UNDO_FAILED", "file", update.filename));
-                else if (refused.length)
-                    show(trMsg("DEPENDENCIES_REFUSED", "packages", refused.join(", ")));
-                else if (!builder || !builder.cancelRequested)
-                    show(trMsg("DEPENDENCIES_FAILED"));
+                if (!update.undoFailed)
+                    refreshProject(project, false); // it can have been loaded while DUB worked on the file
+                report(DependenciesChange(update.undoFailed ? State.undoFailed : refused.length ? State.refused
+                    : builder && builder.cancelRequested ? State.cancelled : State.failed, null, refused));
                 return;
             }
             project.loadSelections();
@@ -3919,32 +3938,26 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             }
             refreshProject(project);
             if (!written) {
-                show(trMsg(update.undoFailed ? "DEPENDENCIES_UNDO_FAILED" : "DEPENDENCIES_NOT_WRITTEN", "file", update.filename));
+                report(DependenciesChange(update.undoFailed ? State.undoFailed : State.notWritten));
                 return;
             }
             if (kept.length)
                 _logPanel.logLine(trMsg("DEPENDENCIES_KEPT", "packages", kept.join(", ")));
-            dstring[] notes;
-            if (update.alsoChanged.length && !plainUpgrade)
-                notes ~= trMsg("DEPENDENCIES_ALSO_CHANGED", "packages", update.alsoChanged.join(", "));
-            const(string)[] removed = update.removed;
-            string[] unmet;
+            DependenciesChange change;
+            if (!plainUpgrade)
+                change.alsoChanged = update.alsoChanged;
+            change.removed = update.removed;
             try {
                 auto now = DependencyList.of(project);
-                unmet = now.unmetNames.filter!(name => !known.canFind(name)).array;
+                change.unmet = now.unmetNames.filter!(name => !known.canFind(name)).array;
                 if (upgrade) { // new versions can do without a package: nothing to tell
                     auto isUsed = PackageUse(project);
-                    removed = removed.filter!(name => isUsed(name)).array;
+                    change.removed = change.removed.filter!(name => isUsed(name)).array;
                 }
             } catch (Exception e) { // only a hint is missing
                 Log.w("Cannot check the versions of the dependencies: ", e.msg);
             }
-            if (removed.length)
-                notes ~= trMsg("DEPENDENCIES_REMOVED", "packages", removed.join(", "));
-            if (unmet.length)
-                notes ~= trMsg("DEPENDENCIES_NOT_FITTING", "packages", unmet.join(", "));
-            if (notes.length)
-                show(notes.join("\n"d));
+            report(change);
         }
         _logPanel.activateLogTab();
         // no listener: the result is known only after finish()
@@ -3954,7 +3967,44 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         } else {
             _dependenciesUpdate = null;
             update.restore();
+            report(DependenciesChange(update.undoFailed ? State.undoFailed : State.failed));
         }
+    }
+
+    private void showDependenciesChange(Project project, DependenciesChange change) {
+        import std.array : join;
+        dstring[] messages;
+        final switch (change.state) {
+            case DependenciesChange.State.done:
+                if (change.alsoChanged.length)
+                    messages ~= trMsg("DEPENDENCIES_ALSO_CHANGED", "packages", change.alsoChanged.join(", "));
+                if (change.removed.length)
+                    messages ~= trMsg("DEPENDENCIES_REMOVED", "packages", change.removed.join(", "));
+                if (change.unmet.length)
+                    messages ~= trMsg("DEPENDENCIES_NOT_FITTING", "packages", change.unmet.join(", "));
+                break;
+            case DependenciesChange.State.busy:
+                messages ~= trMsg("DEPENDENCIES_BUSY");
+                break;
+            case DependenciesChange.State.notWritten:
+                messages ~= trMsg("DEPENDENCIES_NOT_WRITTEN", "file", change.filename);
+                break;
+            case DependenciesChange.State.undoFailed:
+                messages ~= trMsg("DEPENDENCIES_UNDO_FAILED", "file", change.filename);
+                break;
+            case DependenciesChange.State.refused:
+                messages ~= trMsg("DEPENDENCIES_REFUSED", "packages", change.refused.join(", "));
+                break;
+            case DependenciesChange.State.failed:
+                messages ~= trMsg("DEPENDENCIES_FAILED");
+                break;
+            case DependenciesChange.State.cancelled:
+            case DependenciesChange.State.otherWorkspace:
+                break;
+        }
+        if (messages.length)
+            window.showMessageBox(UIString.fromRaw(trMsg("DEPENDENCIES_TITLE", "project", project.packageName)),
+                UIString.fromRaw(messages.join("\n"d)));
     }
 
     /// After an upgrade that kept packages: DUB selects no version for an optional package, or for one that only a subpackage uses.
@@ -4772,21 +4822,135 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         return res;
     }
 
-    void mcpSetBuildOptions(McpCall call, string projectName, BuildOptions options) {
+    /// why the agent can't change something now, null if it can
+    private string mcpCannotChange() {
         import std.algorithm : any;
+        if (window.hasModalWindowsAbove())
+            return "Not changed: a dialog is open in DlangIDE. The user has to close it first.";
+        if (_autoBuilder || _currentBackgroundOperation || _afterAutoBuild || _restartAfter || _restartProject
+                || _mcpBuilds.any!(b => !b.call.done)) // also a command of the user that waits for the automatic build
+            return "Not changed: a build or another task runs in DlangIDE. Try again when it has ended.";
+        return null;
+    }
+
+    /// null after the call was answered: there is no such project, or its files can't be read
+    private DependencyList mcpDependencies(McpCall call, string projectName, bool reload, out Project project) {
+        string error;
+        project = mcpProject(projectName, error);
+        if (!project) {
+            call.fail(error);
+            return null;
+        }
+        try {
+            return loadDependencies(project, reload);
+        } catch (Exception e) { // no access, or it isn't JSON
+            call.fail("The dub.selections.json of " ~ project.name8 ~ " can't be read: " ~ e.msg);
+            return null;
+        }
+    }
+
+    void mcpListDependencies(McpCall call, string projectName) {
+        if (_dependenciesUpdate) { // the file has what DUB may refuse
+            call.fail("The dependencies are being changed in DlangIDE. Try again when that has ended.");
+            return;
+        }
+        Project project;
+        // not under a dialog or a build: they can use what a reload removes
+        DependencyList list = mcpDependencies(call, projectName, !mcpCannotChange(), project);
+        if (!list)
+            return;
+        auto finder = new DubPackageFinder(project.dir);
+        scope(exit) destroy(finder);
+        JSONValue[] dependencies;
+        foreach (ref d; list.items)
+            dependencies ~= dependencyJson(d, finder.downloadedVersions(d.name));
+        call.succeed(JSONValue(["project": JSONValue(project.name8), "file": JSONValue(new SelectionsUpdate(project.dir).filename),
+            "dependencies": JSONValue(dependencies)]));
+    }
+
+    void mcpSetDependency(McpCall call, string projectName, DependencyArguments arguments) {
+        if (string error = mcpCannotChange()) {
+            call.fail(error);
+            return;
+        }
+        Project project;
+        DependencyList list = mcpDependencies(call, projectName, true, project);
+        if (!list)
+            return;
+        if (string error = changeDependency(list, project.dir, arguments)) {
+            call.fail(error);
+            return;
+        }
+        void answer(DependenciesChange change) {
+            if (change.state != DependenciesChange.State.done) {
+                call.fail(changeFailedText(change, endOfLog(to!string(_logPanel.compilerLogText))));
+                return;
+            }
+            JSONValue result = ["project": JSONValue(project.name8), "alsoChanged": JSONValue(change.alsoChanged),
+                "withoutVersion": JSONValue(change.removed), "notFitting": JSONValue(change.unmet),
+                "trackedByGit": JSONValue(isTrackedByGit(project.dir, "dub.selections.json"))];
+            auto finder = new DubPackageFinder(project.dir);
+            scope(exit) destroy(finder);
+            try {
+                foreach (ref d; DependencyList.of(project).items)
+                    if (d.name == arguments.name)
+                        result["dependency"] = dependencyJson(d, finder.downloadedVersions(d.name));
+            } catch (Exception e) { // changed again just now
+                call.fail("The dependency was changed, but dub.selections.json can't be read any more: " ~ e.msg);
+                return;
+            }
+            if ("dependency" !in result) // it was only in the file, and isn't used
+                call.fail(arguments.name ~ " was removed from dub.selections.json: nothing uses it");
+            else
+                call.succeed(result);
+        }
+        if (!list.changes.length) { // it is so already
+            answer(DependenciesChange.init);
+            return;
+        }
+        changeDependencies(project, list, false, null, &answer);
+        Builder builder = cast(Builder)_currentBackgroundOperation;
+        call.onCancel = delegate() {
+            if (builder && _currentBackgroundOperation is builder)
+                builder.cancel(); // the file is put back
+        };
+        if (call.done || !builder)
+            return;
+        _mcpChange = call;
+        _mcpChangeProgress = null;
+        call.progress("DUB selects the dependencies of " ~ project.name8);
+        if (!_mcpChangeTimer)
+            _mcpChangeTimer = setTimer(200);
+    }
+
+    /// the last `set_dependency`
+    private McpCall _mcpChange;
+    private ulong _mcpChangeTimer;
+    private string _mcpChangeProgress;
+
+    /// tells the agent what DUB does: a download can take longer than its program waits without that. False when it has ended
+    private bool updateMcpChange() {
+        if (_mcpChange.done) {
+            _mcpChange = null;
+            return false;
+        }
+        string text = lastLogLine();
+        if (text != _mcpChangeProgress) {
+            _mcpChangeProgress = text;
+            _mcpChange.progress(text);
+        }
+        return true;
+    }
+
+    void mcpSetBuildOptions(McpCall call, string projectName, BuildOptions options) {
         string error;
         Project project = mcpProject(projectName, error);
         BuildChoice choice;
         if (project)
             error = resolve(options, project, currentWorkspace.buildConfiguration, &toolchainFound, choice);
         // the menu is disabled then too; a dialog can show the project's settings and would write the old ones back
-        if (!error && !options.empty) {
-            if (window.hasModalWindowsAbove())
-                error = "Not changed: a dialog is open in DlangIDE. The user has to close it first.";
-            else if (_autoBuilder || _currentBackgroundOperation || _afterAutoBuild || _restartAfter || _restartProject
-                    || _mcpBuilds.any!(b => !b.call.done)) // also a command of the user that waits for the automatic build
-                error = "Not changed: a build or another task runs in DlangIDE. Try again when it has ended.";
-        }
+        if (!error && !options.empty)
+            error = mcpCannotChange();
         if (error) {
             call.fail(error);
             return;

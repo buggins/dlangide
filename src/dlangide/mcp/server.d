@@ -37,14 +37,26 @@ enum McpAccess {
     read,
     /// it also builds, runs programs and changes the build options
     build,
+    /// it also changes files of the projects
+    edit,
 }
 
-/// true for "read" and "build"
+/// true for "read", "build" and "edit"
 bool readMcpAccess(string name, out McpAccess access) {
     switch (name) {
         case "read": access = McpAccess.read; return true;
         case "build": access = McpAccess.build; return true;
+        case "edit": access = McpAccess.edit; return true;
         default: return false;
+    }
+}
+
+/// as readMcpAccess() reads it
+string mcpAccessName(McpAccess access) {
+    final switch (access) {
+        case McpAccess.read: return "read";
+        case McpAccess.build: return "build";
+        case McpAccess.edit: return "edit";
     }
 }
 
@@ -113,7 +125,8 @@ final class McpCall {
     bool refused() {
         if (_server.isAllowed(_access))
             return false;
-        fail("The user doesn't allow " ~ _tool ~ " in " ~ _server._name ~ ": only tools that change nothing. Don't try to"
+        fail("The user doesn't allow " ~ _tool ~ " in " ~ _server._name ~ ": only tools that change "
+            ~ (_server.isAllowed(McpAccess.build) ? "no files" : "nothing") ~ ". Don't try to"
             ~ " get around it: ask the user");
         return true;
     }
@@ -695,6 +708,8 @@ unittest {
     assert(McpTool.init.access == McpAccess.max);
 
     assert(readMcpAccess("read", access) && access == McpAccess.read && readMcpAccess("build", access) && access == McpAccess.build);
+    foreach (level; [McpAccess.edit, McpAccess.build, McpAccess.read])
+        assert(readMcpAccess(mcpAccessName(level), access) && access == level);
     assert(!readMcpAccess("", access) && !readMcpAccess("all", access) && access == McpAccess.read);
 }
 

@@ -380,6 +380,98 @@ def test_run_tests(program):
         assert os.path.getsize(beat) == size, "the test still runs"
 
 
+def test_dependencies(program):
+    package = "dlangide-mcptest-package"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        home = os.path.join(directory, "home")
+        os.makedirs(os.path.join(home, ".dlangide"))
+        with open(os.path.join(home, ".dlangide", "settings.json"), "w") as f:
+            f.write('{"mcp": {"allow": "edit"}}')
+        project = os.path.join(directory, "app")
+
+        def write(folder, content):
+            os.makedirs(os.path.join(project, folder, "source"))
+            with open(os.path.join(project, folder, "dub.json"), "w") as f:
+                json.dump(content, f)
+            with open(os.path.join(project, folder, "source", "m.d"), "w") as f:
+                f.write("module m;\n")
+
+        write("", {"name": "app", "targetType": "library", "dependencies": {package: "~>1.0.0"}})
+        # as if DUB had downloaded them for this project
+        for version in "1.0.0", "1.0.1", "1.1.0":
+            write(os.path.join(".dub", "packages", package, version, package), {"name": package, "version": version})
+        write("local", {"name": package})
+        write("other", {"name": "other"})
+        selections = os.path.join(project, "dub.selections.json")
+        with open(selections, "w") as f:
+            json.dump({"fileVersion": 1, "versions": {package: "1.0.0"}}, f)
+        server = Server(program, "--mcp", project, home=home)
+        initialize(server)
+
+        def call(name, /, **arguments):
+            return server.request("tools/call", {"name": name, "arguments": arguments})["result"]
+
+        def change(**arguments):
+            result = call("set_dependency", name=package, **arguments)
+            assert not result["isError"], result
+            return result["structuredContent"]["dependency"]
+
+        def selected():
+            with open(selections) as f:
+                return json.load(f)["versions"]
+
+        listed = call("list_dependencies")["structuredContent"]
+        assert os.path.samefile(listed["file"], selections) and listed["project"] == "app", listed
+        assert listed["dependencies"] == [{
+            "name": package, "direct": True, "version": "1.0.0", "fits": True, "downloadedVersions": ["1.1.0", "1.0.1", "1.0.0"],
+            "requirements": [{"from": "app", "range": "~>1.0.0"}]}], listed
+
+        assert change(version="1.0.1")["version"] == "1.0.1" and selected() == {package: "1.0.1"}, selected()
+        # refused: nothing is changed
+        for arguments, text in (({"version": "1.1.0"}, "allowOutsideRange"), ({"version": "1.0.77"}, "Does the version exist"),
+                                ({"path": "other"}, "is other"), ({"path": "nothing"}, "no DUB project"),
+                                ({"version": "1.0.0", "reset": True}, "one of"), ({}, "one of")):
+            result = call("set_dependency", name=package, **arguments)
+            assert result["isError"] and text in result["content"][0]["text"], (arguments, result)
+            assert selected() == {package: "1.0.1"}, (arguments, selected())
+        assert package in call("set_dependency", name="nothing", reset=True)["content"][0]["text"]
+
+        assert not change(version="1.1.0", allowOutsideRange=True)["fits"] and selected() == {package: "1.1.0"}
+        for path in "local", os.path.join(project, "local"):
+            assert change(path=path)["path"] == "local" and selected() == {package: {"path": "local"}}, selected()
+        change(reset=True)
+        assert selected() == {package: "1.0.1"}, selected()
+
+        # listed while DUB works on a change that it refuses: the IDE keeps the package
+        server.start("tools/call", {"name": "set_dependency", "arguments": {"name": package, "version": "1.0.77"},
+                                    "_meta": {"progressToken": "p"}})
+        change_id = server.last_id
+        server.start("tools/call", {"name": "list_dependencies", "arguments": {}})
+        answers, progress = {}, 0
+        while len(answers) < 2:
+            message = json.loads(server.lines.get(timeout=TIMEOUT))
+            if "id" in message:
+                answers[message["id"]] = message["result"]
+            else:
+                progress += message["method"] == "notifications/progress"
+        assert "Try again" in answers[server.last_id]["content"][0]["text"], answers
+        assert answers[change_id]["isError"] and progress, (answers, progress)
+        used = [p for p in call("workspace_info")["structuredContent"]["projects"] if p["name"] == "app"][0]["dependencies"]
+        assert [d["name"] for d in used] == [package], used
+
+        # the file was changed by another program, or is damaged
+        with open(selections, "w") as f:
+            json.dump({"fileVersion": 1, "versions": {package: "1.0.0"}}, f)
+        assert call("list_dependencies")["structuredContent"]["dependencies"][0]["version"] == "1.0.0"
+        with open(selections, "w") as f:
+            f.write("<<<<<<< HEAD")
+        for tool, arguments in ("list_dependencies", {}), ("set_dependency", {"name": package, "reset": True}):
+            assert "can't be read" in call(tool, **arguments)["content"][0]["text"], tool
+        with open(selections) as f:
+            assert f.read() == "<<<<<<< HEAD"
+        server.close()
+
+
 def test_symbols(program):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         make_project(directory)
@@ -518,12 +610,17 @@ def test_allowed(program):
         return {t["name"]: t["annotations"]["readOnlyHint"] for t in server.request("tools/list")["result"]["tools"]}
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
-        for allow, option in (None, "build"), (None, "read"), ("read", "build"), ("read", None), ("later", None):
+        for allow, option in (None, "build"), (None, "read"), ("read", "build"), ("read", None), ("later", None), \
+                (None, "edit"), ("edit", None), ("edit", "build"), ("edit", "read"):
             folder = os.path.join(directory, "%s-%s" % (allow, option))
             os.mkdir(folder)
-            with open(os.path.join(folder, "settings.json"), "w") as f:
-                json.dump({"mcp": {"allow": allow}} if allow else {}, f)
-            server = Server(program, "--mcp", "--settings-dir=" + folder, *(["--mcp-allow=" + option] if option else []))
+            home = folder + "-home"
+            os.makedirs(os.path.join(home, ".dlangide"))
+            for settings in folder, os.path.join(home, ".dlangide"):
+                with open(os.path.join(settings, "settings.json"), "w") as f:
+                    json.dump({"mcp": {"allow": allow}} if allow else {}, f)
+            server = Server(program, "--mcp", "--settings-dir=" + folder, *(["--mcp-allow=" + option] if option else []),
+                            home=home)
             initialize(server)
             offered = tools(server)
             assert offered["workspace_info"] and offered["get_errors"] and offered["find_symbol"], offered
@@ -531,10 +628,13 @@ def test_allowed(program):
             result = server.request("tools/call", {"name": "build"})["result"]
             assert result["isError"], result
             text = result["content"][0]["text"]
-            if allow or option == "read":
+            if allow in ("read", "later") or option == "read":
                 assert not changing and "doesn't allow build" in text, (changing, text)
             else:
-                assert changing == {"build", "run_tests", "set_build_options"} and "No workspace" in text, (changing, text)
+                edit = {"set_dependency"} if allow == "edit" and option is None else set()
+                assert changing == {"build", "run_tests", "set_build_options"} | edit and "No workspace" in text, (changing, text)
+                result = server.request("tools/call", {"name": "set_dependency", "arguments": {"name": "a", "reset": True}})["result"]
+                assert result["isError"] and ("No workspace" if edit else "that change no files") in result["content"][0]["text"], result
             server.close()
 
         # damaged settings, also after the IDE has saved them; another folder's settings can't allow more than the user's
@@ -765,7 +865,7 @@ def test_same_workspace(program):
 
 def main():
     program = os.path.abspath(sys.argv[1])
-    for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_symbols, test_run_tests, test_command_line, \
+    for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_dependencies, test_symbols, test_run_tests, test_command_line, \
             test_shared_settings, test_same_workspace:
         test(program)
         print(test.__name__, "ok", flush=True)

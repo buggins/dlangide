@@ -245,16 +245,6 @@ private string startFolder(string projectDir, const DependencySelection current)
     return projectDir.dirName;
 }
 
-/// true if git has the file of the folder in its index; false without git
-private bool isTrackedByGit(string dir, string file) {
-    import std.process : Config, execute;
-    try {
-        return execute(["git", "ls-files", "--error-unmatch", "--", file], null, Config.suppressConsole, size_t.max, dir).status == 0;
-    } catch (Exception e) { // git isn't installed: only a hint is missing
-        return false;
-    }
-}
-
 /// asks for a version: one of the downloaded ones, or any other
 private class VersionDialog : Dialog {
     /// called after the dialog closed with OK

@@ -2,6 +2,7 @@
 module dlangide.mcp.session;
 
 import dlangide.mcp.buildoptions;
+import dlangide.mcp.dependencies;
 import dlangide.mcp.server;
 import dlangide.mcp.stdio;
 import dlangide.mcp.symbols : McpSymbolTools;
@@ -25,6 +26,10 @@ interface McpHost {
     void mcpTest(McpCall call, string projectName, int seconds, BuildOptions options);
     /// selects the options in the IDE, all or none, and answers the call
     void mcpSetBuildOptions(McpCall call, string projectName, BuildOptions options);
+    /// answers the call with the dependencies of a project (null: the startup project)
+    void mcpListDependencies(McpCall call, string projectName);
+    /// changes one and answers the call when DUB has ended
+    void mcpSetDependency(McpCall call, string projectName, DependencyArguments arguments);
     /// the compilers set in the preferences, and the one of the startup project (null without a project)
     CompilerInfo[] mcpCompilers(out string selected);
     /// the result of the last build
@@ -164,6 +169,44 @@ final class McpSession {
         };
         errors.run = (McpCall call) { call.succeed(_host.mcpLastBuild()); };
         _server.addTool(errors);
+
+        McpTool dependencies = {
+            name: "list_dependencies",
+            title: "Dependencies",
+            description: "The DUB dependencies of a project, direct and indirect: what dub.selections.json selects (a version, a local"
+                ~ " folder or a repository commit), which versions the packages ask for, and which are downloaded.",
+            inputSchema: LIST_DEPENDENCIES_INPUT_SCHEMA,
+            outputSchema: DEPENDENCIES_SCHEMA,
+            access: McpAccess.read
+        };
+        dependencies.run = (McpCall call) {
+            string project;
+            if (projectArgument(call, project))
+                _host.mcpListDependencies(call, project);
+        };
+        _server.addTool(dependencies);
+
+        McpTool dependency = {
+            name: "set_dependency",
+            title: "Change a dependency",
+            description: "Selects a version or a local folder for a dependency of a project in its dub.selections.json, or lets DUB"
+                ~ " select the version (reset). DUB then downloads what is missing and selects versions for new indirect"
+                ~ " dependencies. If it fails, the file is put back. The project file (dub.json) isn't changed.",
+            inputSchema: SET_DEPENDENCY_INPUT_SCHEMA,
+            outputSchema: SET_DEPENDENCY_SCHEMA,
+            access: McpAccess.edit
+        };
+        dependency.run = (McpCall call) {
+            string project;
+            DependencyArguments arguments;
+            if (!projectArgument(call, project))
+                return;
+            if (string error = readDependencyArguments(call.arguments, arguments))
+                call.fail(error);
+            else
+                _host.mcpSetDependency(call, project, arguments);
+        };
+        _server.addTool(dependency);
 
         foreach (tool; new McpSymbolTools(_host, _uiThread).tools)
             _server.addTool(tool);

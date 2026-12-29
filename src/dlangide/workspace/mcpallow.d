@@ -85,6 +85,8 @@ unittest {
     write(fn, `{"mcp": {"allow": "build"}}`);
     assert(file.access == McpAccess.build);
     assert(file.access == McpAccess.build); // not changed
+    write(fn, `{"mcp": {"allow": "edit"}}`);
+    assert(file.access == McpAccess.edit);
     write(fn, `{"mcp": {"allow": "later"}}`);
     assert(file.access == McpAccess.read && file.value == "later");
     remove(fn);

@@ -4,6 +4,45 @@ module dlangide.workspace.dependencylist;
 import dlangide.workspace.project;
 import dlangide.workspace.selections;
 
+/// what became of a change of the dependencies
+struct DependenciesChange {
+    enum State {
+        done,
+        /// a build or another task runs
+        busy,
+        notWritten,
+        /// something failed, and the old file couldn't be put back
+        undoFailed,
+        /// DUB didn't take the change of the packages in `refused`
+        refused,
+        /// DUB failed, or couldn't be started
+        failed,
+        cancelled,
+        /// another workspace was opened meanwhile
+        otherWorkspace,
+    }
+    State state;
+    /// the project's `dub.selections.json`
+    string filename;
+    const(string)[] refused;
+    /// if it is `done`: other packages with another version
+    const(string)[] alsoChanged;
+    /// ditto: packages without a version now
+    const(string)[] removed;
+    /// ditto: packages whose version doesn't fit the requirements since the change
+    const(string)[] unmet;
+}
+
+/// true if git has the file of the folder in its index; false without git
+bool isTrackedByGit(string dir, string file) {
+    import std.process : Config, execute;
+    try {
+        return execute(["git", "ls-files", "--error-unmatch", "--", file], null, Config.suppressConsole, size_t.max, dir).status == 0;
+    } catch (Exception e) { // git isn't installed: only a hint is missing
+        return false;
+    }
+}
+
 /// a DUB package that a project uses
 struct Dependency {
     string name;
