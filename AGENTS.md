@@ -347,6 +347,9 @@ window opens as usual. Not in the console version.
 - `symbols.d`: the tools for symbols, all through `DCDInterface` in the DCD thread. They read the files as saved, not the
   editors' text, and only files under the projects' folders and import paths. A symbol is given by file, line and name
   (`tools/d/symbollookup.d`): agents count columns badly. Links are followed before the folder check (`tools/realpath.d`).
+  `find_symbol` and `get_source` (#854) use `tools/d/symbolindex.d`: `DCDInterface.findSymbols` keeps the declarations of each file
+  while its size and time stay, next to Open Type's cache. `OutlineSymbol` has attributes, comments and the source's place only in a
+  `FileOutline`, not for the Outline panel.
   `readChangedFiles` in `DCDInterface`: DCD itself doesn't notice changes of modules that are imported only indirectly.
 - `ui/mcpstatus.d`: the icon in the status line (#843), green while a call runs and for half a second after it. The tooltip has the
   client's name (`McpServer.onChange`) and the last tool.

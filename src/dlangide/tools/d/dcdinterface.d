@@ -24,7 +24,8 @@ public import dlangide.tools.d.dcdreferences : ReferenceTarget, SymbolReference;
 import dlangide.tools.d.dcdreferences;
 public import dlangide.tools.d.typeindex : TypeDeclaration;
 import dlangide.tools.d.typeindex;
-import dlangide.tools.d.outline : OutlineSymbol, collectOutlineSafely;
+import dlangide.tools.d.outline : collectFileOutline, collectFileOutlineSafely, collectOutlineSafely, FileOutline, OutlineSymbol;
+import dlangide.tools.d.symbolindex;
 
 enum DCDResult : int {
     SUCCESS,
@@ -179,7 +180,9 @@ class DCDInterface : Thread {
     private DCDTask[] _deferredTasks;
     /// the types of each file read by Open Type, by `fileKey`, kept while the file's size and time stay (DCD thread
     /// only, #750)
-    private CachedTypes[string] _typeCache;
+    private CachedFile!(TypeDeclaration[])[string] _typeCache;
+    /// the same with all declarations, for the tools of an AI agent (#854)
+    private CachedFile!(IndexedSymbol[])[string] _symbolCache;
     /// when the module cache was still empty, and the times of the files `readChangedFiles` has seen since, by `fileKey`
     private SysTime _started;
     private SysTime[string] _fileTimes;
@@ -274,7 +277,7 @@ class DCDInterface : Thread {
     protected void runWaitingTasks() {
         DCDTask task;
         while (_queue.tryGet(task)) {
-            if (cast(FindReferencesTask)task || cast(CollectTypesTask)task)
+            if (cast(FindReferencesTask)task || cast(ReadFilesTask)task)
                 _deferredTasks ~= task;
             else if (task && !task.cancelled)
                 task.execute();
@@ -673,15 +676,39 @@ class DCDInterface : Thread {
         return task;
     }
 
-    /// Open Type's list (#750): the types declared in the files, then in the D files under the import paths
-    class CollectTypesTask : DCDTask {
+    /// reads the files, then the D files under the import paths
+    abstract class ReadFilesTask : DCDTask {
         protected string[] _files;
-        protected CollectTypesCallbacks _callbacks;
 
-        this(CustomEventTarget guiExecutor, string[] importPaths, string[] files, CollectTypesCallbacks callbacks) {
+        this(CustomEventTarget guiExecutor, string[] importPaths, string[] files) {
             super(guiExecutor, importPaths, null, null, 0);
             _files = files;
-            _callbacks = callbacks;
+        }
+
+        protected abstract void readFile(string fileName);
+        /// called from time to time, and at the end (`done == total`)
+        protected abstract void postProgress(size_t done, size_t total);
+
+        /// a value made from the text of a file, from the cache while the file's size and time are as they were
+        protected T cachedFor(T)(ref CachedFile!T[string] cache, string fileName, T delegate(string text) make) {
+            import std.file : DirEntry, read;
+            string key = fileKey(fileName);
+            try {
+                auto entry = DirEntry(fileName);
+                ulong size = entry.size;
+                auto time = entry.timeLastModified;
+                if (auto cached = key in cache)
+                    if (cached.size == size && cached.time == time)
+                        return cached.value;
+                T value = make(withoutByteOrderMark(cast(string)read(fileName)));
+                cache[key] = CachedFile!T(size, time, value);
+                return value;
+            } catch (Exception e) {
+                // swallowed: a file that can't be read is left out, the others are listed
+                Log.w("DCD: skipped ", fileName, ": ", e.msg);
+                cache.remove(key);
+                return T.init;
+            }
         }
 
         override void performRequest() {
@@ -703,46 +730,39 @@ class DCDInterface : Thread {
                     }
                 }
             }
-            TypeDeclaration[] pending;
             MonoTime lastPost = MonoTime.currTime;
             foreach (i, fileName; files) {
                 runWaitingTasks();
                 if (cancelled)
                     return;
-                pending ~= typesOfFile(fileName);
+                readFile(fileName);
                 if (MonoTime.currTime - lastPost > 200.msecs || i + 1 == files.length) {
-                    postProgress(pending, i + 1, files.length);
-                    pending = null;
+                    postProgress(i + 1, files.length);
                     lastPost = MonoTime.currTime;
                 }
             }
             if (!files.length)
-                postProgress(null, 0, 0);
+                postProgress(0, 0);
+        }
+    }
+
+    /// Open Type's list (#750): the types declared in the files, then in the D files under the import paths
+    class CollectTypesTask : ReadFilesTask {
+        protected CollectTypesCallbacks _callbacks;
+        private TypeDeclaration[] _pending;
+
+        this(CustomEventTarget guiExecutor, string[] importPaths, string[] files, CollectTypesCallbacks callbacks) {
+            super(guiExecutor, importPaths, files);
+            _callbacks = callbacks;
         }
 
-        /// the types of a file, from the cache while the file's size and time are as they were
-        protected TypeDeclaration[] typesOfFile(string fileName) {
-            import std.file : DirEntry, read;
-            string key = fileKey(fileName);
-            try {
-                auto entry = DirEntry(fileName);
-                ulong size = entry.size;
-                auto time = entry.timeLastModified;
-                if (auto cached = key in _typeCache)
-                    if (cached.size == size && cached.time == time)
-                        return cached.types;
-                TypeDeclaration[] types = collectTypes(fileName, withoutByteOrderMark(cast(string)read(fileName)));
-                _typeCache[key] = CachedTypes(size, time, types);
-                return types;
-            } catch (Exception e) {
-                // swallowed: a file that can't be read is left out, the others are listed
-                Log.w("DCD open type: skipped ", fileName, ": ", e.msg);
-                _typeCache.remove(key);
-                return null;
-            }
+        protected override void readFile(string fileName) {
+            _pending ~= cachedFor!(TypeDeclaration[])(_typeCache, fileName, (string text) => collectTypes(fileName, text));
         }
 
-        protected void postProgress(TypeDeclaration[] types, size_t done, size_t total) {
+        protected override void postProgress(size_t done, size_t total) {
+            TypeDeclaration[] types = _pending;
+            _pending = null;
             if (_callbacks.onProgress)
                 postToUiThread(() => _callbacks.onProgress(types, done, total));
         }
@@ -751,6 +771,66 @@ class DCDInterface : Thread {
             if (_callbacks.onFinished)
                 _callbacks.onFinished();
         }
+    }
+
+    /// finds declarations by name (#854)
+    class FindSymbolsTask : ReadFilesTask {
+        protected SymbolQuery _query;
+        protected FindSymbolsCallbacks _callbacks;
+        private BestSymbols _best;
+        private SymbolSource[] _sources;
+        private size_t _sourceCount;
+
+        this(CustomEventTarget guiExecutor, string[] importPaths, string[] files, SymbolQuery query, FindSymbolsCallbacks callbacks) {
+            super(guiExecutor, importPaths, files);
+            _query = query;
+            _callbacks = callbacks;
+        }
+
+        protected override void readFile(string fileName) {
+            import dlangide.mcp.server : validText;
+            import std.algorithm : count;
+            import std.file : read;
+            if (_callbacks.isAllowed && !_callbacks.isAllowed(fileName))
+                return;
+            const(IndexedSymbol)[] symbols = cachedFor!(IndexedSymbol[])(_symbolCache, fileName,
+                (string text) => indexedSymbols(fileName, collectFileOutline(fileName, validText(text))));
+            if (_callbacks.onFound) {
+                foreach (ref s; symbols)
+                    _best.add(s, _query.rank(s), _callbacks.limit);
+                return;
+            }
+            immutable size_t found = symbols.count!(s => _query.matches(s));
+            _sourceCount += found;
+            if (!found || _sources.length >= _callbacks.limit)
+                return;
+            try {
+                _sources ~= symbolSources(fileName, validText(withoutByteOrderMark(cast(string)read(fileName))), _query);
+            } catch (Exception e) {
+                // swallowed: the file was deleted meanwhile; the others are listed
+                Log.w("DCD: skipped ", fileName, ": ", e.msg);
+            }
+        }
+
+        protected override void postProgress(size_t done, size_t total) {
+            if (_callbacks.onProgress)
+                postToUiThread(() => _callbacks.onProgress(done, total));
+        }
+
+        override void postResults() {
+            if (_callbacks.onFound)
+                _callbacks.onFound(_best.symbols, _best.count);
+            else
+                _callbacks.onSources(_sources.length > _callbacks.limit ? _sources[0 .. _callbacks.limit] : _sources, _sourceCount);
+        }
+    }
+
+    /// finds the declarations in `files`, then in the D files under `importPaths`, that match or have the name of the query
+    DCDTask findSymbols(CustomEventTarget guiExecutor, string[] importPaths, string[] files, SymbolQuery query,
+            FindSymbolsCallbacks callbacks) {
+        auto task = new FindSymbolsTask(guiExecutor, importPaths, files, query, callbacks);
+        _queue.put(task);
+        return task;
     }
 
     /// collects Open Type's list (#750): the types declared in `files` (the workspace's D files, listed first), then
@@ -767,35 +847,44 @@ class DCDInterface : Thread {
     /// called in the UI thread, never after the task is cancelled
     DCDTask outline(CustomEventTarget guiExecutor, string fileName, string content,
             void delegate(OutlineSymbol[] symbols) callback) {
-        static class OutlineTask : DCDTask {
-            protected void delegate(OutlineSymbol[] symbols) _callback;
-            protected OutlineSymbol[] _symbols;
-            this(CustomEventTarget guiExecutor, string fileName, string content,
-                    void delegate(OutlineSymbol[] symbols) callback) {
+        return parse!(collectOutlineSafely)(guiExecutor, fileName, content, callback);
+    }
+
+    /// ditto, with the details for an AI agent (#854)
+    DCDTask fileOutline(CustomEventTarget guiExecutor, string fileName, string content, void delegate(FileOutline) callback) {
+        return parse!(collectFileOutlineSafely)(guiExecutor, fileName, content, callback);
+    }
+
+    /// the result of `collect` for one file
+    private DCDTask parse(alias collect, T)(CustomEventTarget guiExecutor, string fileName, string content, void delegate(T) callback) {
+        static class ParseTask : DCDTask {
+            protected void delegate(T) _callback;
+            protected T _result;
+            this(CustomEventTarget guiExecutor, string fileName, string content, void delegate(T) callback) {
                 super(guiExecutor, null, fileName, content, 0);
                 _callback = callback;
             }
             override void createRequest() {} // no DCD request: the file is parsed alone
             override void performRequest() {
-                _symbols = collectOutlineSafely(_filename, _content);
+                _result = collect(_filename, _content);
             }
             override void postResults() {
                 if (_callback)
-                    _callback(_symbols);
+                    _callback(_result);
             }
         }
-        auto task = new OutlineTask(guiExecutor, fileName, content, callback);
+        auto task = new ParseTask(guiExecutor, fileName, content, callback);
         _queue.put(task);
         return task;
     }
 }
 
-/// a file's types in `DCDInterface`'s cache, with the size and time the file had
-private struct CachedTypes {
+/// what was made from a file in a cache of `DCDInterface`, with the size and time the file had
+private struct CachedFile(T) {
     import std.datetime : SysTime;
     ulong size;
     SysTime time;
-    TypeDeclaration[] types;
+    T value;
 }
 
 /// the `.d` and `.di` files under a directory, sorted; directories starting with "." (.dub, .git) and links to
@@ -858,6 +947,19 @@ struct CollectTypesCallbacks {
     void delegate(TypeDeclaration[] types, size_t done, size_t total) onProgress;
     /// the list is complete (not called if the task was cancelled)
     void delegate() onFinished;
+}
+
+/// the callbacks of `DCDInterface.findSymbols`, called in the UI thread; either `onFound` or `onSources`
+struct FindSymbolsCallbacks {
+    /// at most so many are given to `onFound` or `onSources`
+    size_t limit;
+    /// false for a file that must not be read; called in the DCD thread
+    bool delegate(string fileName) isAllowed;
+    void delegate(size_t done, size_t total) onProgress;
+    /// the best matches; `count`: all that were found
+    void delegate(IndexedSymbol[] symbols, size_t count) onFound;
+    /// the declarations with exactly this name, with their source
+    void delegate(SymbolSource[] sources, size_t count) onSources;
 }
 
 /// the callbacks of `DCDInterface.findReferences`, called in the UI thread in this order
