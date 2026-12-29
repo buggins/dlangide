@@ -135,7 +135,7 @@ final class McpSymbolTools {
         McpTool tool(string name, string title, string description, string inputSchema, string outputSchema,
                 void delegate(McpCall) run) {
             McpTool res = {name: name, title: title, description: description, inputSchema: inputSchema,
-                outputSchema: outputSchema, readOnly: true, run: run};
+                outputSchema: outputSchema, access: McpAccess.read, run: run};
             return res;
         }
         return [

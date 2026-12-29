@@ -1,5 +1,6 @@
 module dlangide.workspace.idesettings;
 
+import dlangide.workspace.mcpallow : mcpAllowValue;
 import dlangide.workspace.settingsmerge;
 import dlangui.core.settings;
 import dlangui.core.i18n;
@@ -29,6 +30,9 @@ class IDESettings : SharedSettingsFile {
     }
 
     override protected void setDefaults() {
+        // not setStringDef(): something damaged must not become the default, which allows more. First, as the lines below replace
+        // what isn't an object
+        mcpAllow = unreadable ? "read" : _loaded ? mcpAllowValue(_setting) : "build";
         Setting ed = editorSettings();
         ed.setBooleanDef("useSpacesForTabs", true);
         ed.setIntegerDef("tabSize", 4);
@@ -402,6 +406,16 @@ class IDESettings : SharedSettingsFile {
         return _setting.objectByPath("common", true).getBoolean("saveBeforeBuild", false);
     }
 
+    /// what an AI agent can do (#807), see McpAllowFile for reading it
+    private @property void mcpAllow(string value) {
+        _setting.objectByPath("mcp", true).setString("allow", value);
+    }
+
+    /// the user has chosen `mcp/allow`: save() writes it also if this IDE didn't know that another one had changed it
+    void mcpAllowChosen() {
+        forgetSaved("mcp", "allow");
+    }
+
     /// how many recently closed files File > Recently closed files keeps, 0 to 30; 0 turns it off (#331)
     @property int closedFilesCount() {
         return limitInt(_setting.objectByPath("common", true).getInteger("closedFilesCount", DEFAULT_CLOSED_FILES_COUNT),
@@ -488,6 +502,23 @@ unittest {
     fourth.updateDefaults();
     assert(!exists(fn ~ ".bak") && fourth.save());
     assert(readText(fn ~ ".bak") == "{ broken" && new IDESettings(fn).loaded);
+    // what an agent can do: the file couldn't be read, damaged, a newer version's
+    assert(mcpAllowValue(new IDESettings(fn).setting) == "read");
+    foreach (text, allowed; [`{}`: "build", `[]`: "read", `null`: "read", `{"mcp": "x"}`: "read", `{"mcp": {"allow": 1}}`: "read", `{"mcp": {"allow": "later"}}`: "later"]) {
+        write(fn, text);
+        start(fn);
+        assert(mcpAllowValue(new IDESettings(fn).setting) == allowed, text);
+    }
+    remove(fn); // the first start
+    start(fn);
+    assert(mcpAllowValue(new IDESettings(fn).setting) == "build");
+    // chosen here, after another IDE had changed it
+    write(fn, `{"mcp": {"allow": "build"}}`);
+    IDESettings fifth = start(fn);
+    write(fn, `{"mcp": {"allow": "read"}}`);
+    fifth.mcpAllow = "build";
+    fifth.mcpAllowChosen();
+    assert(fifth.save() && mcpAllowValue(new IDESettings(fn).setting) == "build");
 }
 
 // an empty field in the preferences means the program in PATH (#851)

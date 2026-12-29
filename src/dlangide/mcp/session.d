@@ -13,6 +13,8 @@ import std.json;
 
 /// what the server needs from the IDE; called in the UI thread
 interface McpHost {
+    /// what the user allows now
+    @property McpAccess mcpAllowed();
     /// the open workspace, null if there is none
     @property Workspace mcpWorkspace();
     /// reads the projects' configurations again: the agent can have changed their files
@@ -54,11 +56,17 @@ final class McpSession {
         _server = new McpServer("DlangIDE", ideVersion, "DlangIDE is an IDE for the D programming language. The tools work on"
             ~ " the workspace that is open in it. File names are absolute.", &_stdio.send);
         _server.onChange = () { _host.mcpStateChanged(_server.clientName, _server.lastTool, _server.busy); };
+        _server.allowed = () => _host.mcpAllowed;
         addTools();
     }
 
     void start() {
         _stdio.start();
+    }
+
+    /// see McpServer.checkAllowed(); to be called in the UI thread
+    void checkAllowed() {
+        _server.checkAllowed();
     }
 
     /// the window closes: to be called in the UI thread
@@ -89,7 +97,7 @@ final class McpSession {
                 ~ " selected compiler and dependencies (name, version, source folders), and the build types. Use it to find out what belongs to the workspace and where"
                 ~ " the sources of a used library are.",
             outputSchema: WORKSPACE_INFO_SCHEMA,
-            readOnly: true
+            access: McpAccess.read
         };
         info.run = (McpCall call) {
             _host.mcpReadConfigurations();
@@ -104,7 +112,8 @@ final class McpSession {
                 ~ " type selected there unless others are given for this build, and returns the errors, warnings and deprecations with their places in the files. Unsaved changes of the"
                 ~ " user are saved first. Runs the commands in the project's dub.json, if any.",
             inputSchema: BUILD_INPUT_SCHEMA,
-            outputSchema: BUILD_SCHEMA
+            outputSchema: BUILD_SCHEMA,
+            access: McpAccess.build
         };
         build.run = &runBuild;
         _server.addTool(build);
@@ -116,7 +125,8 @@ final class McpSession {
                 ~ " failures with their places in the files. A module's tests end at its first failure. Unsaved changes of the user are"
                 ~ " saved first.",
             inputSchema: TEST_INPUT_SCHEMA,
-            outputSchema: TEST_SCHEMA
+            outputSchema: TEST_SCHEMA,
+            access: McpAccess.build
         };
         tests.run = &runTests;
         _server.addTool(tests);
@@ -127,7 +137,7 @@ final class McpSession {
             description: "The D compilers DlangIDE can build with: whether they are installed, their paths and versions, and the one"
                 ~ " selected for the startup project.",
             outputSchema: COMPILERS_SCHEMA,
-            readOnly: true
+            access: McpAccess.read
         };
         compilers.run = &listCompilers;
         _server.addTool(compilers);
@@ -138,7 +148,8 @@ final class McpSession {
             description: "Changes the compiler and configuration of a project, and the build type of all projects, that are selected in"
                 ~ " DlangIDE, also for the user's builds. What is left out stays. For a single build use the parameters of `build`.",
             inputSchema: BUILD_OPTIONS_INPUT_SCHEMA,
-            outputSchema: BUILD_OPTIONS_SCHEMA
+            outputSchema: BUILD_OPTIONS_SCHEMA,
+            access: McpAccess.build
         };
         options.run = &setBuildOptions;
         _server.addTool(options);
@@ -149,7 +160,7 @@ final class McpSession {
             description: "The errors, warnings and deprecations of the last build in DlangIDE, also of one the user started, without"
                 ~ " building. The lines follow changes saved in DlangIDE since then.",
             outputSchema: LAST_BUILD_SCHEMA,
-            readOnly: true
+            access: McpAccess.read
         };
         errors.run = (McpCall call) { call.succeed(_host.mcpLastBuild()); };
         _server.addTool(errors);

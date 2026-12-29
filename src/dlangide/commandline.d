@@ -1,11 +1,13 @@
 /// The command line of DlangIDE, see COMMAND_LINE_HELP
 module dlangide.commandline;
 
+import dlangide.mcp.server : McpAccess, readMcpAccess;
 import dlangui.core.logger : LogLevel;
 
 /// follows the message about a wrong command line
 immutable string COMMAND_LINE_HELP = "Usage: dlangide [options] [workspace, project file or folder]\n"
     ~ "  --mcp               serve an AI agent on stdin and stdout\n"
+    ~ "  --mcp-allow=<what>  read: the agent can't build or run anything; build: as the preferences allow\n"
     ~ "  --log-file=<file>   write the log to this file\n"
     ~ "  --log-level=<level> error, warn, info, debug or trace\n"
     ~ "  --settings-dir=<folder> use the settings in this folder; one without settings gets a copy of yours\n"
@@ -17,6 +19,8 @@ struct IDECommandLine {
     string workspace;
     /// serve an AI agent on stdin and stdout (#807)
     bool mcp;
+    /// the most the agent can do, also if the preferences allow more
+    McpAccess mcpAllow = McpAccess.max;
     /// null: the user's settings
     string settingsDir;
     /// null: the default log
@@ -63,8 +67,9 @@ unittest {
 
 /// `args`: without the program's name
 IDECommandLine parseCommandLine(const(string)[] args) {
-    import std.algorithm : findSplit, startsWith;
+    import std.algorithm : findSplit, min, startsWith;
     IDECommandLine res;
+    bool hasAllow;
     foreach (arg; args) {
         if (!arg.startsWith("-") || arg.startsWith("-psn_")) { // macOS adds -psn_... when Finder starts a program
             if (!res.workspace && !arg.startsWith("-"))
@@ -79,6 +84,13 @@ IDECommandLine parseCommandLine(const(string)[] args) {
                     res.error = "Unknown option " ~ arg ~ ". Supported: --mcp, --mcp=stdio";
                 else
                     res.mcp = true;
+                break;
+            case "--mcp-allow":
+                hasAllow = true;
+                McpAccess allow;
+                if (!readMcpAccess(value, allow))
+                    res.error = "--mcp-allow must be read or build";
+                res.mcpAllow = min(res.mcpAllow, allow); // given twice: the lower one
                 break;
             case "--log-file":
                 if (value.length)
@@ -104,6 +116,8 @@ IDECommandLine parseCommandLine(const(string)[] args) {
         if (res.error)
             return res;
     }
+    if (hasAllow && !res.mcp)
+        res.error = "--mcp-allow is for --mcp";
     return res;
 }
 
@@ -132,13 +146,18 @@ unittest {
     assert(parseCommandLine(["--mcp=stdio", "dir"]) == line("dir", true));
     assert(parseCommandLine(["dir", "--mcp"]) == line("dir", true));
     assert(parseCommandLine(["-psn_0_12345", "dir"]) == line("dir"));
-    foreach (wrong; ["--mcp=http", "--mcp=", "--mcpx", "--log-file", "--log-file=", "--log-level", "--log-level=loud", "--settings-dir=", "-x", "--help"]) {
+    foreach (wrong; ["--mcp=http", "--mcp=", "--mcpx", "--mcp-allow", "--mcp-allow=all", "--mcp-allow=read", "--log-file", "--log-file=", "--log-level", "--log-level=loud", "--settings-dir=", "-x", "--help"]) {
         IDECommandLine res = parseCommandLine([wrong, "dir"]);
         assert(res.error.length && !res.mcp && !res.hasLogLevel, wrong);
     }
     assert(parseCommandLine(["--what"]).error.canFind("--what"));
 
     assert(parseCommandLine(["--settings-dir=s", "dir"]).settingsDir == "s");
+    assert(parseCommandLine(["--mcp"]).mcpAllow == McpAccess.build);
+    IDECommandLine allow = parseCommandLine(["--mcp-allow=read", "--mcp"]);
+    assert(!allow.error && allow.mcp && allow.mcpAllow == McpAccess.read);
+    foreach (args; [["--mcp", "--mcp-allow=read", "--mcp-allow=build"], ["--mcp", "--mcp-allow=build", "--mcp-allow=read"]])
+        assert(parseCommandLine(args).mcpAllow == McpAccess.read);
     IDECommandLine log = parseCommandLine(["--log-file=a=b.log", "--log-level=trace", "dir"]);
     assert(!log.error && log.logFile == "a=b.log" && log.hasLogLevel && log.logLevel == LogLevel.Trace && log.workspace == "dir");
 }

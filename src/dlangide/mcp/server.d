@@ -31,6 +31,23 @@ JSONValue emptyJsonObject() {
     return JSONValue(members);
 }
 
+/// what the user lets the agent do; a tool needs one of these
+enum McpAccess {
+    /// it changes nothing
+    read,
+    /// it also builds, runs programs and changes the build options
+    build,
+}
+
+/// true for "read" and "build"
+bool readMcpAccess(string name, out McpAccess access) {
+    switch (name) {
+        case "read": access = McpAccess.read; return true;
+        case "build": access = McpAccess.build; return true;
+        default: return false;
+    }
+}
+
 /// a tool offered to the agent
 struct McpTool {
     string name;
@@ -39,8 +56,8 @@ struct McpTool {
     /// JSON schemas; `outputSchema` can be null
     string inputSchema = `{"type": "object", "additionalProperties": false}`;
     string outputSchema;
-    /// it changes nothing: the agent's program needn't ask the user
-    bool readOnly;
+    /// `read`: the agent's program needn't ask the user. The highest one if a tool doesn't say it
+    McpAccess access = McpAccess.max;
     /// runs the tool; the call can be answered later
     void delegate(McpCall call) run;
 }
@@ -53,13 +70,17 @@ final class McpCall {
     private bool _done;
     private JSONValue _progressToken;
     private int _progress;
+    private string _tool;
+    private McpAccess _access;
     /// always an object
     JSONValue arguments;
     /// called when the client cancels the call or is gone
     void delegate() onCancel;
 
-    private this(McpServer server, JSONValue id, bool modern, JSONValue arguments, JSONValue progressToken) {
+    private this(McpServer server, JSONValue id, bool modern, JSONValue arguments, JSONValue progressToken, ref McpTool tool) {
         _progressToken = progressToken;
+        _tool = tool.name;
+        _access = tool.access;
         _server = server;
         _id = id;
         _modern = modern;
@@ -86,6 +107,15 @@ final class McpCall {
     /// the tool failed: `message` tells the agent why
     void fail(string message) {
         finish(validText(message), true, null);
+    }
+
+    /// the user doesn't allow the tool (any more): fails the call then. For a call that has waited, too
+    bool refused() {
+        if (_server.isAllowed(_access))
+            return false;
+        fail("The user doesn't allow " ~ _tool ~ " in " ~ _server._name ~ ": only tools that change nothing. Don't try to"
+            ~ " get around it: ask the user");
+        return true;
     }
 
     /// tells a client that asked for it that the call goes on
@@ -133,6 +163,11 @@ final class McpServer {
     private string _instructions;
     private void delegate(string line) _send;
     private McpTool[] _tools;
+    /// what the user allows, asked for each request: tools above it aren't offered. Null: everything
+    McpAccess delegate() allowed;
+    /// a client with handshake has the list of tools, for `_listedAccess`
+    private bool _listed;
+    private McpAccess _listedAccess;
     private McpCall[] _calls;
     /// `initialize` was answered: requests without a protocol version are fine
     private bool _initialized;
@@ -179,6 +214,21 @@ final class McpServer {
 
     void addTool(McpTool tool) {
         _tools ~= tool;
+    }
+
+    private bool isAllowed(McpAccess access) {
+        return !allowed || access <= allowed();
+    }
+
+    /// to be called now and then: tells the client if the user allows more or less than when it asked for the tools
+    void checkAllowed() {
+        if (!_listed || !allowed)
+            return; // a client without handshake asks again by itself, see addCacheHints()
+        McpAccess now = allowed();
+        if (now == _listedAccess)
+            return;
+        _listedAccess = now;
+        send(JSONValue(["jsonrpc": JSONValue("2.0"), "method": JSONValue("notifications/tools/list_changed")]));
     }
 
     /// handles a line received from the client
@@ -284,8 +334,8 @@ final class McpServer {
             readClientInfo("io.modelcontextprotocol/clientInfo" in *meta);
         if (method == "server/discover" && modern) {
             JSONValue result = ["supportedVersions": JSONValue(MCP_VERSIONS ~ MCP_HANDSHAKE_VERSIONS),
-                "capabilities": capabilitiesJson(), "instructions": JSONValue(_instructions)];
-            addCacheHints(result);
+                "capabilities": JSONValue(["tools": emptyJsonObject()]), "instructions": JSONValue(_instructions)];
+            addCacheHints(result, 300_000);
             sendResult(id, modern, result);
         } else if (method == "ping" && !modern) {
             sendResult(id, modern, emptyJsonObject());
@@ -309,23 +359,31 @@ final class McpServer {
         string protocol = MCP_HANDSHAKE_VERSIONS.canFind(requested.str) ? requested.str : MCP_HANDSHAKE_VERSIONS[0];
         _initialized = true;
         readClientInfo("clientInfo" in params);
-        sendResult(id, false, JSONValue(["protocolVersion": JSONValue(protocol), "capabilities": capabilitiesJson(),
+        sendResult(id, false, JSONValue(["protocolVersion": JSONValue(protocol),
+            "capabilities": JSONValue(["tools": JSONValue(["listChanged": JSONValue(true)])]),
             "serverInfo": serverInfoJson(), "instructions": JSONValue(_instructions)]));
     }
 
     private void listTools(JSONValue id, bool modern) {
         JSONValue[] tools;
+        immutable McpAccess access = allowed ? allowed() : McpAccess.max;
+        if (!modern) {
+            _listed = true;
+            _listedAccess = access;
+        }
         foreach (ref tool; _tools) {
+            if (tool.access > access)
+                continue;
             JSONValue t = ["name": JSONValue(tool.name), "title": JSONValue(tool.title),
                 "description": JSONValue(tool.description), "inputSchema": parseJSON(tool.inputSchema),
-                "annotations": JSONValue(["readOnlyHint": JSONValue(tool.readOnly)])];
+                "annotations": JSONValue(["readOnlyHint": JSONValue(tool.access == McpAccess.read)])];
             if (tool.outputSchema)
                 t["outputSchema"] = parseJSON(tool.outputSchema);
             tools ~= t;
         }
         JSONValue result = ["tools": JSONValue(tools)];
         if (modern)
-            addCacheHints(result);
+            addCacheHints(result, 5000); // the user can allow more or less at any time
         sendResult(id, modern, result);
     }
 
@@ -351,10 +409,13 @@ final class McpServer {
                 if (meta.type == JSONType.object)
                     if (JSONValue* token = "progressToken" in *meta)
                         progressToken = *token;
-            McpCall call = new McpCall(this, id, modern, arguments, progressToken);
+            McpCall call = new McpCall(this, id, modern, arguments, progressToken, tool);
             _calls ~= call;
             _lastTool = tool.name;
             changed();
+            // an agent keeps the list of tools it got before the user changed the setting
+            if (call.refused)
+                return;
             try {
                 tool.run(call);
             } catch (Exception e) { // the agent gets the message, the connection goes on
@@ -372,17 +433,13 @@ final class McpServer {
         changed();
     }
 
-    private JSONValue capabilitiesJson() {
-        return JSONValue(["tools": emptyJsonObject()]);
-    }
-
     private JSONValue serverInfoJson() {
         return JSONValue(["name": JSONValue(_name), "version": JSONValue(_version)]);
     }
 
-    /// the tools don't change while the server runs; five minutes, for a client that keeps them longer than that
-    private static void addCacheHints(ref JSONValue result) {
-        result["ttlMs"] = JSONValue(300_000);
+    /// how long the client can use the result without asking again
+    private static void addCacheHints(ref JSONValue result, int milliseconds) {
+        result["ttlMs"] = JSONValue(milliseconds);
         result["cacheScope"] = JSONValue("public");
     }
 
@@ -422,14 +479,14 @@ version (unittest) private struct TestClient {
 
     void start() {
         server = new McpServer("Test", "v1", "Use it", (string line) { lines ~= line; });
-        McpTool echo = {name: "echo", title: "Echo", description: "Returns its arguments", readOnly: true,
+        McpTool echo = {name: "echo", title: "Echo", description: "Returns its arguments", access: McpAccess.read,
             outputSchema: `{"type": "object"}`};
         echo.run = (McpCall call) { call.succeed(JSONValue(["got": call.arguments])); };
         server.addTool(echo);
-        McpTool later = {name: "later", title: "Later", description: "Is answered later"};
+        McpTool later = {name: "later", title: "Later", description: "Is answered later", access: McpAccess.build};
         later.run = (McpCall call) { lastCall = call; };
         server.addTool(later);
-        McpTool broken = {name: "broken", title: "Broken", description: "Throws"};
+        McpTool broken = {name: "broken", title: "Broken", description: "Throws", access: McpAccess.build};
         broken.run = (McpCall call) { throw new Exception("no luck"); };
         server.addTool(broken);
     }
@@ -579,6 +636,46 @@ unittest {
     r = client.askModern("tools/call", `"name": "broken"`);
     assert(r["result"]["isError"].boolean);
     assert(client.askModern("tools/call", `"name": "none"`)["error"]["code"].integer == McpError.InvalidParams);
+}
+
+/// what the user allows, also when it changes
+unittest {
+    import std.algorithm : canFind;
+    TestClient client;
+    client.start();
+    McpAccess access = McpAccess.read;
+    client.server.allowed = () => access;
+    JSONValue r = client.askModern("tools/list");
+    assert(r["result"]["tools"].array.length == 1 && r["result"]["tools"][0]["name"].str == "echo");
+    assert(!client.askModern("tools/call", `"name": "echo"`)["result"]["isError"].boolean);
+    r = client.askModern("tools/call", `"name": "later"`);
+    assert(r["result"]["isError"].boolean && r["result"]["content"][0]["text"].str.canFind("doesn't allow later"));
+    assert(!client.lastCall && !client.server.busy);
+    access = McpAccess.build;
+    assert(client.askModern("tools/list")["result"]["tools"].array.length == 3);
+    assert(client.askModern("tools/call", `"name": "later"`).isNull && client.lastCall);
+    // changed while the call waits
+    assert(!client.lastCall.refused && !client.lastCall.done);
+    access = McpAccess.read;
+    assert(client.lastCall.refused && client.lastCall.done && client.lines[$ - 1].canFind("doesn't allow later"));
+
+    // only a client that has the list with handshake is told, once for each change
+    size_t sent = client.lines.length;
+    client.server.checkAllowed();
+    client.ask(`{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}`);
+    assert(parseJSON(client.lines[$ - 1])["result"]["capabilities"]["tools"]["listChanged"].boolean);
+    client.server.checkAllowed();
+    client.ask(`{"jsonrpc": "2.0", "id": 2, "method": "tools/list"}`);
+    client.server.checkAllowed();
+    assert(client.lines.length == sent + 2);
+    access = McpAccess.build;
+    client.server.checkAllowed();
+    client.server.checkAllowed();
+    assert(client.lines.length == sent + 3 && parseJSON(client.lines[$ - 1])["method"].str == "notifications/tools/list_changed");
+    assert(McpTool.init.access == McpAccess.max);
+
+    assert(readMcpAccess("read", access) && access == McpAccess.read && readMcpAccess("build", access) && access == McpAccess.build);
+    assert(!readMcpAccess("", access) && !readMcpAccess("all", access) && access == McpAccess.read);
 }
 
 /// messages that aren't valid

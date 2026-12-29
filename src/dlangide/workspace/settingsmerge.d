@@ -66,6 +66,12 @@ class SharedSettingsFile : SettingsFile {
         _loadFailed = false;
     }
 
+    /// in setDefaults(): there is a file, but it couldn't be read
+    protected final @property bool unreadable() {
+        import std.file : exists;
+        return _loadFailed && _filename.exists;
+    }
+
     /// override to add default values if missing
     protected void setDefaults() {
     }

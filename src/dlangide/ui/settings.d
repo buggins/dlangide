@@ -1,5 +1,6 @@
 module dlangide.ui.settings;
 
+import dlangui.core.config : BACKEND_GUI;
 import dlangui.core.settings;
 import dlangui.core.i18n;
 import dlangui.graphics.fonts;
@@ -167,6 +168,13 @@ SettingsPage createSettingsPages(ShortcutModel shortcuts, string shortcutPresetD
     common.addCheckbox("common/autoBuild", UIString.fromId("OPTION_AUTO_BUILD"c));
     common.addNumberEdit("common/closedFilesCount", UIString.fromId("OPTION_CLOSED_FILES_COUNT"c), 0,
         MAX_CLOSED_FILES_COUNT, DEFAULT_CLOSED_FILES_COUNT);
+
+    static if (BACKEND_GUI) { // the console version has no MCP server
+        SettingsPage mcp = res.addChild("mcp", UIString.fromId("OPTION_MCP"c));
+        mcp.addStringComboBox("mcp/allow", UIString.fromId("OPTION_MCP_ALLOW"c), [
+                StringListValue("read", "OPTION_MCP_ALLOW_READ"c),
+                StringListValue("build", "OPTION_MCP_ALLOW_BUILD"c)]);
+    }
 
     res.addChild(new ShortcutsPage("shortcuts", UIString.fromId("OPTION_SHORTCUTS"c), shortcuts, shortcutPresetDir));
 

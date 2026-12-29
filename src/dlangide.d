@@ -274,7 +274,7 @@ extern (C) int UIAppMain(string[] args) {
         // restore window state, size, position
         frame.restoreUIStateOnStartup();
         if (commandLine.mcp)
-            frame.startMcpServer(mcpStreams);
+            frame.startMcpServer(mcpStreams, commandLine.mcpAllow);
 
         //jsonTest();
 
