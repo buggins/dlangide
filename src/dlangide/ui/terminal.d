@@ -810,13 +810,24 @@ class TerminalWidget : WidgetGroup, OnScrollHandler {
         }
     }
 
-    /// keys the terminal leaves to the frame: Ctrl+Alt+PageDown/PageUp (next/previous tab, #141), and Cmd+Alt with
-    /// them (dlangui adds a Cmd variant of Ctrl shortcuts on macOS); the terminal doesn't encode these modifiers, the
-    /// program got a plain PageDown/PageUp
+    /// keys the terminal leaves to the frame: Alt+Enter (full screen, #326), Ctrl+Alt+PageDown/PageUp (next/previous
+    /// tab, #141), and Cmd+Alt with them (dlangui adds a Cmd variant of Ctrl shortcuts on macOS); the terminal doesn't encode these modifiers, the
+    /// program got a plain Enter or PageDown/PageUp
     static bool isFrameKey(uint keyCode, uint flags) {
         immutable uint mods = flags & KeyFlag.MainFlags;
+        if (keyCode == KeyCode.RETURN)
+            return mods == KeyFlag.Alt;
         return (keyCode == KeyCode.PAGEUP || keyCode == KeyCode.PAGEDOWN)
             && (mods == (KeyFlag.Control | KeyFlag.Alt) || mods == (KeyFlag.Menu | KeyFlag.Alt));
+    }
+
+    /// whether an action of `w` or of a widget around it, e.g. of the main menu, has this shortcut: without one,
+    /// Alt+Enter goes to the program (#326)
+    static bool isShortcut(Widget w, uint keyCode, uint flags) {
+        for (; w; w = w.parent)
+            if (w.findKeyAction(keyCode, flags))
+                return true;
+        return false;
     }
 
     /// true for the keys other than characters that `onKeyEvent()` sends to the program, with or without Shift, Ctrl etc.
@@ -845,7 +856,8 @@ class TerminalWidget : WidgetGroup, OnScrollHandler {
 
     override bool onKeyEvent(KeyEvent event) {
         if ((event.action == KeyAction.KeyDown || event.action == KeyAction.KeyUp)
-                && isFrameKey(event.keyCode, event.flags))
+                && isFrameKey(event.keyCode, event.flags)
+                && (event.keyCode != KeyCode.RETURN || isShortcut(this, event.keyCode, event.flags)))
             return super.onKeyEvent(event);
         // Ctrl+letter goes to the program as a control character (Ctrl+C interrupts it, Ctrl+D ends its input)
         // instead of reaching the frame's actions (Copy, Undo, ...) (#539)
@@ -1593,4 +1605,23 @@ unittest {
     assert(!TerminalWidget.isFrameKey(KeyCode.HOME, KeyFlag.Control | KeyFlag.Alt));
     assert(TerminalWidget.isFrameKey(KeyCode.PAGEDOWN, KeyFlag.Menu | KeyFlag.Alt)); // Cmd+Alt on macOS
     assert(!TerminalWidget.isFrameKey(KeyCode.PAGEDOWN, KeyFlag.Menu));
+    // full screen (#326)
+    assert(TerminalWidget.isFrameKey(KeyCode.RETURN, KeyFlag.Alt | KeyFlag.LAlt));
+    assert(!TerminalWidget.isFrameKey(KeyCode.RETURN, 0) && !TerminalWidget.isFrameKey(KeyCode.RETURN, KeyFlag.Shift));
+    assert(!TerminalWidget.isFrameKey(KeyCode.RETURN, KeyFlag.Control | KeyFlag.Alt));
+    import dlangui.widgets.styles : currentTheme, createDefaultTheme;
+    bool themeCreated = currentTheme is null;
+    if (themeCreated)
+        currentTheme = createDefaultTheme();
+    scope(exit) {
+        if (themeCreated)
+            currentTheme = null;
+    }
+    auto frame = new WidgetGroup();
+    scope(exit) destroy(frame);
+    Widget inner = frame.addChild(new Widget());
+    assert(!TerminalWidget.isShortcut(inner, KeyCode.RETURN, KeyFlag.Alt));
+    frame.acceleratorMap.add([new Action(1, "full screen"c, null, KeyCode.RETURN, KeyFlag.Alt)]);
+    assert(TerminalWidget.isShortcut(inner, KeyCode.RETURN, KeyFlag.Alt));
+    assert(!TerminalWidget.isShortcut(inner, KeyCode.RETURN, 0));
 }

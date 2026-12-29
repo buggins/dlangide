@@ -1,6 +1,7 @@
 module dlangide.ui.commands;
 
 public import dlangui.core.events;
+import dlangui.widgets.appframe : NO_SHORTCUT;
 import dlangui.widgets.editors;
 import dlangui.core.settings : Setting;
 
@@ -145,6 +146,8 @@ enum IDEActions : int {
     GotoPrevError,
     /// Project > Dependencies: versions and local folders (#844)
     ProjectDependencies,
+    /// View > Full screen (#326)
+    ViewToggleFullscreen,
 }
 
 __gshared static this() {
@@ -264,6 +267,7 @@ const Action ACTION_VIEW_TOGGLE_SHOW_WHITESPACES = (new Action(IDEActions.ViewTo
 const Action ACTION_VIEW_TOGGLE_TAB_POSITIONS = (new Action(IDEActions.ViewToggleTabPositionMarks, "MENU_VIEW_SHOW_TAB_POSITIONS"c, null));
 const Action ACTION_VIEW_TOGGLE_TOOLBAR = (new Action(IDEActions.ViewToggleToolbar, "MENU_VIEW_SHOW_TOOLBAR"c, null)).disableByDefault();
 const Action ACTION_VIEW_TOGGLE_STATUSBAR = (new Action(IDEActions.ViewToggleStatusbar, "MENU_VIEW_SHOW_STATUSBAR"c, null)).disableByDefault();
+const Action ACTION_VIEW_TOGGLE_FULLSCREEN = new Action(IDEActions.ViewToggleFullscreen, "MENU_VIEW_FULLSCREEN"c, null, KeyCode.RETURN, KeyFlag.Alt);
 
 const Action ACTION_HELP_ABOUT = new Action(IDEActions.HelpAbout, "MENU_HELP_ABOUT"c);
 const Action ACTION_HELP_VIEW_HELP = new Action(IDEActions.HelpViewHelp, "MENU_HELP_VIEW_HELP"c);
@@ -347,7 +351,7 @@ const Action[] STD_IDE_ACTIONS = [
     ACTION_FILE_SAVE, ACTION_FILE_SAVE_AS, ACTION_FILE_SAVE_ALL, ACTION_FILE_EXIT,
     ACTION_PROJECT_SET_STARTUP, ACTION_PROJECT_REFRESH, ACTION_PROJECT_UPDATE_DEPENDENCIES,
     ACTION_PROJECT_DEPENDENCIES,
-    ACTION_PROJECT_SETTINGS, ACTION_WORKSPACE_BUILD, ACTION_WORKSPACE_REBUILD, ACTION_WORKSPACE_CLEAN,
+    ACTION_VIEW_TOGGLE_FULLSCREEN, ACTION_PROJECT_SETTINGS, ACTION_WORKSPACE_BUILD, ACTION_WORKSPACE_REBUILD, ACTION_WORKSPACE_CLEAN,
     ACTION_PROJECT_BUILD, ACTION_PROJECT_REBUILD, ACTION_PROJECT_CLEAN, ACTION_RUN_WITH_RDMD,
     ACTION_DEBUG_START, ACTION_DEBUG_START_NO_DEBUG, ACTION_DEBUG_CONTINUE, ACTION_DEBUG_STOP, ACTION_DEBUG_PAUSE,
     ACTION_DEBUG_START_OR_CONTINUE,
@@ -399,7 +403,8 @@ private immutable RetiredShortcut[] RETIRED_SHORTCUTS = [
     Brings the saved shortcuts (`shortcuts.json`, written once with the defaults of that time) up to date (#731):
     drops values that are the old default of an action whose default changed (`RETIRED_SHORTCUTS`), and adds the
     `actions` with shortcuts that the file doesn't list yet (added later), with their defaults, so that the file
-    lists them. Values the user changed stay. Call it before the shortcuts are applied: an action's default comes
+    lists them. Values the user changed stay: if the user gave the default shortcut of an added action to another one,
+    the added action doesn't get it (#326). Call it before the shortcuts are applied: an action's default comes
     from `Action.accelerators`, which returns an applied override instead. Returns whether `settings` changed.
  */
 bool updateShortcutSettings(Setting settings, const(Action)[] actions) {
@@ -416,10 +421,37 @@ bool updateShortcutSettings(Setting settings, const(Action)[] actions) {
         const(Accelerator)[] acc = a.accelerators;
         if (!name || !acc.length || settings[name])
             continue;
-        writeShortcuts(settings, name, acc);
+        const(Accelerator)[] free;
+        foreach (key; acc)
+            if (!isChosenShortcut(settings, actions, key))
+                free ~= key;
+        if (free.length)
+            writeShortcuts(settings, name, free);
+        else
+            settings[name] = NO_SHORTCUT;
         changed = true;
     }
     return changed;
+}
+
+/// whether a saved action has the shortcut `key` that isn't one of its defaults: the user, or a preset, chose it.
+/// Actions with the same default, for different widgets, don't take it from each other
+private bool isChosenShortcut(Setting settings, const(Action)[] actions, const Accelerator key) {
+    import std.algorithm.searching : canFind;
+
+    bool has(Setting value) {
+        Accelerator saved;
+        return !value.isArray && saved.parse(value.str) && saved == key;
+    }
+    foreach (name, value; settings.map) {
+        bool found = has(value);
+        if (value.isArray)
+            foreach (i; 0 .. value.length)
+                found = found || has(value[cast(int)i]);
+        if (found && !actions.canFind!(a => actionIdToName(a.id) == name && a.accelerators.canFind(key)))
+            return true;
+    }
+    return false;
 }
 
 /// Writes the shortcuts of an action, at least one, as `shortcuts.json` has them: one as a text, several as an array.
@@ -496,4 +528,37 @@ unittest {
     added["IDEActions.DebugStart"] = "Ctrl+Shift+F5";
     assert(updateShortcutSettings(added, [ACTION_DEBUG_START, ACTION_DEBUG_CONTINUE]));
     assert(added["IDEActions.DebugContinue"].str == "F5");
+}
+
+// an added action doesn't take a shortcut that the user gave to another one (#326)
+unittest {
+    static string[] shortcutsOf(Setting s) {
+        if (!s.isArray)
+            return [s.str];
+        string[] res;
+        foreach (i; 0 .. s.length)
+            res ~= s[cast(int)i].str;
+        return res;
+    }
+    const(Action)[] actions = STD_IDE_ACTIONS;
+    enum string name = "IDEActions.ViewToggleFullscreen";
+    auto free = new Setting();
+    assert(updateShortcutSettings(free, actions) && shortcutsOf(free[name]) == ["Alt+Enter"]);
+    auto text = new Setting();
+    text["IDEActions.ProjectSettings"] = "Alt+Enter"; // as the Eclipse preset
+    assert(updateShortcutSettings(text, actions) && shortcutsOf(text[name]) == [NO_SHORTCUT]);
+    assert(shortcutsOf(text["IDEActions.ProjectSettings"]) == ["Alt+Enter"]);
+    assert(!updateShortcutSettings(text, actions));
+    auto array = new Setting();
+    array["IDEActions.ProjectSettings"] = ["Ctrl+F9", "Alt+Enter"];
+    array["IDEActions.DebugStepOver"] = "F12"; // one of several: the others stay
+    assert(updateShortcutSettings(array, actions) && shortcutsOf(array[name]) == [NO_SHORTCUT]);
+    const string[] goTo = shortcutsOf(array["IDEActions.GoToDefinition"]);
+    assert(goTo.length == ACTION_GO_TO_DEFINITION.accelerators.length - 1 && goTo[$ - 1] != "F12");
+    // the same default of two actions
+    const(Action)[] same = [new Action(IDEActions.ViewToggleFullscreen, "a"c, null, KeyCode.F9, 0),
+        new Action(IDEActions.ProjectSettings, "b"c, null, KeyCode.F9, 0)];
+    auto both = new Setting();
+    assert(updateShortcutSettings(both, same) && shortcutsOf(both[name]) == ["F9"]
+        && shortcutsOf(both["IDEActions.ProjectSettings"]) == ["F9"]);
 }
