@@ -70,7 +70,7 @@ import dlangide.workspace.mcpallow : McpAllowFile, mcpAllowValue;
 import dlangide.mcp.stdio : McpStreams, surviveTermination;
 import dlangide.mcp.tools : buildResult, endOfLog, testResult;
 import std.json : JSONValue;
-import core.time : MonoTime, seconds;
+import core.time : MonoTime, msecs, seconds;
 
 // TODO: get version from GIT commit
 //version is now stored in file views/VERSION
@@ -143,6 +143,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         window.onCanClose = &onCanClose;
         window.onClose = &onWindowClose;
         window.shortcutStep.connect(&onShortcutStep);
+        window.windowStateChanged.connect(&onWindowStateChanged);
         applySettings(_settings);
         // after applySettings: the messages are translated when written, in the UI language from the settings
         _logPanel.logLine(trMsg("MSG_IDE_STARTED"));
@@ -1736,7 +1737,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             _closedFilesMenuItem);
         updateRecentWorkspacesMenu();
         updateClosedFilesMenu();
-        return new MainMenu(mainMenuItems);
+        return new IDEMainMenu(mainMenuItems, &_fullscreenKey);
     }
 
     /// fills File > Recently closed files: at most `closedFilesCount` of the recently closed files, each with its
@@ -2049,6 +2050,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             case IDEActions.ViewToggleStatusbar:
                 a.state = _settings.showStatusbar ? ACTION_STATE_CHECKED : ACTION_STATE_ENABLED;
                 return true;
+            case IDEActions.ViewToggleFullscreen:
+                a.state = isFullscreen ? ACTION_STATE_CHECKED : ACTION_STATE_ENABLED;
+                return true;
             case IDEActions.ProjectFolderExpandAll:
             case IDEActions.ProjectFolderCollapseAll:
                 a.state = currentWorkspace !is null ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
@@ -2345,6 +2349,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     _settings.showStatusbar = !_settings.showStatusbar;
                     _settings.save();
                     applySettings(_settings);
+                    return true;
+                case IDEActions.ViewToggleFullscreen:
+                    if (_fullscreenKey.accept(MonoTime.currTime))
+                        toggleFullscreen();
                     return true;
                 case IDEActions.FileReopenClosed:
                     // a file of File > Recently closed files (#331); the submenu itself opens no file
@@ -4661,6 +4669,34 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         }
     }
 
+    private @property bool isFullscreen() {
+        return window && window.windowState == WindowState.fullscreen;
+    }
+
+    /// maximized or normal: the state to return to, also if the window manager made the window full screen
+    private WindowState _beforeFullscreen = WindowState.normal;
+    private HeldShortcut _fullscreenKey;
+
+    private bool onWindowStateChanged(Window w, WindowState state, Rect rect) {
+        if (state == WindowState.maximized || state == WindowState.normal)
+            _beforeFullscreen = state;
+        return false;
+    }
+
+    /// View > Full screen (#326)
+    private void toggleFullscreen() {
+        if (isFullscreen) {
+            immutable WindowState before = _beforeFullscreen;
+            // the X11 backend leaves full screen only for the normal state
+            static if (BACKEND_X11)
+                window.setWindowState(WindowState.normal);
+            window.setWindowState(before);
+        } else {
+            window.setWindowState(WindowState.fullscreen);
+        }
+        requestActionsUpdate();
+    }
+
     void restoreUIStateOnStartup() {
         window.restoreWindowState(_settings.uiState);
     }
@@ -5179,6 +5215,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     void onWindowClose() {
         saveDockSizes();
         window.saveWindowState(_settings.uiState);
+        if (isFullscreen) // the next start shows the window as it was before
+            _settings.uiState.setInteger("windowState", _beforeFullscreen);
+        window.windowStateChanged.disconnect(&onWindowStateChanged); // the frame is destroyed before the window
         _settings.save();
         Log.i("onWindowClose()");
         _workspaceLock.close();
@@ -5287,6 +5326,72 @@ private dstring[] buildTypeLabels() {
 /// project is loaded (a function, so the unittest checks the menus' access keys, #630); `recentWorkspacesItem` is
 /// File > Open recent, filled by `fillRecentWorkspacesMenu` (#119); `closedFilesItem` is File > Recently closed files,
 /// filled by `fillClosedFilesMenu` (#331)
+/// Lets a shortcut that switches something run once while its key is held: the backends report repeated KeyDown events
+private struct HeldShortcut {
+    private bool _held;
+    private MonoTime _last;
+
+    /// call it when the action runs: false for a repeat
+    bool accept(MonoTime now) {
+        // the release may go to another widget or window: repeats come faster than this
+        immutable bool repeated = _held && now - _last < 1500.msecs;
+        _held = true;
+        _last = now;
+        return !repeated;
+    }
+
+    /// call it with the keys that reach the main menu: a release, or a modifier pressed again, ends the repeats
+    void onKey(KeyAction action, uint keyCode) {
+        if (action == KeyAction.KeyUp || (action == KeyAction.KeyDown
+                && (keyCode == KeyCode.ALT || keyCode == KeyCode.LALT || keyCode == KeyCode.RALT)))
+            _held = false;
+    }
+
+    /// call it when the menu is used with the mouse: its items run each time
+    void onClick() {
+        _held = false;
+    }
+}
+
+unittest {
+    HeldShortcut key;
+    MonoTime t = MonoTime.currTime;
+    assert(key.accept(t));
+    foreach (delay; [1000, 40, 40, 1000]) { // the first repeat comes later than the others
+        t += delay.msecs;
+        key.onKey(KeyAction.KeyDown, KeyCode.RETURN);
+        assert(!key.accept(t));
+    }
+    key.onKey(KeyAction.KeyUp, KeyCode.RETURN);
+    assert(key.accept(t + 50.msecs)); // pressed again
+    key.onKey(KeyAction.KeyDown, KeyCode.LALT);
+    assert(key.accept(t + 100.msecs));
+    assert(key.accept(t + 2000.msecs)); // the release wasn't seen
+    key.onClick();
+    assert(key.accept(t + 2100.msecs));
+}
+
+/// tells the frame when the key of a shortcut is released
+private class IDEMainMenu : MainMenu {
+    private HeldShortcut* _key;
+
+    this(MenuItem item, HeldShortcut* key) {
+        super(item);
+        _key = key;
+    }
+
+    override bool onKeyEvent(KeyEvent event) {
+        _key.onKey(event.action, event.keyCode);
+        return super.onKeyEvent(event);
+    }
+
+    override bool onMouseEvent(MouseEvent event) {
+        if (event.action == MouseAction.ButtonDown || event.action == MouseAction.ButtonUp)
+            _key.onClick();
+        return super.onMouseEvent(event);
+    }
+}
+
 package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out MenuItem recentWorkspacesItem,
         out MenuItem closedFilesItem) {
     MenuItem mainMenuItems = new MenuItem();
@@ -5320,6 +5425,8 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out 
     viewItem.addSeparator();
     viewItem.addCheck(ACTION_VIEW_TOGGLE_TOOLBAR);
     viewItem.addCheck(ACTION_VIEW_TOGGLE_STATUSBAR);
+    static if (BACKEND_GUI)
+        viewItem.addCheck(ACTION_VIEW_TOGGLE_FULLSCREEN);
     viewItem.addSeparator();
     viewItem.addCheck(ACTION_VIEW_TOGGLE_SHOW_WHITESPACES);
     viewItem.addCheck(ACTION_VIEW_TOGGLE_TAB_POSITIONS);

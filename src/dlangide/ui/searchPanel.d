@@ -132,7 +132,8 @@ class SearchLogWidget : LogWidget {
     }
     
     override bool onKeyEvent(KeyEvent event) {
-        if (event.action == KeyAction.KeyDown && event.keyCode == KeyCode.RETURN) {
+        // Alt+Enter is a shortcut of the frame (#326)
+        if (event.action == KeyAction.KeyDown && event.keyCode == KeyCode.RETURN && !(event.flags & KeyFlag.Alt)) {
             int line = _caretPos.line;
             if (searchResultClickHandler.assigned) {
                 searchResultClickHandler(line);
