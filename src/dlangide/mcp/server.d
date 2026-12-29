@@ -359,7 +359,7 @@ final class McpServer {
         string protocol = MCP_HANDSHAKE_VERSIONS.canFind(requested.str) ? requested.str : MCP_HANDSHAKE_VERSIONS[0];
         _initialized = true;
         readClientInfo("clientInfo" in params);
-        sendResult(id, false, JSONValue(["protocolVersion": JSONValue(protocol), 
+        sendResult(id, false, JSONValue(["protocolVersion": JSONValue(protocol),
             "capabilities": JSONValue(["tools": JSONValue(["listChanged": JSONValue(true)])]),
             "serverInfo": serverInfoJson(), "instructions": JSONValue(_instructions)]));
     }
