@@ -7,7 +7,7 @@ import dlangui.core.logger : LogLevel;
 /// follows the message about a wrong command line
 immutable string COMMAND_LINE_HELP = "Usage: dlangide [options] [workspace, project file or folder]\n"
     ~ "  --mcp               serve an AI agent on stdin and stdout\n"
-    ~ "  --mcp-allow=<what>  read: the agent can't build or run anything; build: as the preferences allow\n"
+    ~ "  --mcp-allow=<what>  read: the agent can't build or run anything; build: it can't change files; edit: as the preferences allow\n"
     ~ "  --log-file=<file>   write the log to this file\n"
     ~ "  --log-level=<level> error, warn, info, debug or trace\n"
     ~ "  --settings-dir=<folder> use the settings in this folder; one without settings gets a copy of yours\n"
@@ -89,7 +89,7 @@ IDECommandLine parseCommandLine(const(string)[] args) {
                 hasAllow = true;
                 McpAccess allow;
                 if (!readMcpAccess(value, allow))
-                    res.error = "--mcp-allow must be read or build";
+                    res.error = "--mcp-allow must be read, build or edit";
                 res.mcpAllow = min(res.mcpAllow, allow); // given twice: the lower one
                 break;
             case "--log-file":
@@ -153,7 +153,8 @@ unittest {
     assert(parseCommandLine(["--what"]).error.canFind("--what"));
 
     assert(parseCommandLine(["--settings-dir=s", "dir"]).settingsDir == "s");
-    assert(parseCommandLine(["--mcp"]).mcpAllow == McpAccess.build);
+    assert(parseCommandLine(["--mcp"]).mcpAllow == McpAccess.edit); // as the preferences allow
+    assert(parseCommandLine(["--mcp", "--mcp-allow=edit", "--mcp-allow=build"]).mcpAllow == McpAccess.build);
     IDECommandLine allow = parseCommandLine(["--mcp-allow=read", "--mcp"]);
     assert(!allow.error && allow.mcp && allow.mcpAllow == McpAccess.read);
     foreach (args; [["--mcp", "--mcp-allow=read", "--mcp-allow=build"], ["--mcp", "--mcp-allow=build", "--mcp-allow=read"]])

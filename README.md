@@ -231,7 +231,7 @@ Command line
 | Option | |
 |---|---|
 | `--mcp` | serves an AI agent, see below |
-| `--mcp-allow=read` | with `--mcp`: the agent can't build or run anything, whatever the preferences say |
+| `--mcp-allow=read` | with `--mcp`: the agent can't build or run anything, whatever the preferences say; `build`: it can't change files |
 | `--settings-dir=<folder>` | uses the settings in this folder instead of yours; a folder without settings gets a copy of them |
 | `--log-file=<file>` | writes the log to this file |
 | `--log-level=<level>` | `error`, `warn`, `info`, `debug` or `trace` |
@@ -285,18 +285,21 @@ Other programs have a configuration file, often in this form:
 | `find_definition`, `find_references`, `get_documentation` | for a symbol given by file, line and name |
 | `find_symbol` | types, functions, variables and enum members by name, also in libraries |
 | `get_source` | the source of a declaration by its name, e.g. `Shape.area`, with its comments and overloads |
+| `list_dependencies` | a project's dependencies: the selected version, local folder or commit, the versions that the packages ask for, and the downloaded ones |
+| `set_dependency` | selects a version or a local folder for a dependency, or lets DUB select it, in `dub.selections.json`; has to be allowed first |
 | `file_outline` | the declarations and unit tests of a file, with types, attributes and, if asked for, the first line of each comment |
 
 What an agent can do is set in the preferences, "AI agents (MCP)": only read, or also build, run tests and select build options (the
-default). It takes effect at once, also for agents that use another DlangIDE window; only a build that has begun goes on. `--mcp-allow=read`
-limits a single agent to reading. Your preferences count for all agents, also with `--settings-dir`. Tools that aren't
+default), or also change files of the projects: for now, only `dub.selections.json`. It takes effect at once, also for agents that use another DlangIDE window; only a build that has begun goes on. `--mcp-allow=read`
+limits a single agent to reading, `--mcp-allow=build` to what doesn't change files. Your preferences count for all agents, also with `--settings-dir`. Tools that aren't
 allowed aren't offered to the agent.
 
 An icon in the status line shows that an agent can use the IDE. It is green while the agent does something; its tooltip has the
 agent's name.
 
-No tool edits files. `build` and `run_tests` save all files that are open in the IDE first, unless one was changed on disk too, and
+No tool edits source files. `build` and `run_tests` save all files that are open in the IDE first, unless one was changed on disk too, and
 run the commands in the project's `dub.json`. `set_build_options` changes the selection in the menu and the toolbar.
+`set_dependency` changes `dub.selections.json`, and DUB then downloads what is missing; if that fails, the file is put back.
 The other tools change nothing. The IDE closes when the agent does, but stays open with
 unsaved changes or while a program runs.
 
