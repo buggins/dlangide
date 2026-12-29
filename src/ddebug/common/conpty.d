@@ -15,6 +15,7 @@ import core.sys.windows.windows;
 import core.sync.mutex;
 import core.thread;
 import dlangui.core.logger;
+import ddebug.common.programenv : ProgramEnvironment, windowsEnvironmentBlock;
 
 /// prefix of terminal device names served by a pseudo console host
 enum CONPTY_DEVICE_PREFIX = "conpty:";
@@ -31,7 +32,7 @@ interface PseudoConsoleHost {
         Starts a program in a new pseudo console whose output goes to this host.
         Returns a process handle owned by the caller (close it with CloseHandle), or null with an error message.
     */
-    HANDLE startProcess(string[] args, string workingDir, out string error);
+    HANDLE startProcess(string[] args, string workingDir, ProgramEnvironment environment, out string error);
 
     /**
         Creates the named pipes of a pseudo console that a debugger creates for the program it launches (mago-mi,
@@ -164,7 +165,7 @@ class PseudoConsoleSession : TerminalConsole {
     }
 
     /// start a program; returns a duplicate process handle for the caller, or null with an error message
-    HANDLE start(string[] args, string workingDir, short cols, short rows, out string error) {
+    HANDLE start(string[] args, string workingDir, ProgramEnvironment environment, short cols, short rows, out string error) {
         import std.utf : toUTF16z;
         if (!pseudoConsoleAvailable()) {
             error = "pseudo console is not available";
@@ -207,8 +208,9 @@ class PseudoConsoleSession : TerminalConsole {
         PROCESS_INFORMATION pi;
         wchar[] cmdline = (windowsCommandLine(args) ~ "\0").dup.to16;
         const(wchar)* dir = workingDir.length ? workingDir.toUTF16z : null;
+        wchar[] variables = environment.own ? windowsEnvironmentBlock(environment.variables) : null; // null: the IDE's
         if (!CreateProcessW(null, cmdline.ptr, null, null, FALSE, EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                null, dir, &si.StartupInfo, &pi)) {
+                variables.ptr, dir, &si.StartupInfo, &pi)) {
             import std.format : format;
             error = format("cannot start %s (error %d)", args.length ? args[0] : "", GetLastError());
             closeConsole();

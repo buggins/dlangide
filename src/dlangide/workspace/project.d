@@ -437,7 +437,6 @@ bool isWindowsDeviceName(const(char)[] name) pure {
 /// exists; saved to `fileName` with the defaults added
 ProjectSettings openProjectSettings(string fileName, string oldFileName) {
     auto res = new ProjectSettings(fileName);
-    res.updateDefaults();
     bool fromOld;
     try {
         fromOld = oldFileName != fileName && !fileName.exists && oldFileName.exists && oldFileName.isFile;
@@ -450,6 +449,8 @@ ProjectSettings openProjectSettings(string fileName, string oldFileName) {
     } else {
         res.load();
     }
+    // after load(), which replaces everything: a file saved by an older version doesn't have the newer settings (#852)
+    res.updateDefaults();
     res.save();
     return res;
 }
@@ -1683,6 +1684,11 @@ unittest {
     // no file: defaults, saved
     auto s1 = openProjectSettings(fn, oldFn);
     assert(fn.exists && s1.buildSettings.getString("toolchain") == "default");
+    // a file without a setting gets its default (#852)
+    write(fn, `{"debug":{"run_args":"-x"}}`);
+    destroy(s1);
+    s1 = openProjectSettings(fn, oldFn);
+    assert(s1.runArgs == "-x" && s1.debugSettings.getBoolean("inherit_environment", false));
     s1.buildSettings.setString("toolchain", "ldc");
     s1.save(oldFn); // as saved before #634
     remove(fn);

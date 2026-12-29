@@ -1,6 +1,7 @@
 module dlangide.ui.terminal;
 
 import dlangui.widgets.widget;
+import ddebug.common.programenv : ProgramEnvironment;
 import dlangui.widgets.controls;
 import dlangui.widgets.scrollbar;
 
@@ -1277,8 +1278,8 @@ class TerminalDevice : Thread {
         private static class ConPtyHost : PseudoConsoleHost {
             private TerminalDevice _device;
             this(TerminalDevice device) { _device = device; }
-            HANDLE startProcess(string[] args, string workingDir, out string error) {
-                return _device.startProcess(args, workingDir, error);
+            HANDLE startProcess(string[] args, string workingDir, ProgramEnvironment environment, out string error) {
+                return _device.startProcess(args, workingDir, environment, error);
             }
             string openDebuggerConsole(out string error) {
                 return _device.openDebuggerConsole(error);
@@ -1333,7 +1334,7 @@ class TerminalDevice : Thread {
             return spec;
         }
 
-        private HANDLE startProcess(string[] args, string workingDir, out string error) {
+        private HANDLE startProcess(string[] args, string workingDir, ProgramEnvironment environment, out string error) {
             if (closed) {
                 error = "terminal is closed";
                 return null;
@@ -1346,7 +1347,7 @@ class TerminalDevice : Thread {
                 error = "terminal is closed";
                 return null;
             }
-            return session.start(args, workingDir, _cols, _rows, error);
+            return session.start(args, workingDir, environment, _cols, _rows, error);
         }
     } else {
         int masterfd;

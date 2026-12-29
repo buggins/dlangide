@@ -78,7 +78,7 @@ version (linux) {
 class ProgramExecutionNoDebug : Thread, ProgramExecution {
 
     // parameters
-    /// provides _executableFile, _executableArgs, _executableWorkingDir, _executableEnvVars parameters and setter function setExecutableParams
+    /// provides _executableFile, _executableArgs, _executableWorkingDir, _executableEnvironment parameters and setter function setExecutableParams
     mixin ExecutableParams;
     /// provides _terminalExecutable, _terminalTty, setTerminalExecutable, and setTerminalTty
     mixin TerminalParams;
@@ -181,7 +181,9 @@ class ProgramExecutionNoDebug : Thread, ProgramExecution {
 
         // external console support
         if (!_terminalExecutable.empty) {
-            string cmdline = escapeShellCommand(params);
+            import ddebug.common.programenv : withEnvironment;
+            // not the terminal: it needs the IDE's, and some have a server that starts the program
+            string cmdline = escapeShellCommand(withEnvironment(_executableEnvironment, params));
             string shellScript = `
 rm $0
 ` ~ cmdline ~ `
@@ -196,9 +198,24 @@ exit $exit_code
 `;
             static import std.file;
             static import std.path;
-            std.file.write(std.path.buildPath(_executableWorkingDir, "dlangide_run_script.sh"), shellScript);
-            string setExecFlagCommand = escapeShellCommand("chmod", "+x", "dlangide_run_script.sh");
-            spawnShell(setExecFlagCommand, stdin, stdout, stderr, null, Config.none, _executableWorkingDir);
+            string scriptFile = std.path.buildPath(_executableWorkingDir, "dlangide_run_script.sh");
+            try {
+                std.file.write(scriptFile, "");
+                version (Posix) {
+                    import std.conv : octal;
+                    // before the text is written: the environment can have passwords
+                    try {
+                        std.file.setAttributes(scriptFile, octal!700);
+                    } catch (Exception e) { // some mounted folders don't have permissions; it may be executable there anyway
+                        Log.w("ProgramExecutionNoDebug: cannot change the permissions of ", scriptFile, ": ", e.msg);
+                    }
+                }
+                std.file.write(scriptFile, shellScript);
+            } catch (Exception e) {
+                Log.e("ProgramExecutionNoDebug: cannot write ", scriptFile, ": ", e.msg);
+                _errorMessage = e.msg;
+                _status = ExecutionStatus.Error;
+            }
             params = [_terminalExecutable, "-e", "./dlangide_run_script.sh"];
         }
 
@@ -240,7 +257,7 @@ exit $exit_code
             if (isPseudoConsoleDevice(_terminalTty)) {
                 if (PseudoConsoleHost host = findPseudoConsoleHost(_terminalTty)) {
                     string error;
-                    _hProcess = host.startProcess(params, _executableWorkingDir, error);
+                    _hProcess = host.startProcess(params, _executableWorkingDir, _executableEnvironment, error);
                     if (!_hProcess) {
                         Log.e("ProgramExecutionNoDebug: Failed to start process in terminal: ", error);
                         _errorMessage = error;
@@ -252,9 +269,14 @@ exit $exit_code
                 }
             }
         }
-        if (!started) {
+        if (!started && _status != ExecutionStatus.Error) {
             try {
-                _pid = spawnProcess(params, newstdin, newstdout, newstderr, null, config, _executableWorkingDir);
+                string[string] variables;
+                if (_executableEnvironment.own && _terminalExecutable.empty) {
+                    variables = _executableEnvironment.variables;
+                    config.flags |= Config.Flags.newEnv;
+                }
+                _pid = spawnProcess(params, newstdin, newstdout, newstderr, variables, config, _executableWorkingDir);
             } catch (Exception e) {
                 Log.e("ProgramExecutionNoDebug: Failed to spawn process: ", e);
                 _errorMessage = e.msg;

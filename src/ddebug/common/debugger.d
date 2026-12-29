@@ -530,8 +530,8 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     /// returns execution status
     //@property ExecutionStatus status();
 
-    void setExecutableParams(string executableFile, string[] args, string workingDir, string[string] envVars) {
-        _debugger.setExecutableParams(executableFile, args, workingDir, envVars);
+    void setExecutableParams(string executableFile, string[] args, string workingDir, ProgramEnvironment environment) {
+        _debugger.setExecutableParams(executableFile, args, workingDir, environment);
     }
 
     /// set external terminal parameters before execution
@@ -746,7 +746,7 @@ abstract class DebuggerBase : Thread, Debugger {
     protected ExecutionStatus _status = ExecutionStatus.NotStarted;
     protected int _exitCode = 0;
 
-    /// provides _executableFile, _executableArgs, _executableWorkingDir, _executableEnvVars parameters and setter function setExecutableParams
+    /// provides _executableFile, _executableArgs, _executableWorkingDir, _executableEnvironment parameters and setter function setExecutableParams
     mixin ExecutableParams;
     /// provides _terminalExecutable, _terminalTty, setTerminalExecutable, and setTerminalTty
     mixin TerminalParams;
