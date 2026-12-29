@@ -71,6 +71,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y zlib1g-dev libx11-dev libgl-dev xvfb libsdl2-2.0-0 libfreetype6
 
+      # rare crashes can't be repeated elsewhere (#871): Windows writes a small dump (the stacks, no heap) if the IDE crashes in
+      # the MCP server test
+      - name: Turn on crash dumps (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\crashdumps" | Out-Null
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpFolder -Value "$env:RUNNER_TEMP\crashdumps" -PropertyType ExpandString -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpType -Value 1 -PropertyType DWord -Force | Out-Null
+
       - name: Unit tests
         run: dub test
 
@@ -96,6 +107,26 @@ jobs:
       - name: Build (x11 configuration)
         if: runner.os == 'Linux'
         run: dub build -c x11
+
+      # the program and its debug information: a dump can't be read without them
+      - name: Collect crash dumps (Windows)
+        id: dumps
+        if: failure() && runner.os == 'Windows'
+        run: |
+          $folder = "$env:RUNNER_TEMP\crashdumps"
+          if (Test-Path "$folder\*.dmp") {
+            Get-ChildItem "$folder\*.dmp" | ForEach-Object { $_.Name }
+            Copy-Item bin\*.exe, bin\*.pdb $folder
+            "found=true" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Upload crash dumps (Windows)
+        if: failure() && steps.dumps.outputs.found == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: crashdumps-${{ matrix.dc }}
+          path: ${{ runner.temp }}/crashdumps
+          retention-days: 30
 
   # Static analysis with D-Scanner, checks configured in dscanner.ini (the same as dlangui's, #530). Fails on any
   # warning.
