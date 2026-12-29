@@ -6,9 +6,9 @@ import dlangide.mcp.server;
 import dlangide.mcp.session : McpHost;
 import dlangide.tools.d.dcdinterface;
 import dlangide.tools.d.dcdreferences;
-import dlangide.tools.d.outline : OutlineKind, OutlineSymbol;
+import dlangide.tools.d.outline : FileOutline, OutlineKind, OutlineSymbol;
+import dlangide.tools.d.symbolindex;
 import dlangide.tools.d.symbollookup : SymbolLookup;
-import dlangide.tools.d.typeindex;
 import dlangui.core.events : CustomEventTarget;
 import std.json;
 
@@ -63,39 +63,71 @@ private enum string REFERENCES_SCHEMA = `{
     "required": ["definition", "count", "unresolvedCount", "references", "skippedFiles"]
 }`;
 
-private enum string TYPE_INPUT_SCHEMA = `{
+private enum string FIND_INPUT_SCHEMA = `{
     "type": "object",
     "properties": {
-        "name": {"type": "string", "description": "The name, its start, a part of it, or its capitals (STW for SourceTabWidget)"}
+        "name": {"type": "string", "description": "The name, its start, a part of it, or its capitals (STW for SourceTabWidget); also with names of what it is declared in: Shape.area"},
+        "kind": {"type": "string", "enum": ["type", "function", "value"],
+            "description": "Only types, templates and aliases, only functions, or only variables, constants and enum members"}
     },
     "required": ["name"],
     "additionalProperties": false
 }`;
 
-private enum string TYPES_SCHEMA = `{
-    "type": "object",
-    "properties": {
-        "count": {"type": "integer", "description": "All matching types"},
-        "types": {"type": "array", "description": "The best matches, at most 50", "items": {
-            "type": "object",
-            "properties": {
+private enum string SYMBOL_PROPERTIES = `
                 "name": {"type": "string"},
                 "kind": {"type": "string"},
+                "detail": {"type": "string", "description": "Parameters, type, base classes"},
                 "container": {"type": "string", "description": "The module, and the types it is declared in"},
                 "file": {"type": "string"},
-                "line": {"type": "integer", "description": "From 1"},
-                "column": {"type": "integer", "description": "From 1, in characters"}
-            },
-            "required": ["name", "kind", "container", "file", "line", "column"]
-        }}
-    },
-    "required": ["count", "types"]
-}`;
+                "line": {"type": "integer", "description": "The line of the name, from 1"}`;
 
-private enum string FILE_INPUT_SCHEMA = `{
+private enum string FOUND_SCHEMA = `{
     "type": "object",
     "properties": {
-        "file": {"type": "string", "description": "D source file of the workspace or of a library it uses"}
+        "count": {"type": "integer", "description": "All matching declarations"},
+        "symbols": {"type": "array", "description": "The best matches, at most 50", "items": {
+            "type": "object",
+            "properties": {` ~ SYMBOL_PROPERTIES ~ `},
+            "required": ["name", "kind", "container", "file", "line"]
+        }}
+    },
+    "required": ["count", "symbols"]
+}`;
+
+private enum string SOURCE_INPUT_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "name": {"type": "string", "description": "The whole name, if needed with names of what it is declared in: area, Shape.area, app.shapes.Shape.area; Shape.this for constructors"},
+        "file": {"type": "string", "description": "Look only in this D source file of the workspace or of a library it uses"}
+    },
+    "required": ["name"],
+    "additionalProperties": false
+}`;
+
+private enum string SOURCE_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "count": {"type": "integer", "description": "All declarations with the name"},
+        "declarations": {"type": "array", "description": "At most 20, those of the workspace first", "items": {
+            "type": "object",
+            "properties": {` ~ SYMBOL_PROPERTIES ~ `,
+                "firstLine": {"type": "integer", "description": "The first line of the source, from 1"},
+                "lastLine": {"type": "integer", "description": "The last line of the source"},
+                "source": {"type": "string", "description": "The lines of the declaration with the comments above it"},
+                "truncated": {"type": "boolean", "description": "True: the source is too long and goes on in the file"}
+            },
+            "required": ["name", "kind", "container", "file", "line", "firstLine", "lastLine", "source"]
+        }}
+    },
+    "required": ["count", "declarations"]
+}`;
+
+private enum string OUTLINE_INPUT_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "file": {"type": "string", "description": "D source file of the workspace or of a library it uses"},
+        "comments": {"type": "boolean", "description": "Also the first line of each documentation comment"}
     },
     "required": ["file"],
     "additionalProperties": false
@@ -104,13 +136,18 @@ private enum string FILE_INPUT_SCHEMA = `{
 private enum string OUTLINE_SCHEMA = `{
     "type": "object",
     "properties": {
+        "module": {"type": "string"},
+        "documentation": {"type": "string", "description": "The comment of the module"},
         "count": {"type": "integer", "description": "All declarations of the file"},
         "declarations": {"type": "array", "description": "In the order of the file, at most 1000", "items": {
             "type": "object",
             "properties": {
                 "name": {"type": "string"},
                 "kind": {"type": "string"},
-                "detail": {"type": "string", "description": "Parameters and type"},
+                "detail": {"type": "string", "description": "Parameters, type, base classes"},
+                "protection": {"type": "string", "description": "Missing if it is public"},
+                "attributes": {"type": "string", "description": "Other attributes, e.g. static const"},
+                "comment": {"type": "string", "description": "The first line of its documentation, if comments were asked for"},
                 "container": {"type": "string", "description": "The declaration it is in, e.g. a class; missing at module level"},
                 "line": {"type": "integer", "description": "From 1"},
                 "lastLine": {"type": "integer"}
@@ -118,7 +155,7 @@ private enum string OUTLINE_SCHEMA = `{
             "required": ["name", "kind", "line", "lastLine"]
         }}
     },
-    "required": ["count", "declarations"]
+    "required": ["module", "count", "declarations"]
 }`;
 
 /// used in the UI thread
@@ -147,11 +184,14 @@ final class McpSymbolTools {
                 ~ " are saved.", SYMBOL_INPUT_SCHEMA, REFERENCES_SCHEMA, &findReferences),
             tool("get_documentation", "Documentation", "The documentation comments of a symbol used in a line of a D file, and its"
                 ~ " declaration.", SYMBOL_INPUT_SCHEMA, DOCUMENTATION_SCHEMA, &getDocumentation),
-            tool("find_type", "Find type", "Finds classes, structs, interfaces, unions, enums, templates and aliases by name in the"
-                ~ " workspace, its libraries and the standard library. The first call can take some seconds.", TYPE_INPUT_SCHEMA,
-                TYPES_SCHEMA, &findType),
-            tool("file_outline", "File outline", "The declarations of a D file with their lines: a quick view of a large file.",
-                FILE_INPUT_SCHEMA, OUTLINE_SCHEMA, &fileOutline)
+            tool("find_symbol", "Find symbol", "Finds types, functions, variables, constants and enum members by name in the"
+                ~ " workspace, its libraries and the standard library. The first call can take some seconds.", FIND_INPUT_SCHEMA,
+                FOUND_SCHEMA, &findSymbol),
+            tool("get_source", "Source of a declaration", "The source of a function, type or other declaration by its name, with its"
+                ~ " comments and all overloads, without reading the whole file. Also in libraries and the standard library. The first"
+                ~ " call without a file can take some seconds.", SOURCE_INPUT_SCHEMA, SOURCE_SCHEMA, &getSource),
+            tool("file_outline", "File outline", "The declarations of a D file with their lines, types and attributes, and its unit"
+                ~ " tests: often enough without reading the file.", OUTLINE_INPUT_SCHEMA, OUTLINE_SCHEMA, &fileOutline)
         ];
     }
 
@@ -213,24 +253,64 @@ final class McpSymbolTools {
             }));
     }
 
-    private void findType(McpCall call) {
+    private void findSymbol(McpCall call) {
+        import std.algorithm : endsWith;
+        string name = stringArgument(call, "name");
+        if (!name)
+            return;
+        if (name.endsWith(".")) {
+            call.fail("name must end with a name, not with a dot");
+            return;
+        }
+        SymbolGroup group;
+        if (JSONValue* kind = "kind" in call.arguments) {
+            switch (kind.type == JSONType.string ? kind.str : null) {
+                case "type": group = SymbolGroup.type; break;
+                case "function": group = SymbolGroup.function_; break;
+                case "value": group = SymbolGroup.value; break;
+                default:
+                    call.fail("kind must be type, function or value");
+                    return;
+            }
+        }
+        string[] files, importPaths;
+        if (!sourceFiles(call, files, importPaths))
+            return;
+        string[] folders = allowedFolders(importPaths);
+        FindSymbolsCallbacks callbacks = {limit: 50, isAllowed: (string file) => !isLinkElsewhere(file, folders)};
+        callbacks.onProgress = (size_t done, size_t total) { call.progress(countText(done, total)); };
+        callbacks.onFound = (IndexedSymbol[] symbols, size_t count) { call.succeed(foundJson(symbols, count)); };
+        start(call, _host.mcpDcd.findSymbols(_uiThread, importPaths, files, SymbolQuery(name, group), callbacks));
+    }
+
+    private void getSource(McpCall call) {
         string name = stringArgument(call, "name");
         if (!name)
             return;
         string[] files, importPaths;
-        if (!sourceFiles(call, files, importPaths))
+        immutable bool inFile = ("file" in call.arguments) !is null;
+        if (inFile) {
+            string file = fileArgument(call, files, importPaths);
+            if (!file)
+                return;
+            files = [file];
+            importPaths = null;
+        } else if (!sourceFiles(call, files, importPaths))
             return;
-        IndexedType[] types;
-        CollectTypesCallbacks callbacks;
-        callbacks.onProgress = (TypeDeclaration[] some, size_t done, size_t total) {
-            foreach (type; some) {
-                type.name = validText(type.name); // indexed() can throw
-                types ~= indexed(type);
-            }
-            call.progress(countText(done, total));
+        FindSymbolsCallbacks callbacks = {limit: 20};
+        if (!inFile) { // one file has been checked
+            string[] folders = allowedFolders(importPaths);
+            callbacks.isAllowed = (string file) => !isLinkElsewhere(file, folders);
+        }
+        callbacks.onProgress = (size_t done, size_t total) { call.progress(countText(done, total)); };
+        callbacks.onSources = (SymbolSource[] sources, size_t count) {
+            if (count)
+                call.succeed(sourcesJson(sources, count));
+            else
+                call.fail("There is no declaration " ~ name ~ (inFile ? " in " ~ files[0] : "")
+                    ~ ". Upper and lower case count; find_symbol finds similar names. Local declarations aren't found");
         };
-        callbacks.onFinished = () { call.succeed(typesJson(types, name)); };
-        start(call, _host.mcpDcd.listTypes(_uiThread, importPaths, files, callbacks));
+        start(call, _host.mcpDcd.findSymbols(_uiThread, importPaths, files, SymbolQuery(name), callbacks));
     }
 
     private void fileOutline(McpCall call) {
@@ -239,15 +319,23 @@ final class McpSymbolTools {
         string file = fileArgument(call, files, importPaths);
         if (!file)
             return;
+        bool comments;
+        if (JSONValue* c = "comments" in call.arguments) {
+            if (c.type != JSONType.true_ && c.type != JSONType.false_) {
+                call.fail("comments must be true or false");
+                return;
+            }
+            comments = c.type == JSONType.true_;
+        }
         string text;
         try {
-            text = withoutByteOrderMark(cast(string)read(file));
+            text = validText(withoutByteOrderMark(cast(string)read(file)));
         } catch (Exception e) {
             call.fail(e.msg);
             return;
         }
-        start(call, _host.mcpDcd.outline(_uiThread, file, text,
-            (OutlineSymbol[] symbols) { call.succeed(outlineJson(symbols)); }));
+        start(call, _host.mcpDcd.fileOutline(_uiThread, file, text,
+            (FileOutline outline) { call.succeed(outlineJson(outline, comments)); }));
     }
 
     private static void start(McpCall call, DCDTask task) {
@@ -260,12 +348,10 @@ final class McpSymbolTools {
             return false;
         }
         _host.mcpSourceFiles(files, importPaths);
-        // not those that are links to other places
         import std.algorithm : filter;
         import std.array : array;
-        import std.file : isSymlink;
         string[] folders = allowedFolders(importPaths);
-        files = files.filter!(f => !isSymlink(f) || fileInFolders(f, folders)).array;
+        files = files.filter!(f => !isLinkElsewhere(f, folders)).array;
         return true;
     }
 
@@ -335,6 +421,16 @@ private string fileInFolders(string file, string[] folders) {
     return null;
 }
 
+/// a symbolic link to a place outside of the `folders`, or one that can't be followed
+private bool isLinkElsewhere(string file, string[] folders) {
+    import std.file : isSymlink;
+    try {
+        return isSymlink(file) && !fileInFolders(file, folders);
+    } catch (Exception e) {
+        return false; // the file is gone: reading it fails, too
+    }
+}
+
 private string countText(size_t done, size_t total) {
     import std.conv : to;
     return done.to!string ~ " of " ~ total.to!string ~ " files";
@@ -372,21 +468,52 @@ private JSONValue referencesJson(SymbolLookup target, SymbolReference[] referenc
         "unresolvedCount": JSONValue(counts[false]), "references": JSONValue(list), "skippedFiles": JSONValue(skipped)]);
 }
 
-private JSONValue typesJson(IndexedType[] types, string name) {
-    size_t total;
-    JSONValue[] list;
-    foreach (i; filterTypes(types, name, 50, total)) {
-        TypeDeclaration t = types[i].type;
-        list ~= JSONValue(["name": JSONValue(t.name), "kind": JSONValue(kindName(t.kind)), "container": JSONValue(validText(t.qualifier)),
-            "file": JSONValue(validText(t.fileName)), "line": JSONValue(t.line + 1), "column": JSONValue(t.column + 1)]);
-    }
-    return JSONValue(["count": JSONValue(cast(long)total), "types": JSONValue(list)]);
+private JSONValue symbolJson(const IndexedSymbol s) {
+    JSONValue res = ["name": JSONValue(validText(s.name)), "kind": JSONValue(kindName(s.kind)),
+        "container": JSONValue(validText(s.container)), "file": JSONValue(validText(s.fileName)), "line": JSONValue(s.line + 1)];
+    if (s.detail.length)
+        res["detail"] = JSONValue(validText(s.detail));
+    return res;
 }
 
-private JSONValue outlineJson(OutlineSymbol[] symbols) {
+private JSONValue foundJson(IndexedSymbol[] symbols, size_t count) {
+    import std.algorithm : map;
+    import std.array : array;
+    return JSONValue(["count": JSONValue(cast(long)count), "symbols": JSONValue(symbols.map!symbolJson.array)]);
+}
+
+/// more isn't sent in one answer
+private enum size_t MAX_SOURCE = 60_000;
+
+private JSONValue sourcesJson(SymbolSource[] sources, size_t count) {
+    import std.array : replace;
+    import std.string : lastIndexOf;
+    JSONValue[] list;
+    size_t left = MAX_SOURCE;
+    foreach (s; sources) {
+        string text = s.text.replace("\r\n", "\n");
+        immutable bool truncated = text.length > left;
+        if (truncated) {
+            ptrdiff_t end = text[0 .. left].lastIndexOf('\n');
+            text = text[0 .. end > 0 ? end : 0];
+        }
+        left -= text.length;
+        JSONValue j = symbolJson(s.symbol);
+        j["firstLine"] = JSONValue(s.firstLine + 1);
+        j["lastLine"] = JSONValue(s.lastLine + 1);
+        j["source"] = JSONValue(validText(text));
+        if (truncated)
+            j["truncated"] = JSONValue(true);
+        list ~= j;
+    }
+    return JSONValue(["count": JSONValue(cast(long)count), "declarations": JSONValue(list)]);
+}
+
+private JSONValue outlineJson(FileOutline outline, bool comments) {
     enum size_t MAX = 1000;
     JSONValue[] list;
     long count;
+    import std.string : lineSplitter;
     void add(OutlineSymbol[] level, string container) {
         foreach (s; level) {
             count++;
@@ -395,6 +522,12 @@ private JSONValue outlineJson(OutlineSymbol[] symbols) {
                     "line": JSONValue(s.line + 1), "lastLine": JSONValue(s.lastLine + 1)];
                 if (s.detail.length)
                     j["detail"] = JSONValue(validText(s.detail));
+                if (s.protection.length)
+                    j["protection"] = JSONValue(validText(s.protection));
+                if (s.attributes.length)
+                    j["attributes"] = JSONValue(validText(s.attributes));
+                if (comments && s.documentation.length)
+                    j["comment"] = JSONValue(validText(s.documentation.lineSplitter.front));
                 if (container.length)
                     j["container"] = JSONValue(validText(container));
                 list ~= j;
@@ -402,21 +535,11 @@ private JSONValue outlineJson(OutlineSymbol[] symbols) {
             add(s.children, container.length ? container ~ "." ~ s.name : s.name);
         }
     }
-    add(symbols, null);
-    return JSONValue(["count": JSONValue(count), "declarations": JSONValue(list)]);
-}
-
-private string kindName(TypeKind kind) {
-    final switch (kind) {
-        case TypeKind.class_: return "class";
-        case TypeKind.interface_: return "interface";
-        case TypeKind.struct_: return "struct";
-        case TypeKind.union_: return "union";
-        case TypeKind.enum_: return "enum";
-        case TypeKind.template_: return "template";
-        case TypeKind.mixinTemplate: return "mixin template";
-        case TypeKind.alias_: return "alias";
-    }
+    add(outline.symbols, null);
+    JSONValue res = ["module": JSONValue(validText(outline.moduleName)), "count": JSONValue(count), "declarations": JSONValue(list)];
+    if (outline.documentation.length)
+        res["documentation"] = JSONValue(validText(outline.documentation));
+    return res;
 }
 
 private string kindName(OutlineKind kind) {
@@ -434,6 +557,7 @@ private string kindName(OutlineKind kind) {
         case OutlineKind.destructor: return "destructor";
         case OutlineKind.variable: return "variable";
         case OutlineKind.alias_: return "alias";
+        case OutlineKind.unittest_: return "unit test";
     }
 }
 
@@ -459,8 +583,23 @@ unittest {
 
     OutlineSymbol method = {name: "run", kind: OutlineKind.function_, detail: "(int \xFF)", line: 4, lastLine: 6};
     OutlineSymbol type = {name: "App", kind: OutlineKind.class_, line: 2, lastLine: 9, children: [method]};
-    r = outlineJson([type]);
+    type.protection = "private";
+    type.documentation = "Runs it.\nMore.";
+    r = outlineJson(FileOutline("app", null, [type]), true);
+    assert(r["module"].str == "app" && !("documentation" in r) && r["declarations"][0]["protection"].str == "private");
+    assert(r["declarations"][0]["comment"].str == "Runs it." && !("comment" in outlineJson(FileOutline("app", null, [type]), false)["declarations"][0]));
     assert(r["count"].integer == 2 && r["declarations"][1]["container"].str == "App");
     assert(r["declarations"][1]["line"].integer == 5 && !("container" in r["declarations"][0]));
     r.toString(); // invalid UTF-8 is replaced
+
+    SymbolSource source = {symbol: IndexedSymbol("f", OutlineKind.function_, "()", "m", "/m.d", 4, 5), text: "/// \xFF\r\nvoid f() {}", firstLine: 3, lastLine: 4};
+    r = sourcesJson([source], 7);
+    assert(r["count"].integer == 7 && r["declarations"][0]["source"].str == "/// \uFFFD\nvoid f() {}");
+    assert(r["declarations"][0]["line"].integer == 5 && r["declarations"][0]["firstLine"].integer == 4 && !("truncated" in r["declarations"][0]));
+    source.text = "1234567\n";
+    while (source.text.length < MAX_SOURCE)
+        source.text ~= source.text;
+    r = sourcesJson([source, source], 2);
+    assert(r["declarations"][0]["source"].str.length == MAX_SOURCE - 1 && r["declarations"][0]["truncated"].boolean);
+    assert(r["declarations"][1]["source"].str.length == 0 && r["declarations"][1]["truncated"].boolean);
 }

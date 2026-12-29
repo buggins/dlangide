@@ -407,11 +407,26 @@ def test_symbols(program):
         found = sorted((os.path.basename(r["file"]), r["line"], r["declaration"]) for r in uses["references"])
         assert found == [("app.d", 4, False), ("app.d", 5, False), ("mcplib.d", 4, True)], uses
         assert uses["count"] == 3 and uses["references"][0]["resolved"] and uses["skippedFiles"] == [], uses
-        types = good("find_type", name="LibraryTh")
-        assert types["types"][0]["name"] == "LibraryThing" and types["types"][0]["container"] == "mcplib", types
+        types = good("find_symbol", name="LibraryTh", kind="type")
+        assert types["symbols"][0]["name"] == "LibraryThing" and types["symbols"][0]["container"] == "mcplib", types
+        found = good("find_symbol", name="mcplib.LibraryThing.size")
+        assert found["count"] == 1 and found["symbols"][0]["kind"] == "variable" and found["symbols"][0]["detail"] == " : int", found
+        found = good("find_symbol", name="writeln", kind="function")  # the standard library
+        assert "std.stdio" in [s["container"] for s in found["symbols"]], found
+        assert call("find_symbol", name="twice", kind="class")["isError"] and call("find_symbol", name="mcplib.")["isError"]
+        for arguments in {}, {"file": library}:
+            [found] = good("get_source", name="twice", **arguments)["declarations"]
+            assert found["source"] == "/// Doubles a number.\nint twice(int n) {\n    return n * 2;\n}", found
+            assert (found["line"], found["firstLine"], found["lastLine"]) == (4, 3, 6), found
+        assert good("get_source", name="std.stdio.writeln")["count"] > 0
+        for arguments in {"name": "Twice"}, {"name": "twice", "file": source}:
+            result = call("get_source", **arguments)
+            assert result["isError"] and "no declaration" in result["content"][0]["text"], result
         outline = good("file_outline", file=os.path.join("lib", "source", "mcplib.d"))  # relative to the workspace
         assert [d["name"] for d in outline["declarations"]] == ["twice", "LibraryThing", "size"], outline
-        assert outline["declarations"][2]["container"] == "LibraryThing", outline
+        assert outline["declarations"][2]["container"] == "LibraryThing" and outline["module"] == "mcplib", outline
+        outline = good("file_outline", file=library, comments=True)
+        assert outline["declarations"][1]["comment"] == "A thing.", outline
 
         # changed on disk, as an agent does
         with open(library, "w") as f:
@@ -457,7 +472,18 @@ def test_symbols(program):
                 os.symlink(os.path.join(other, "far.d"), os.path.join(directory, "source", "link.d"))
                 uses = good("find_references", file=inner, line=1, name="size")
                 assert not any(r["file"].endswith("link.d") for r in uses["references"]), uses
+                assert call("get_source", name="FarAway")["isError"]
+                assert good("find_symbol", name="FarAway")["count"] == 0
                 os.remove(os.path.join(directory, "source", "link.d"))
+
+        # not UTF-8: only the bad bytes are replaced
+        old = os.path.join(directory, "source", "old.d")
+        with open(old, "wb") as f:
+            f.write(b"module old;\n//\xc4ndern\nint \xe9A;\nvoid oldFunction() {}\n")
+        [found] = good("get_source", name="oldFunction")["declarations"]
+        assert found["line"] == 4 and good("find_symbol", name="old", kind="function")["count"] > 0, found
+        assert "oldFunction" in [d["name"] for d in good("file_outline", file=old)["declarations"]]
+        os.remove(old)
 
         result = call("find_definition", file=source, line=2, name="size")
         assert result["isError"] and "with it: 5" in result["content"][0]["text"], result
@@ -465,10 +491,10 @@ def test_symbols(program):
             outside = os.path.join(other, "secret.d")
             with open(outside, "w") as f:
                 f.write("int secret;\n")
-            for tool in ("file_outline", "find_definition"):
+            for tool in ("file_outline", "find_definition", "get_source"):
                 assert call(tool, file=outside, line=1, name="secret")["isError"]
         assert call("find_definition", file=source, line=0, name="twice")["isError"]
-        assert call("find_type")["isError"]
+        assert call("find_symbol")["isError"]
         server.close()
 
 
@@ -496,7 +522,7 @@ def test_allowed(program):
             server = Server(program, "--mcp", "--settings-dir=" + folder, *(["--mcp-allow=" + option] if option else []))
             initialize(server)
             offered = tools(server)
-            assert offered["workspace_info"] and offered["get_errors"] and offered["find_type"], offered
+            assert offered["workspace_info"] and offered["get_errors"] and offered["find_symbol"], offered
             changing = {name for name, only_reads in offered.items() if not only_reads}
             result = server.request("tools/call", {"name": "build"})["result"]
             assert result["isError"], result

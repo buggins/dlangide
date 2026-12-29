@@ -283,8 +283,9 @@ Other programs have a configuration file, often in this form:
 | `run_tests` | runs a project's unit tests with `dub test`, also with another compiler; failures with file, line and message |
 | `get_errors` | the messages of the last build, without building |
 | `find_definition`, `find_references`, `get_documentation` | for a symbol given by file, line and name |
-| `find_type` | types by name, also in libraries |
-| `file_outline` | the declarations of a file |
+| `find_symbol` | types, functions, variables and enum members by name, also in libraries |
+| `get_source` | the source of a declaration by its name, e.g. `Shape.area`, with its comments and overloads |
+| `file_outline` | the declarations and unit tests of a file, with types, attributes and, if asked for, the first line of each comment |
 
 What an agent can do is set in the preferences, "AI agents (MCP)": only read, or also build, run tests and select build options (the
 default). It takes effect at once, also for agents that use another DlangIDE window; only a build that has begun goes on. `--mcp-allow=read`

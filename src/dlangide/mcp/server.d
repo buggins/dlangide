@@ -151,9 +151,29 @@ final class McpCall {
 
 /// `text` with invalid UTF-8 replaced
 string validText(string text) {
-    import std.array : array;
-    import std.utf : byUTF;
-    return text.byUTF!dchar.byUTF!char.array.idup;
+    import std.array : appender;
+    import std.utf : decode, UTFException, validate;
+    try {
+        validate(text);
+        return text;
+    } catch (UTFException e) { // replaced below; byte by byte, as byUTF also drops the character after an invalid one
+        auto res = appender!string;
+        for (size_t i = 0; i < text.length;) {
+            immutable size_t start = i;
+            try {
+                decode(text, i);
+                res ~= text[start .. i];
+            } catch (UTFException e2) {
+                res ~= "\uFFFD";
+                i = start + 1;
+            }
+        }
+        return res.data;
+    }
+}
+
+unittest {
+    assert(validText("\xE4rger \u00E4 a\xFF\nb\xC3") == "\uFFFDrger \u00E4 a\uFFFD\nb\uFFFD" && validText("ok") == "ok" && !validText(null).length);
 }
 
 /// handles the messages of one client; not thread safe

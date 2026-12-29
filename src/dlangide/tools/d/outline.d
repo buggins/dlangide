@@ -6,6 +6,7 @@
 module dlangide.tools.d.outline;
 
 import std.array : appender;
+import std.typecons : Rebindable;
 import std.uni : toLower;
 
 import dparse.ast;
@@ -31,6 +32,8 @@ enum OutlineKind : ubyte {
     destructor,
     variable,
     alias_,
+    /// only in a FileOutline
+    unittest_,
 }
 
 /// the icon resource of a kind (the icons of the completion popup)
@@ -49,6 +52,7 @@ string outlineIcon(OutlineKind kind) pure nothrow @safe {
         case OutlineKind.destructor: return "symbol-function";
         case OutlineKind.variable: return "symbol-membervar";
         case OutlineKind.alias_: return "symbol-alias";
+        case OutlineKind.unittest_: return "symbol-function";
     }
 }
 
@@ -66,6 +70,18 @@ struct OutlineSymbol {
     /// the last line of the declaration (its body included)
     int lastLine;
     OutlineSymbol[] children;
+
+    // only in a FileOutline:
+    /// "private", "package(pkg)" etc., also from `private:` and `private { }`; null for a public one
+    string protection;
+    /// the other attributes, separated by spaces, in the order of the source: "static const @safe"
+    string attributes;
+    /// the documentation comment without its decoration
+    string documentation;
+    /// the text of the whole declaration in the file, with the comments above it: from the byte `begin` to before `end`
+    size_t begin;
+    /// ditto
+    size_t end;
 
     /// the text shown for the symbol
     @property string label() const {
@@ -85,6 +101,28 @@ struct OutlineSymbol {
     declarations the parser recovers are listed.
 */
 OutlineSymbol[] collectOutline(string fileName, string text) {
+    return collect(fileName, text, false).symbols;
+}
+
+/// a file for the tools of an AI agent (#854): more about each declaration, and the unittests
+struct FileOutline {
+    /// the name of the file without a module declaration
+    string moduleName;
+    /// the comment of the module declaration without its decoration
+    string documentation;
+    OutlineSymbol[] symbols;
+}
+
+/// as `collectOutline`
+FileOutline collectFileOutline(string fileName, string text) {
+    return collect(fileName, text, true);
+}
+
+private FileOutline collect(string fileName, string text, bool details) {
+    import dlangide.tools.d.dcdinterface : cleanDocComment;
+    import std.algorithm : map;
+    import std.array : join;
+    import std.path : baseName, stripExtension;
     LexerConfig config;
     config.fileName = fileName;
     auto stringCache = StringCache(StringCache.defaultBucketCount);
@@ -92,9 +130,17 @@ OutlineSymbol[] collectOutline(string fileName, string text) {
     RollbackAllocator rba;
     uint errors;
     Module mod = parseModule(tokens, fileName, &rba, &ignoreParserMessage, &errors);
-    auto collector = new OutlineCollector(text);
+    auto collector = new OutlineCollector(text, details);
     collector.visit(mod);
-    return collector.levels[0];
+    FileOutline res;
+    if (details) {
+        const ModuleDeclaration m = mod.moduleDeclaration;
+        res.moduleName = m && m.moduleName ? m.moduleName.identifiers.map!(t => t.text).join(".").idup
+            : fileName.baseName.stripExtension;
+        res.documentation = m ? cleanDocComment(m.comment.idup) : null;
+    }
+    res.symbols = collector.levels[0];
+    return res;
 }
 
 /// `collectOutline`, or no symbols if parsing throws (logged): the Outline panel parses half-typed code on the DCD
@@ -108,6 +154,25 @@ OutlineSymbol[] collectOutlineSafely(string fileName, string text) {
         Log.w("Outline of ", fileName, " failed: ", e.msg);
         return null;
     }
+}
+
+/// ditto, for `collectFileOutline`
+FileOutline collectFileOutlineSafely(string fileName, string text) {
+    try {
+        return collectFileOutline(fileName, text);
+    } catch (Exception e) {
+        import dlangui.core.logger : Log;
+        Log.w("Outline of ", fileName, " failed: ", e.msg); // swallowed: as above
+        return FileOutline.init;
+    }
+}
+
+/// only spaces, no line end
+private bool isBlankInLine(string text) {
+    foreach (char c; text)
+        if (c != ' ' && c != '\t')
+            return false;
+    return true;
 }
 
 /// the byte after a token: keywords and operators have no text, their spelling is their type's
@@ -124,8 +189,28 @@ private final class OutlineCollector : ASTVisitor {
     OutlineSymbol[][] levels;
     private string _text;
     private LineIndex _lines;
+    /// for a FileOutline
+    private bool _details;
+    /// the declaration that is visited
+    private Rebindable!(const Declaration) _declaration;
 
-    this(string text) {
+    /// the attributes a declaration gets from the source around it
+    private static struct Attributes {
+        string protection;
+        string[] others;
+
+        void add(string text, bool isProtection) {
+            import std.algorithm : canFind;
+            if (isProtection)
+                protection = text;
+            else if (text.length && !others.canFind(text))
+                others ~= text;
+        }
+    }
+    private Attributes _attributes;
+
+    this(string text, bool details) {
+        _details = details;
         // here, not as the field's initializer: that array would be shared by all collectors
         levels = [null];
         _text = text;
@@ -145,7 +230,153 @@ private final class OutlineCollector : ASTVisitor {
             int column;
             _lines.position(tokenEnd(node.tokens[$ - 1]), s.lastLine, column);
         }
+        if (_details)
+            addDetails(s, node);
         return s;
+    }
+
+    private void addDetails(ref OutlineSymbol s, const BaseNode node) {
+        import dlangide.tools.d.dcdinterface : cleanDocComment;
+        import std.array : join;
+        // `int a, b;`: the source of each one is the whole declaration; an enum's members have no declaration of their own
+        immutable bool isMember = cast(const EnumMember)node || cast(const AnonymousEnumMember)node;
+        const(Token)[] tokens = isMember || !_declaration ? node.tokens : _declaration.tokens;
+        if (tokens.length) {
+            const Token last = tokens[$ - 1];
+            s.begin = beginWithComments(tokens[0]);
+            s.end = tokenEnd(last);
+            string comment = tokens[0].comment;
+            foreach (ref t; last.trailingTrivia) { // `int a; /// its comment`
+                if (t.type == tok!"comment" && _text[s.end .. t.index].isBlankInLine)
+                    s.end = t.index + t.text.length;
+            }
+            if (!comment.length)
+                comment = last.trailingComment;
+            if (isMember && !comment.length) { // `one, /// its comment`: a part of the comma
+                comment = memberComment(node);
+                if (comment.length)
+                    s.end = endOfLineComment(s.end);
+            }
+            s.documentation = cleanDocComment(comment.idup);
+        }
+        Attributes all = _attributes;
+        all.others = all.others.dup;
+        if (!isMember && _declaration) {
+            foreach (a; _declaration.attributes)
+                addAttribute(all, a);
+            if (const v = _declaration.variableDeclaration) {
+                addAll(all, v.storageClasses);
+                if (v.autoDeclaration)
+                    addAll(all, v.autoDeclaration.storageClasses);
+            }
+        }
+        if (auto f = cast(const FunctionDeclaration)node) {
+            addAll(all, f.storageClasses);
+            addAll(all, f.memberFunctionAttributes);
+        } else if (auto c = cast(const Constructor)node)
+            addAll(all, c.memberFunctionAttributes);
+        s.protection = all.protection == "public" ? null : all.protection;
+        s.attributes = all.others.join(" ");
+    }
+
+    private void addAll(ref Attributes all, const(MemberFunctionAttribute)[] attributes) {
+        foreach (a; attributes)
+            all.add(a.atAttribute ? text(a.atAttribute) : str(a.tokenType).idup, false);
+    }
+
+    /// what the parser puts here instead of into the attributes if a type is inferred
+    private void addAll(ref Attributes all, const(StorageClass)[] storageClasses) {
+        foreach (c; storageClasses)
+            if (c.token.type != tok!"auto" && c.token.type != tok!"enum")
+                all.add(c.tokens.length ? text(c) : str(c.token.type).idup, false);
+    }
+
+    private static string memberComment(const BaseNode node) {
+        if (auto m = cast(const EnumMember)node)
+            return m.comment;
+        auto m = cast(const AnonymousEnumMember)node;
+        return m ? m.comment : null;
+    }
+
+    /// the end of a comment after a comma at `end`, or `end`
+    private size_t endOfLineComment(size_t end) {
+        import std.string : indexOf;
+        size_t i = end;
+        while (i < _text.length && (_text[i] == ' ' || _text[i] == '\t' || _text[i] == ','))
+            i++;
+        string rest = _text[i .. $];
+        if (rest.length < 3 || rest[0] != '/')
+            return end;
+        ptrdiff_t length = rest[1] == '/' ? rest.indexOf('\n') : rest.indexOf(rest[1] == '*' ? "*/" : "+/") + 2;
+        if (rest[1] == '/' && length < 0)
+            length = rest.length;
+        if (rest[1] == '/' && length > 0 && rest[length - 1] == '\r')
+            length--;
+        return length > 2 ? i + length : end;
+    }
+
+    private void addAttribute(ref Attributes all, const Attribute a) {
+        immutable type = a.attribute.type;
+        immutable bool isProtection = type == tok!"private" || type == tok!"protected" || type == tok!"public"
+            || type == tok!"package" || type == tok!"export";
+        all.add(a.tokens.length ? text(a) : str(type).idup, isProtection);
+    }
+
+    /// the start of the comments that belong to the declaration starting with `first`: documentation comments, and others without an
+    /// empty line in between
+    private size_t beginWithComments(const Token first) {
+        import std.algorithm : count, startsWith;
+        size_t begin = first.index;
+        foreach_reverse (ref t; first.leadingTrivia) {
+            if (t.type != tok!"comment")
+                continue;
+            size_t end = t.index + t.text.length;
+            if (end > begin)
+                break;
+            immutable bool isDocumentation = t.text.startsWith("///", "/**", "/++") > 0;
+            if (!isDocumentation && _text[end .. begin].count('\n') > 1)
+                break;
+            begin = t.index;
+        }
+        return begin;
+    }
+
+    override void visit(const ConditionalDeclaration d) {
+        Attributes attributes = _attributes;
+        attributes.others = attributes.others.dup;
+        foreach (t; d.trueDeclarations)
+            visit(t);
+        _attributes = attributes; // `private:` in the first branch isn't for the other one
+        foreach (f; d.falseDeclarations)
+            visit(f);
+    }
+
+    override void visit(const Declaration d) {
+        if (!_details) {
+            d.accept(this);
+            return;
+        }
+        if (d.attributeDeclaration) { // `private:`, up to the end of the block
+            foreach (a; d.attributes)
+                addAttribute(_attributes, a);
+            if (d.attributeDeclaration.attribute)
+                addAttribute(_attributes, d.attributeDeclaration.attribute);
+            return;
+        }
+        auto outer = _declaration;
+        Attributes attributes = _attributes;
+        _declaration = d;
+        // `private { }`, `private enum { a }`, `private version (X) { }`, `private union { int a; }`
+        if (d.declarations.length || d.anonymousEnumDeclaration || d.conditionalDeclaration || d.staticForeachDeclaration
+                || (d.structDeclaration && !d.structDeclaration.name.text.length)
+                || (d.unionDeclaration && !d.unionDeclaration.name.text.length))
+            foreach (a; d.attributes)
+                addAttribute(_attributes, a);
+        d.accept(this);
+        _declaration = outer;
+        // what is after `private:` in a block with braces, too, isn't for what follows the block
+        attributes.others = attributes.others.dup;
+        _attributes = attributes;
     }
 
     private void add(OutlineSymbol s) {
@@ -155,7 +386,10 @@ private final class OutlineCollector : ASTVisitor {
     /// adds a declaration with the declarations inside it
     private void withMembers(OutlineSymbol s, const BaseNode node) {
         levels ~= null;
+        Attributes attributes = _attributes;
+        _attributes = Attributes.init;
         node.accept(this);
+        _attributes = attributes;
         s.children = levels[$ - 1];
         levels = levels[0 .. $ - 1];
         add(s);
@@ -204,10 +438,20 @@ private final class OutlineCollector : ASTVisitor {
         return t.length ? " : " ~ t : null;
     }
 
-    override void visit(const ClassDeclaration d) { aggregate(d, OutlineKind.class_); }
-    override void visit(const InterfaceDeclaration d) { aggregate(d, OutlineKind.interface_); }
-    override void visit(const StructDeclaration d) { aggregate(d, OutlineKind.struct_); }
-    override void visit(const UnionDeclaration d) { aggregate(d, OutlineKind.union_); }
+    /// the template parameters and base classes of a type
+    private string typeParameters(T)(const T d) {
+        if (!_details)
+            return null;
+        string res = text(d.templateParameters);
+        static if (__traits(hasMember, T, "baseClassList"))
+            res ~= typeDetail(d.baseClassList);
+        return res;
+    }
+
+    override void visit(const ClassDeclaration d) { aggregate(d, OutlineKind.class_, typeParameters(d)); }
+    override void visit(const InterfaceDeclaration d) { aggregate(d, OutlineKind.interface_, typeParameters(d)); }
+    override void visit(const StructDeclaration d) { aggregate(d, OutlineKind.struct_, typeParameters(d)); }
+    override void visit(const UnionDeclaration d) { aggregate(d, OutlineKind.union_, typeParameters(d)); }
     override void visit(const TemplateDeclaration d) {
         aggregate(d, OutlineKind.template_, text(d.templateParameters));
     }
@@ -291,7 +535,10 @@ private final class OutlineCollector : ASTVisitor {
     // not into function bodies, function literals, unittests and invariants: their declarations are local
     override void visit(const FunctionBody d) {}
     override void visit(const FunctionLiteralExpression d) {}
-    override void visit(const Unittest d) {}
+    override void visit(const Unittest d) {
+        if (_details && d.tokens.length)
+            add(symbol("unittest", d.tokens[0].index, OutlineKind.unittest_, d, null));
+    }
     override void visit(const Invariant d) {}
 }
 
@@ -454,4 +701,91 @@ unittest {
 unittest {
     OutlineSymbol[] o = collectOutline("d.d", "int f(int a, // count\n    int b /* more */, string s = \"x  y\") { return 0; }");
     assert(o.length == 1 && o[0].label == `f(int a, int b, string s = "x y") : int`, o[0].label);
+}
+
+// what a FileOutline has besides
+unittest {
+    string text = q{/// The module's comment
+module pkg.mod;
+
+// not about C
+
+/// A class.
+/// With more text.
+@safe class C(T) : Base, I {
+    int first; /// the first one
+private:
+    static int second, third;
+    // near
+    public const(T) get(U)(U u) const @nogc { return T.init; }
+    protected {
+        this(int a) pure {}
+    }
+    int last;
+}
+enum E {
+    /// One
+    one,
+    two
+}
+void f() {}
+/// works
+unittest { int local; }
+package(pkg) auto x = 1;
+version (Posix) { private: int y; }
+int z;
+};
+    FileOutline o = collectFileOutline("mod.d", text);
+    assert(o.moduleName == "pkg.mod" && o.documentation == "The module's comment");
+    string source(const OutlineSymbol s) { return text[s.begin .. s.end]; }
+    const c = o.symbols[0];
+    assert(c.label == "C(T) : Base, I" && c.attributes == "@safe" && !c.protection, c.label ~ c.attributes);
+    assert(c.documentation == "A class.\nWith more text.");
+    import std.algorithm : endsWith, startsWith;
+    assert(source(c).startsWith("/// A class.") && source(c).endsWith("int last;\n}"));
+    assert(c.children[0].documentation == "the first one" && source(c.children[0]) == "int first; /// the first one");
+    assert(c.children[2].name == "third" && c.children[2].protection == "private" && c.children[2].attributes == "static");
+    assert(source(c.children[2]) == "static int second, third;");
+    const get = c.children[3];
+    assert(!get.protection && get.attributes == "const @nogc" && !get.documentation, get.attributes);
+    assert(source(get).startsWith("// near\n") && source(get).endsWith("}"));
+    assert(c.children[4].protection == "protected" && c.children[4].attributes == "pure" && source(c.children[4]) == "this(int a) pure {}");
+    assert(c.children[5].name == "last" && c.children[5].protection == "private");
+    const e = o.symbols[1];
+    assert(source(e.children[0]) == "/// One\n    one" && e.children[0].documentation == "One" && !e.children[1].documentation);
+    assert(o.symbols[2].name == "f" && !o.symbols[2].documentation);
+    assert(o.symbols[3].kind == OutlineKind.unittest_ && o.symbols[3].documentation == "works" && source(o.symbols[3]).endsWith("local; }"));
+    assert(o.symbols[4].name == "x" && o.symbols[4].protection == "package(pkg)");
+    assert(o.symbols[5].name == "y" && o.symbols[5].protection == "private");
+    assert(o.symbols[6].name == "z" && !o.symbols[6].protection && o.symbols.length == 7);
+
+    // attributes in front of a group, in one branch, and with an inferred type
+    static string attributes(string text) {
+        import std.array : join;
+        string[] res;
+        void add(const(OutlineSymbol)[] level) {
+            foreach (ref s; level) {
+                res ~= s.name ~ ":" ~ s.protection ~ ":" ~ s.attributes;
+                add(s.children);
+            }
+        }
+        add(collectFileOutline("mod.d", text).symbols);
+        return res.join(" ");
+    }
+    assert(attributes("private enum { a, b } int c;") == "a:private: b:private: c::");
+    assert(attributes("private enum E { a } private union { int i; } private version (Posix) { int y; }") == "E:private: a:: i:private: y:private:");
+    assert(attributes("version (Posix) { private: static: int x; } else { int y; } int z;") == "x:private:static y:: z::");
+    string inferred = attributes("static auto create() { return 1; } override @property auto size() const { return 1; } immutable limit = 5; static x = 1;"
+        ~ " private auto y = 1; enum e = 1;");
+    assert(inferred == "create::static size::override @property const limit::immutable x::static y:private: e::", inferred);
+
+    string members = "enum E {\n    one, /// first\r\n    two = 2, /** second */ three, // no documentation\n    four /// last\n}";
+    const e2 = collectFileOutline("mod.d", members).symbols[0].children;
+    assert(e2[0].documentation == "first" && members[e2[0].begin .. e2[0].end] == "one, /// first");
+    assert(!e2[2].documentation && members[e2[2].begin .. e2[2].end] == "three" && e2[3].documentation == "last");
+
+    assert(collectFileOutline("dir/script.d", "void f() {}").moduleName == "script");
+    // half-typed code
+    foreach (i; 0 .. text.length)
+        collectFileOutline("mod.d", text[0 .. i]);
 }
