@@ -127,7 +127,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     dstring frameWindowCaptionSuffix = "DLangIDE"d;
 
-    this(Window window) {
+    /// `settingsFolder`: null for the default one
+    this(Window window, string settingsFolder = null) {
+        if (settingsFolder)
+            _settingsDir = settingsFolder;
         super();
         window.mainWidget = this;
         window.onFilesDropped = &onFilesDropped;

@@ -231,13 +231,16 @@ Command line
 | Option | |
 |---|---|
 | `--mcp` | serves an AI agent, see below |
+| `--settings-dir=<folder>` | uses the settings in this folder instead of yours; a folder without settings gets a copy of them |
 | `--log-file=<file>` | writes the log to this file |
 | `--log-level=<level>` | `error`, `warn`, `info`, `debug` or `trace` |
 
 A folder is opened with its workspace, or with its `dub.json` or `dub.sdl` and a new workspace next to it. A workspace file
 (`.dlangidews`) that doesn't exist is created, with the DUB project in its folder if there is one.
 
-Several IDEs can run at the same time. Give each its own `--log-file`.
+Several IDEs can run at the same time, with different projects. Each saves only the settings that were changed in it, and doesn't
+use changes made in another one before its next start. If you log to a file, give each its own `--log-file`. For an agent that must
+not change your settings, use `--settings-dir`.
 
 
 Use with AI coding agents

@@ -20,11 +20,12 @@ MODERN = "2026-07-28"
 
 
 class Server:
-    def __init__(self, program, *args):
+    def __init__(self, program, *args, home=None):
         """`program`: also a list, or on Windows a command line, with all arguments"""
         # a home directory of its own: settings and recent files of the user aren't touched
         self.home = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        env = dict(os.environ, HOME=self.home.name, APPDATA=self.home.name, LOCALAPPDATA=self.home.name)
+        home = home or self.home.name
+        env = dict(os.environ, HOME=home, APPDATA=home, LOCALAPPDATA=home)
         self.log = tempfile.TemporaryFile()
         self.process = subprocess.Popen([program, *args] if args else program, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=self.log, env=env, cwd=self.home.name)
@@ -544,9 +545,53 @@ def test_command_line(program):
                 assert len(f.read()) > 1000, file
 
 
+def test_shared_settings(program):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        projects = [os.path.join(directory, name) for name in ("first", "second", "third")]
+        for p in projects:
+            os.mkdir(p)
+            make_project(p)
+        home = os.path.join(directory, "home")
+        os.mkdir(home)
+
+        def settings(folder):
+            with open(os.path.join(folder, "settings.json")) as f:
+                return json.load(f)
+
+        def recent(folder):
+            return [os.path.basename(os.path.dirname(w)) for w in settings(folder)["history"]["recentWorkspaces"]]
+
+        # two IDEs with the same settings; the first one closes last
+        first = Server(program, "--mcp", projects[0], home=home)
+        initialize(first)
+        second = Server(program, "--mcp", projects[1], home=home)
+        initialize(second)
+        shared = os.path.join(home, ".dlangide")
+        second.close()
+        changed = settings(shared)  # as if a preference had been changed in the second one
+        changed["editors"]["textEditor"]["tabSize"] = 7
+        with open(os.path.join(shared, "settings.json"), "w") as f:
+            json.dump(changed, f)
+        first.close()
+        assert sorted(recent(shared)) == ["first", "second"], recent(shared)
+        assert settings(shared)["editors"]["textEditor"]["tabSize"] == 7
+
+        # a settings folder of its own: a copy at first; the shared one isn't touched
+        own = os.path.join(directory, "own settings")
+        for _ in range(2):
+            third = Server(program, "--mcp", "--settings-dir=" + own, "--log-file=" + os.path.join(own, "ide.log"), projects[2],
+                           home=home)
+            initialize(third)
+            third.close()
+            assert recent(own)[0] == "third" and sorted(recent(own)) == ["first", "second", "third"], recent(own)
+            assert settings(own)["editors"]["textEditor"]["tabSize"] == 7
+        assert sorted(recent(shared)) == ["first", "second"], recent(shared)
+
+
 def main():
     program = os.path.abspath(sys.argv[1])
-    for test in test_refused, test_handshake, test_modern, test_build, test_build_options, test_symbols, test_run_tests, test_command_line:
+    for test in test_refused, test_handshake, test_modern, test_build, test_build_options, test_symbols, test_run_tests, test_command_line, \
+            test_shared_settings:
         test(program)
         print(test.__name__, "ok", flush=True)
 
