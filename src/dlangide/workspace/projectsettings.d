@@ -5,6 +5,7 @@ import dlangui.core.i18n;
 
 import ddebug.common.programenv : EnvironmentVariable;
 import dlangide.workspace.idesettings;
+import dlangide.workspace.project : splitCommandLine;
 import dlangide.workspace.settingsmerge;
 
 import std.string;
@@ -97,17 +98,21 @@ class ProjectSettings : SharedSettingsFile {
         return idesettings.getToolchainCompilerExecutable(cfg);
     }
 
-    string getDubAdditionalParams(IDESettings idesettings) {
+    /// The additional DUB parameters of the preferences, the toolchain and the project, and the verbose option. Each setting
+    /// is split for itself: a missing quote in one doesn't affect the others (#877)
+    string[] getDubAdditionalParams(IDESettings idesettings) {
         return getDubAdditionalParams(idesettings, toolchain);
     }
 
     /// ditto, for the toolchain `cfg` instead of the project's
-    string getDubAdditionalParams(IDESettings idesettings, string cfg) {
+    string[] getDubAdditionalParams(IDESettings idesettings, string cfg) {
         string globalparams = idesettings.dubAdditionalParams;
         string globaltoolchainparams = idesettings.getToolchainAdditionalDubParams(cfg);
         string projectparams = buildSettings.getString("dub_additional_params", "");
-        string verbosity = buildVerbose ? "-v" : null;
-        return joinParams(globalparams, globaltoolchainparams, projectparams, verbosity);
+        string[] res = splitCommandLine(globalparams) ~ splitCommandLine(globaltoolchainparams) ~ splitCommandLine(projectparams);
+        if (buildVerbose)
+            res ~= "-v";
+        return res;
     }
 
     string getArch(IDESettings idesettings) {
@@ -184,20 +189,21 @@ unittest {
     assert(!settings.environmentVariables.length);
 }
 
-/// join parameter lists separating with space
-string joinParams(string[] params...) pure {
-    char[] res;
-    foreach(param; params) {
-        string s = param.strip;
-        if (!s.empty) {
-            if (!res.empty)
-                res ~= " ";
-            res ~= s;
-        }
-    }
-    if (res.empty)
-        return null;
-    return res.dup;
+// several additional DUB parameters; a missing quote in one setting doesn't affect the others (#877)
+unittest {
+    auto ide = new IDESettings(null);
+    scope(exit) destroy(ide);
+    ide.updateDefaults();
+    auto project = new ProjectSettings(null);
+    scope(exit) destroy(project);
+    project.updateDefaults();
+    assert(project.getDubAdditionalParams(ide) == []);
+    ide.dubSettings.setString("additional_params", `--cache="my cache" "--x`);
+    ide.dmdToolchainSettings.setString("dub_additional_params", "--force");
+    project.buildSettings.setString("dub_additional_params", ` --d-version=A  --d-version="B" `);
+    project.buildSettings.setBoolean("verbose", true);
+    assert(project.getDubAdditionalParams(ide, "dmd")
+        == ["--cache=my cache", `"--x`, "--force", "--d-version=A", "--d-version=B", "-v"]);
 }
 
 /// the Default toolchain uses the DMD executable from Preferences when it was set (#364)

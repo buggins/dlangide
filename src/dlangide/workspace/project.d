@@ -1470,9 +1470,19 @@ unittest {
 }
 
 /// split command line into arguments: separated by whitespace, "..." and '...' group (quotes are removed),
-/// \" inside "..." is a quote; other backslashes are kept as is (Windows paths)
+/// \" inside "..." is a quote, unless none follows to close it: "C:\my dir\"; other backslashes are kept as is (Windows
+/// paths). A quote that nothing closes is an ordinary character: /home/o'brien; also an apostrophe in a word if the next
+/// one is in a word, too: -I/home/o'brien/a -I/home/o'brien/b (#877)
 string[] splitCommandLine(string s) pure {
-    import std.ascii : isWhite;
+    import std.ascii : isAlphaNum, isWhite;
+    import std.string : indexOf;
+    bool opens(size_t pos) {
+        immutable ptrdiff_t length = s[pos + 1 .. $].indexOf(s[pos]);
+        if (length < 0)
+            return false;
+        immutable size_t afterClosing = pos + 1 + length + 1;
+        return s[pos] == '"' || !pos || !isAlphaNum(s[pos - 1]) || afterClosing == s.length || isWhite(s[afterClosing]);
+    }
     string[] res;
     char[] arg;
     bool inArg = false;
@@ -1482,12 +1492,13 @@ string[] splitCommandLine(string s) pure {
         if (quote) {
             if (ch == quote) {
                 quote = 0;
-            } else if (ch == '\\' && quote == '"' && i + 1 < s.length && s[i + 1] == '"') {
+            } else if (ch == '\\' && quote == '"' && i + 1 < s.length && s[i + 1] == '"'
+                    && s[i + 2 .. $].indexOf('"') >= 0) {
                 arg ~= s[++i];
             } else {
                 arg ~= ch;
             }
-        } else if (ch == '"' || ch == '\'') {
+        } else if ((ch == '"' || ch == '\'') && opens(i)) {
             quote = ch;
             inArg = true;
         } else if (isWhite(ch)) {
@@ -1515,6 +1526,14 @@ unittest {
     assert(splitCommandLine(`"" a`) == ["", "a"]);
     assert(splitCommandLine(`"q\"uote"`) == [`q"uote`]);
     assert(splitCommandLine(`C:\dir\file.txt "C:\Program Files\x"`) == [`C:\dir\file.txt`, `C:\Program Files\x`]);
+    // quotes that nothing closes (#877)
+    assert(splitCommandLine(`-I/home/o'brien/lib -g`) == ["-I/home/o'brien/lib", "-g"]);
+    assert(splitCommandLine(`-I/home/o'brien/lib -J/home/o'brien/views`) == ["-I/home/o'brien/lib", "-J/home/o'brien/views"]);
+    assert(splitCommandLine(`-I'/my dir' 'my dir'/x --y='a b'/c`) == ["-I/my dir", "my dir/x", "--y=a b/c"]);
+    assert(splitCommandLine(`"a b c' "`) == ["a b c' "]);
+    assert(splitCommandLine(`a "b c`) == ["a", `"b`, "c"]);
+    assert(splitCommandLine(`"--cache=C:\my dir\"`) == [`--cache=C:\my dir\`]);
+    assert(splitCommandLine(`"`) == [`"`] && splitCommandLine(`x\"`) == [`x\"`]);
 }
 
 /// a name for a new project or workspace: letters, digits, '_' and '-'; not a Windows device name (`con`: the

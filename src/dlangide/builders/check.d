@@ -144,13 +144,11 @@ private immutable Option[] OPTIONS = [
 ];
 
 /// The ones of DUB's additional parameters in the preferences that `dub describe` knows, too. `compiler`: changed if they name one
-string[] describeParameters(string params, ref string compiler) {
+string[] describeParameters(const(string)[] words, ref string compiler) {
     import std.algorithm : canFind, startsWith;
-    import std.array : split;
     static immutable string[] WITH_VALUE = ["--arch", "-a", "--build", "-b", "--cache", "--compiler", "--config", "-c", "--debug", "-d",
         "--d-version", "--override-config", "--registry", "--skip-registry"];
     static immutable string[] FLAGS = ["--filter-versions", "--nodeps"];
-    string[] words = params.split;
     string[] res;
     for (size_t i = 0; i < words.length; i++) {
         string word = words[i];
@@ -433,7 +431,7 @@ unittest {
     assert(responseFile(["-o-", "-J/a/my views"], CompilerFlags.dmd) == "-o-\n\"-J/a/my views\"\n");
     assert(responseFile(["/o'b/a.d"], CompilerFlags.ldc) == "\"/o'b/a.d\"\n");
     string compiler;
-    assert(describeParameters("--force -v  --d-version A --override-config=b/c -ax86 --nodeps --parallel", compiler)
+    assert(describeParameters(["--force", "-v", "--d-version", "A", "--override-config=b/c", "-ax86", "--nodeps", "--parallel"], compiler)
         == ["--d-version", "A", "--override-config=b/c", "-ax86", "--nodeps"] && !compiler);
-    assert(describeParameters("--compiler=my-ldc2 -c", compiler) == ["--compiler=my-ldc2"] && compiler == "my-ldc2");
+    assert(describeParameters(["--compiler=my-ldc2", "-c"], compiler) == ["--compiler=my-ldc2"] && compiler == "my-ldc2");
 }
