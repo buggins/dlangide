@@ -598,8 +598,18 @@ class Project : WorkspaceItem {
 
     /// ditto, those in its configurations
     @property string[] configurationDependencyNames() {
+        return configDependencyNames(_projectFile.setting);
+    }
+
+    /// the names of both, as the project file is now (`currentSetting`)
+    @property string[] currentDependencyNames() {
+        Setting setting = currentSetting;
+        return dependencyNames(setting) ~ configDependencyNames(setting);
+    }
+
+    private static string[] configDependencyNames(Setting settings) {
         string[] res;
-        Setting configs = _projectFile.setting.objectByPath("configurations");
+        Setting configs = settings.objectByPath("configurations");
         if (configs && configs.isArray)
             foreach (i; 0 .. cast(int)configs.length)
                 if (configs[i] && configs[i].isObject)
@@ -1038,10 +1048,28 @@ class Project : WorkspaceItem {
     /// reads the configurations from the project file again; true if they changed. A file that can't be read, e.g. while it is
     /// written, changes nothing
     bool reloadConfigurations() {
+        Setting setting = readSetting();
+        if (!setting)
+            return false;
+        ProjectConfiguration[] configurations = ProjectConfiguration.load(setting);
+        if (configurations == _configurations)
+            return false;
+        _configurations = configurations;
+        return true;
+    }
+
+    /// what the project file says now: it can have changed since it was loaded. If it can't be read, as it was then
+    @property Setting currentSetting() {
+        Setting res = !_isDependency || _isPathDependency ? readSetting() : null; // DUB's packages don't change
+        return res ? res : _projectFile.setting;
+    }
+
+    /// reads the project file again; null if that fails
+    private Setting readSetting() {
         auto file = new SettingsFile();
         // without its name it isn't complete: the beginning of a dub.sdl is valid, too
         if (!file.load(packageFile) || !file.setting.getString("name").length)
-            return false;
+            return null;
         Setting setting = file.setting;
         if (_isEmbeddedSubproject) {
             setting = null;
@@ -1050,14 +1078,8 @@ class Project : WorkspaceItem {
                 foreach (i; 0 .. cast(int)subpackages.length)
                     if (subpackages[i] && subpackages[i].isObject && subpackages[i].getString("name") == embeddedSubpackageName)
                         setting = subpackages[i];
-            if (!setting)
-                return false;
         }
-        ProjectConfiguration[] configurations = ProjectConfiguration.load(setting);
-        if (configurations == _configurations)
-            return false;
-        _configurations = configurations;
-        return true;
+        return setting;
     }
 
     override bool save(string fname = null) {
@@ -1091,7 +1113,7 @@ class Project : WorkspaceItem {
             return false;
         }
         Setting versions = selectionsFile.setting.objectByPath("versions");
-        if (!versions.isObject) {
+        if (!versions || !versions.isObject) {
             _dependencies = newdeps;
             return false;
         }
@@ -1312,6 +1334,37 @@ class DubPackageFinder {
         return null;
     }
 
+    /// the versions of a package that are downloaded, the newest one first; branches like `~master` after them
+    string[] downloadedVersions(string packageName) {
+        import std.algorithm : canFind, sort;
+        string[] res;
+        void add(string packageVersion) {
+            import dlangide.workspace.selections : isSelectableVersion;
+            // the commit of a repository isn't one; `foo-2-1.0.0` is a version of `foo-2`, not of `foo`
+            if (isSelectableVersion(packageVersion) && !res.canFind(packageVersion) && findPackage(packageName, packageVersion))
+                res ~= packageVersion;
+        }
+        foreach (dir; packageDirs) {
+            // dub >= 1.31: <packages>/<name>/<version>/, older: <packages>/<name>-<version>/
+            string versions = buildNormalizedPath(dir, packageName);
+            try {
+                if (versions.exists && versions.isDir)
+                    foreach (DirEntry e; dirEntries(versions, SpanMode.shallow))
+                        add(e.name.baseName);
+                if (dir.exists && dir.isDir)
+                    foreach (DirEntry e; dirEntries(dir, SpanMode.shallow))
+                        if (e.name.baseName.startsWith(packageName ~ "-")) {
+                            string label = e.name.baseName[packageName.length + 1 .. $];
+                            add(label);
+                        }
+            } catch (Exception e) { // no access: the versions in the other folders
+                Log.w("Cannot list the packages in ", dir, ": ", e.msg);
+            }
+        }
+        sort!((a, b) => compareDependencyVersions(a, b) > 0)(res);
+        return res;
+    }
+
     /// find package in all package directories; returns package file name or null
     string findPackage(string packageName, string packageVersion) {
         foreach (dir; packageDirs) {
@@ -1349,6 +1402,17 @@ unittest {
     finder.packageDirs = [p("missing"), p("old"), p("new")];
     assert(finder.findPackage("dlangui", "0.11.0") == p("new/dlangui/0.11.0/dlangui/dub.json"));
     assert(finder.findPackage("x11", "1.0.21") == p("old/x11-1.0.21/x11/package.json"));
+    // downloaded versions
+    addPackage("new/dlangui/0.9.0/dlangui", "dub.json");
+    addPackage("new/dlangui/~master/dlangui", "dub.json");
+    addPackage("old/dlangui-0.10.1", "dub.json");
+    addPackage("old/dlangui-0.11.0", "dub.json");
+    addPackage("old/dlangui-extra-1.0.0", "dub.json");
+    addPackage("old/dlangui-2-1.0.0", "dub.json");
+    addPackage("new/dlangui/49dfb2bf0c25a9d3176088b1b0c333f95e8c1b41/dlangui", "dub.json");
+    mkdirRecurse(p("new/dlangui/0.12.0")); // not complete
+    assert(finder.downloadedVersions("dlangui") == ["0.11.0", "0.10.1", "0.9.0", "~master"]);
+    assert(finder.downloadedVersions("nothing") is null);
 }
 
 // entries of dub.selections.json: registry versions, path and repository dependencies (#559)

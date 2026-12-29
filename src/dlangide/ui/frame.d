@@ -40,6 +40,8 @@ import dlangide.ui.shortcutmodel : checkShortcut, createShortcutModel, ShortcutC
 import dlangide.ui.stepstatus : ShortcutStepStatus;
 import dlangide.ui.debuggerui;
 
+import dlangide.workspace.dependencylist : DependencyList;
+import dlangide.workspace.selections : SelectionsUpdate;
 import dlangide.workspace.workspace;
 import dlangide.workspace.settingsmerge : lockOpenWorkspace;
 import dlangide.workspace.project;
@@ -1867,6 +1869,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             case IDEActions.WindowShowErrors:
                 a.state = currentWorkspace !is null ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
                 return true;
+            case IDEActions.UpdateProjectDependencies:
+            case IDEActions.ProjectDependencies:
+                // DUB uses only the selections of the main project: for a library, its package would be changed for nothing
+                a.state = currentWorkspace && currentWorkspace.startupProject && buildActionsEnabled
+                    && !isDependencyProject(a.objectParam) ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
+                return true;
             case IDEActions.GotoNextError:
             case IDEActions.GotoPrevError:
                 a.state = _buildIssues.length ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
@@ -1908,7 +1916,6 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             case IDEActions.RebuildWorkspace:
             case IDEActions.CleanProject:
             case IDEActions.CleanWorkspace:
-            case IDEActions.UpdateProjectDependencies:
             case IDEActions.RefreshProject:
             case IDEActions.SetStartupProject:
             case IDEActions.ProjectSettings:
@@ -2256,6 +2263,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     return true;
                 case IDEActions.UpdateProjectDependencies:
                     buildProject(BuildOperation.Upgrade, cast(Project)a.objectParam);
+                    return true;
+                case IDEActions.ProjectDependencies:
+                    showDependencies(cast(Project)a.objectParam);
                     return true;
                 case IDEActions.RefreshProject:
                     // re-read all project folders from disk, not only rebuild the tree
@@ -3778,6 +3788,123 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         startBuild(buildOp, project, listener, false);
     }
 
+    private static bool isDependencyProject(const Object obj) {
+        auto project = cast(Project)cast()obj;
+        return project && project.isDependency;
+    }
+
+    /// the change of dependencies that DUB works on; null if there is none
+    private SelectionsUpdate _dependenciesUpdate;
+
+    /// the IDE closes: DUB is stopped and the old file put back
+    private void undoDependenciesUpdate() {
+        import core.time : seconds;
+        if (!_dependenciesUpdate)
+            return;
+        if (Builder builder = cast(Builder)_currentBackgroundOperation)
+            if (!builder.killAndWait(3.seconds))
+                Log.w("DUB still runs");
+        _dependenciesUpdate.restore();
+        _dependenciesUpdate = null;
+    }
+
+    /// the Dependencies dialog (#844); null: the startup project
+    private void showDependencies(Project project) {
+        import dlangide.ui.dependenciesdialog : DependenciesDialog;
+        if (!project && currentWorkspace)
+            project = currentWorkspace.startupProject;
+        if (!project)
+            return;
+        DependencyList list;
+        try {
+            string text = selectedVersions(project);
+            if (text.length && _shownSelections.get(project.filename, null) != text) { // changed since it was loaded
+                DependencyList.check(project); // a file that isn't complete would leave the project without dependencies
+                refreshProject(project, false);
+            }
+            list = DependencyList.of(project);
+        } catch (Exception e) { // no access, or it isn't JSON
+            Log.e("Cannot read the dependencies of ", project.filename, ": ", e.msg);
+            window.showMessageBox(UIString.fromRaw(trMsg("DEPENDENCIES_TITLE", "project", project.packageName)),
+                UIString.fromRaw(trMsg("DEPENDENCIES_CANNOT_READ")));
+            return;
+        }
+        auto dlg = new DependenciesDialog(window, project.packageName.to!string, project.dir, list);
+        Workspace workspace = currentWorkspace;
+        dlg.apply = delegate(DependencyList changed) {
+            if (currentWorkspace is workspace)
+                changeDependencies(project, changed);
+        };
+        dlg.show();
+    }
+
+    /// writes the changes to `dub.selections.json`, and lets DUB select the other versions; the file is put back if that fails
+    private void changeDependencies(Project project, DependencyList list) {
+        import std.algorithm : canFind, filter;
+        import std.array : array, join;
+        void show(dstring message) {
+            window.showMessageBox(UIString.fromRaw(trMsg("DEPENDENCIES_TITLE", "project", project.packageName)), UIString.fromRaw(message));
+        }
+        if (_autoBuilder) { // as in buildProject()
+            _afterAutoBuild = delegate() { changeDependencies(project, list); };
+            requestActionsUpdate();
+            return;
+        }
+        if (!buildActionsEnabled) { // started while the dialog was open
+            show(trMsg("DEPENDENCIES_BUSY"));
+            return;
+        }
+        auto update = new SelectionsUpdate(project.dir);
+        if (!update.write(list.changes)) {
+            show(trMsg(update.undoFailed ? "DEPENDENCIES_UNDO_FAILED" : "DEPENDENCIES_NOT_WRITTEN", "file", update.filename));
+            return;
+        }
+        Workspace workspace = currentWorkspace;
+        string[] known = list.unmetNames;
+        Builder builder;
+        void ended(int exitCode) {
+            _dependenciesUpdate = null;
+            string[] refused;
+            immutable bool ok = update.finish(exitCode, refused);
+            if (currentWorkspace !is workspace)
+                return;
+            if (!ok) {
+                if (update.undoFailed)
+                    show(trMsg("DEPENDENCIES_UNDO_FAILED", "file", update.filename));
+                else if (refused.length)
+                    show(trMsg("DEPENDENCIES_REFUSED", "packages", refused.join(", ")));
+                else if (!builder || !builder.cancelRequested)
+                    show(trMsg("DEPENDENCIES_FAILED"));
+                return;
+            }
+            refreshProject(project);
+            dstring[] notes;
+            if (update.alsoChanged.length)
+                notes ~= trMsg("DEPENDENCIES_ALSO_CHANGED", "packages", update.alsoChanged.join(", "));
+            if (update.removed.length)
+                notes ~= trMsg("DEPENDENCIES_REMOVED", "packages", update.removed.join(", "));
+            string[] unmet;
+            try {
+                unmet = DependencyList.of(project).unmetNames.filter!(name => !known.canFind(name)).array;
+            } catch (Exception e) { // only a hint is missing
+                Log.w("Cannot check the versions of the dependencies: ", e.msg);
+            }
+            if (unmet.length)
+                notes ~= trMsg("DEPENDENCIES_NOT_FITTING", "packages", unmet.join(", "));
+            if (notes.length)
+                show(notes.join("\n"d));
+        }
+        _logPanel.activateLogTab();
+        // no listener: the result is known only after finish()
+        _dependenciesUpdate = update;
+        if (startBuild(BuildOperation.ResolveDependencies, project, null, false, &ended)) {
+            builder = cast(Builder)_currentBackgroundOperation;
+        } else {
+            _dependenciesUpdate = null;
+            update.restore();
+        }
+    }
+
     /// `IDESettings.saveBeforeBuild`: saves all files; false if one couldn't be saved. If it was changed on disk too, its
     /// editor asks what to do, and `afterQuestion` runs after Overwrite and Reload
     private bool savedBeforeBuild(void delegate() afterQuestion) {
@@ -4815,6 +4942,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             _mcpSession.stop();
         if (_mcpBuilder && _mcpBuilds[0].test)
             (cast(Builder)_mcpBuilder).kill(); // a test that hangs would go on
+        undoDependenciesUpdate();
         stopExecution();
         cancelAutoBuild();
         if (_autoBuilder)
@@ -4960,7 +5088,8 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out 
         ACTION_GO_TO_NEXT_ERROR, ACTION_GO_TO_PREV_ERROR);
 
     MenuItem projectItem = new MenuItem(new Action(21, "MENU_PROJECT"));
-    projectItem.add(ACTION_PROJECT_SET_STARTUP, ACTION_PROJECT_REFRESH, ACTION_PROJECT_UPDATE_DEPENDENCIES, ACTION_PROJECT_SETTINGS);
+    projectItem.add(ACTION_PROJECT_SET_STARTUP, ACTION_PROJECT_REFRESH, ACTION_PROJECT_UPDATE_DEPENDENCIES, ACTION_PROJECT_DEPENDENCIES,
+        ACTION_PROJECT_SETTINGS);
 
     MenuItem buildItem = new MenuItem(new Action(22, "MENU_BUILD"));
     Action configs = ACTION_PROJECT_BUILD_CONFIGURATION.clone;

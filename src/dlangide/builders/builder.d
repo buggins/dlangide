@@ -10,6 +10,7 @@ import dlangui.widgets.appframe;
 import std.algorithm;
 import std.array;
 import core.thread;
+import core.time : Duration, MonoTime, msecs;
 import std.string;
 import std.conv;
 
@@ -187,6 +188,20 @@ class Builder : BackgroundOperationWatcher {
             _extprocess.kill();
     }
 
+    /// ditto, and waits for its end, at most `timeout`: it can't write files any more; false if it still runs
+    bool killAndWait(Duration timeout) {
+        kill();
+        if (!_extprocess || _extprocess.state == ExternalProcessState.None)
+            return true;
+        immutable MonoTime end = MonoTime.currTime + timeout;
+        while (!_extprocess.hasExited()) {
+            if (MonoTime.currTime > end)
+                return false;
+            Thread.sleep(10.msecs);
+        }
+        return true;
+    }
+
     /// returns description of background operation to show in status line
     override @property dstring description() { return _description; }
     /// returns icon of background operation to show in status line
@@ -203,6 +218,7 @@ class Builder : BackgroundOperationWatcher {
             import dlangui.core.files;
             string exepath = findExecutablePath(_executable);
             if (!exepath) {
+                _box.writeText(trMsg("MSG_BUILDER_FAILED") ~ ": "d ~ _executable.to!dstring ~ "\n"d);
                 _finished = true;
                 destroy(_extprocess);
                 _extprocess = null;
@@ -240,6 +256,10 @@ class Builder : BackgroundOperationWatcher {
                         params ~= ("--arch=" ~ _arch).dup;
                     if (!_toolchain.empty)
                         params ~= ("--compiler=" ~ _toolchain).dup;
+                } else if (_buildOp == BuildOperation.ResolveDependencies) {
+                    import dlangide.workspace.selections : SelectionsUpdate;
+                    foreach (param; SelectionsUpdate.RESOLVE_PARAMS)
+                        params ~= param.dup;
                 } else if (_buildOp == BuildOperation.Upgrade) {
                     params ~= "upgrade".dup;
                     params ~= "--force-remove".dup;
@@ -253,7 +273,7 @@ class Builder : BackgroundOperationWatcher {
                     }
                 }
 
-                if (_buildOp != BuildOperation.Clean && _buildOp != BuildOperation.Upgrade) {
+                if (!_buildOp.among(BuildOperation.Clean, BuildOperation.Upgrade, BuildOperation.ResolveDependencies)) {
                     if (string name = _project.embeddedSubpackageName) // else dub takes the main package of the folder
                         params ~= (":" ~ name).dup;
                     if (_buildOp != BuildOperation.Test) // tests have a build type of their own
@@ -263,7 +283,8 @@ class Builder : BackgroundOperationWatcher {
                 }
 
                 // `dub test` prefers a configuration "unittest" if none is given
-                if (_projectConfig.name != ProjectConfiguration.DEFAULT_NAME && _buildOp != BuildOperation.Test) {
+                if (_projectConfig.name != ProjectConfiguration.DEFAULT_NAME
+                        && !_buildOp.among(BuildOperation.Test, BuildOperation.ResolveDependencies)) {
                     params ~= "--config=".dup ~ _projectConfig.name;
                 }
             }
