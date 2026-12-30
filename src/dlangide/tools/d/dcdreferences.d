@@ -39,6 +39,9 @@ struct ReferenceTarget {
     /// the name with its class, struct and function scopes (`Widget.measure`), as the task found it in the
     /// declaration's file; empty if the declaration is not a function
     string qualifiedName;
+    /// true if `offset` is in the text given to DCD; false if it is in the file on disk, which can be the same file:
+    /// a module it imports can import it again
+    bool isInGivenText;
 }
 
 /// a use of the target symbol, or an identifier with its name that resolves to nothing (`resolved` false)
@@ -134,6 +137,7 @@ bool findReferenceTarget(ref ModuleCache cache, const(string)[] importPaths, str
     target.fileName = response.symbolFilePath == "stdin" ? normalizedFileName(fileName)
         : normalizedFileName(response.symbolFilePath);
     target.offset = response.symbolLocation;
+    target.isInGivenText = response.symbolFilePath == "stdin";
     return true;
 }
 
@@ -278,6 +282,17 @@ struct LineIndex {
     /// U+FFFD (the UI converts it to UTF-32)
     string lineText(int line) {
         import std.string : strip, replace;
+        return wholeLineText(line).strip.replace("\t", " ");
+    }
+
+    /// the number of lines; the last one can be empty
+    @property int lineCount() const {
+        return cast(int)_starts.length;
+    }
+
+    /// the text of a line with its white space, without the line end; invalid UTF-8 is U+FFFD
+    string wholeLineText(int line) {
+        import std.string : chomp;
         size_t start = _starts[line];
         size_t end = line + 1 < _starts.length ? _starts[line + 1] : _text.length;
         string raw = _text[start .. end];
@@ -287,7 +302,7 @@ struct LineIndex {
             res ~= n == 1 && raw[pos] >= 0x80 ? "\uFFFD" : raw[pos .. pos + n];
             pos += n;
         }
-        return res.strip.replace("\t", " ");
+        return res.chomp;
     }
 }
 

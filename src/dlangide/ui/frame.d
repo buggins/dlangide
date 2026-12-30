@@ -1113,8 +1113,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     void closeTab(string tabId) {
         // changes not saved are discarded: breakpoints and bookmarks go back to their lines in the file (#708)
         DSourceEdit closed = cast(DSourceEdit)_tabs.tabBody(tabId);
-        if (closed)
+        if (closed) {
             closed.discardMarkChanges();
+            closed.closePopups(); // the window would lay them out beside the destroyed editor
+        }
         _wsPanel.setFileMark(tabId, FileMark.Unsaved, false); // closed, changes saved or discarded
         if (_wsPanel.linkWithEditor)
             _wsPanel.selectItem(null);
@@ -1138,8 +1140,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         if (index >= 0) {
             // file is already opened in tab - close it
             DSourceEdit replaced = cast(DSourceEdit)_tabs.tabBody(newfilename);
-            if (replaced)
-                replaced.discardMarkChanges(); // as in closeTab (#708)
+            if (replaced) { // as in closeTab (#708)
+                replaced.discardMarkChanges();
+                replaced.closePopups();
+            }
             _tabs.removeTab(newfilename);
             outlineEditorRemoved(replaced);
         }

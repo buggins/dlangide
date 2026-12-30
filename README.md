@@ -26,6 +26,7 @@ Features
   * Call tips with function signatures (Ctrl+Shift+Space)
   * Go to definition by Ctrl+G or F12, back and forward by Alt+Left and Alt+Right (using DCD)
   * Doc comments on mouse hover, or by Ctrl+Shift+D or Ctrl+F12 (using DCD)
+  * Preview of a definition, its file and first lines, while Ctrl is held with the mouse over a name; Ctrl+click goes to it (using DCD)
   * Smart indents; indent / unindent with Tab and Shift+Tab or Ctrl+\] and Ctrl+\[
   * Toggle line or block comments by Ctrl+/ and Ctrl+Shift+/
   * Find, replace, find in files (Ctrl+Shift+F), bookmarks, go to line

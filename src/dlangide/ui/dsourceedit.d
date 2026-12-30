@@ -886,15 +886,29 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
 
     /// underlines the characters `start` .. `end` of the line, in each row of a wrapped line they are in
     protected void drawIssueUnderline(DrawBuf buf, BuildIssue issue, int line, int start, int end) {
-        int rows;
-        immutable int firstRow = rowOfLine(line, rows);
         immutable uint color = issue.isError ? style.customColor("build_log_error_color", 0xFF0000)
             : style.customColor("build_log_warning_color", 0x606000);
+        forEachRowOfText(line, start, end, cast(int)issue.lineText.length, delegate(int from, int to, Rect rc) {
+            _issueUnderlines ~= IssueUnderline(rc, issue, TextPosition(line, start));
+            static if (WIDGET_STYLE_CONSOLE) {
+                FontRef font = font();
+                font.drawText(buf, rc.left, rc.top, issue.lineText[from .. to], color, tabSize, 0, TextFlag.Underline);
+            } else
+                drawWavyLine(buf, rc, color);
+        });
+    }
+
+    /// calls `dg` for each visible row of the window with characters of `start` .. `end` of the line (`length`: all of
+    /// it): the characters in the row and their place, over the row's whole height
+    protected void forEachRowOfText(int line, int start, int end, int length,
+            scope void delegate(int from, int to, Rect rc) dg) {
+        int rows;
+        immutable int firstRow = rowOfLine(line, rows);
         LineSpan span = _wordWrap ? getSpan(line) : LineSpan.init;
         int rowStart; // the row's first character
         foreach (row; 0 .. rows) {
             immutable int rowEnd = _wordWrap && row < span.wrapPoints.length
-                ? rowStart + span.wrapPoints[row].wrapPos : cast(int)issue.lineText.length;
+                ? rowStart + span.wrapPoints[row].wrapPos : length;
             immutable int from = max(start, rowStart), to = min(end, rowEnd);
             if (from < to) {
                 immutable int left = _wordWrap ? textPosToClient(TextPosition(line, rowStart)).left : 0;
@@ -903,15 +917,8 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
                 rc.right = _clientRect.left + textPosToClient(TextPosition(line, to)).left - left;
                 rc.top = _clientRect.top + (firstRow + row) * _lineHeight;
                 rc.bottom = rc.top + _lineHeight;
-                if (rc.intersects(_clientRect)) {
-                    _issueUnderlines ~= IssueUnderline(rc, issue, TextPosition(line, start));
-                    static if (WIDGET_STYLE_CONSOLE) {
-                        FontRef font = font();
-                        font.drawText(buf, rc.left, rc.top, issue.lineText[from .. to], color, tabSize, 0,
-                                TextFlag.Underline);
-                    } else
-                        drawWavyLine(buf, rc, color);
-                }
+                if (rc.intersects(_clientRect))
+                    dg(from, to, rc);
             }
             rowStart = rowEnd;
         }
@@ -952,6 +959,159 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             }
         }
         return res;
+    }
+
+    /// the name at `pt`, empty if there is none (a keyword, a comment, a number, no text); `place`: where the row of it
+    /// at `pt` is
+    protected TextRange nameAt(Point pt, out Rect place) {
+        TextRange res;
+        if (!_clientRect.isPointInside(pt))
+            return res;
+        immutable int x = pt.x - _clientRect.left, y = pt.y - _clientRect.top;
+        TextPosition p = _wordWrap ? wordWrapMouseOffset(x, y) : clientToTextPos(Point(x, y));
+        if (p.line < 0 || p.line >= _content.length)
+            return res;
+        int start, end;
+        dstring text = _content.line(p.line);
+        if (!nameInLine(text, p.pos, start, end))
+            return res;
+        immutable ubyte token = _content.tokenProp(TextPosition(p.line, start));
+        if (isNoCompletionToken(token) || tokenCategory(token) == TokenCategory.Keyword)
+            return res;
+        // the position is the nearest one, also right of the line and below the text
+        forEachRowOfText(p.line, start, end, cast(int)text.length, delegate(int from, int to, Rect rc) {
+            if (rc.isPointInside(pt)) {
+                place = rc;
+                res = TextRange(TextPosition(p.line, start), TextPosition(p.line, end));
+            }
+        });
+        return res;
+    }
+
+    /// how long the mouse is over a name with Ctrl held until its definition is shown (#112): not for shortcuts
+    protected enum DEFINITION_PREVIEW_DELAY = 500;
+    /// the name whose definition is or will be shown, empty if none
+    protected TextRange _previewName;
+    /// its place; the preview is above or below it
+    protected Rect _previewPlace;
+    /// ditto; the mouse was there
+    protected int _previewX;
+    protected ulong _previewTimer;
+    /// the preview, once it is found
+    protected dstring _previewText;
+    /// Ctrl is held: Windows repeats its KeyDown
+    protected bool _controlHeld;
+    /// the mouse is over the editor, and not over the documentation popup
+    protected bool _mouseInside;
+
+    /// Shows the definition of the name at the mouse after a delay, if `control` (only Ctrl is held), or hides it (#112).
+    /// A tooltip, not a popup: that would take the click of Ctrl+click. The window hides tooltips at each key and mouse
+    /// movement: shown again while the mouse stays over the name
+    protected void updateDefinitionPreview(bool control) {
+        Rect place;
+        TextRange name;
+        if (control && focused && window && visible && isDSourceFile && !_completionPopup)
+            name = nameAt(_issueMousePos, place);
+        if (name.empty) {
+            cancelDefinitionPreview();
+            return;
+        }
+        if (name == _previewName) {
+            showDefinitionPreview();
+            return;
+        }
+        cancelDefinitionPreview();
+        _previewName = name;
+        _previewPlace = place;
+        _previewX = _issueMousePos.x;
+        _previewTimer = setTimer(DEFINITION_PREVIEW_DELAY);
+    }
+
+    /// hides the definition, or doesn't show it
+    protected void cancelDefinitionPreview() {
+        if (_previewTimer) {
+            cancelTimer(_previewTimer);
+            _previewTimer = 0;
+        }
+        if (_previewName.empty)
+            return;
+        _previewName = TextRange.init;
+        if (editorTool)
+            editorTool.cancelGetDefinitionPreview();
+        if (_previewText.length) {
+            _previewText = null;
+            if (window)
+                window.hideTooltip();
+        }
+    }
+
+    /// the mouse was over the name long enough
+    protected void requestDefinitionPreview() {
+        if (window.waitsForShortcutStep) { // the editor didn't get the first key of e.g. Ctrl+K Ctrl+C
+            cancelDefinitionPreview();
+            return;
+        }
+        if (!editorTool || _previewName.empty)
+            return;
+        TextPosition position = _previewName.start;
+        position.pos++; // DCD finds nothing at the place before the name
+        immutable int columns = max(30, width * 3 / 4 / max(1, _spaceWidth) - 4);
+        editorTool.getDefinitionPreview(this, position, columns, delegate(string text) {
+            _previewText = text.toUTF32;
+            closeDocsPopup();
+            showDefinitionPreview();
+        });
+    }
+
+    protected void showDefinitionPreview() {
+        if (!_previewText.length || !window)
+            return;
+        if (window.waitsForShortcutStep) {
+            cancelDefinitionPreview();
+            return;
+        }
+        auto widget = new MultilineTextWidget("definitionPreview", _previewText);
+        widget.styleId = STYLE_TOOLTIP;
+        widget.maxLines = 0; // all
+        widget.fontFamily = fontFamily;
+        widget.fontFace = fontFace;
+        immutable bool below = _previewPlace.top < top + height / 4;
+        window.showTooltip(widget, this, PopupAlign.Point | (below ? PopupAlign.Below : PopupAlign.Above),
+            _previewX, below ? _previewPlace.bottom : _previewPlace.top);
+    }
+
+    /// Ctrl pressed or released, or another key
+    protected void updateDefinitionPreviewByKey(KeyEvent event) {
+        immutable bool isControl = event.keyCode == KeyCode.CONTROL || event.keyCode == KeyCode.LCONTROL
+            || event.keyCode == KeyCode.RCONTROL;
+        if (!isControl || event.action != KeyAction.KeyDown) {
+            if (isControl)
+                _controlHeld = false;
+            cancelDefinitionPreview();
+            return;
+        }
+        if (_controlHeld) { // repeated: not again after a click or a shortcut
+            showDefinitionPreview();
+            return;
+        }
+        _controlHeld = true;
+        updateDefinitionPreview(_mouseInside && !(event.flags & (KeyFlag.Shift | KeyFlag.Alt | KeyFlag.Menu)));
+    }
+
+    /// true for a movement with Ctrl, but no other key and no button held
+    protected static bool isControlMove(MouseEvent event) {
+        return event.action == MouseAction.Move
+            && (event.flags & (MouseFlag.ButtonsMask | MouseFlag.KeyMask)) == MouseFlag.Control;
+    }
+
+    /// the mouse moved, was pressed, turned its wheel or left the editor
+    protected void updateDefinitionPreviewByMouse(MouseEvent event, bool moved) {
+        _mouseInside = event.action != MouseAction.Leave && event.action != MouseAction.FocusOut
+            && event.action != MouseAction.Cancel;
+        if (event.action != MouseAction.Move)
+            cancelDefinitionPreview();
+        else if (moved)
+            updateDefinitionPreview(isControlMove(event));
     }
 
     /// where the mouse was last
@@ -1280,10 +1440,22 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     }
 
     void cancelEditorToolTasks() {
+        cancelDefinitionPreview();
         if (editorTool) {
             editorTool.cancelGoToDefinition();
             editorTool.cancelGetDocComments();
             editorTool.cancelGetCompletions();
+        }
+    }
+
+    /// the text of the documentation popup: it gets the mouse events over it, the editor doesn't, nor that the mouse left
+    protected class DocsPopupText : EditBox {
+        this(string ID) {
+            super(ID);
+        }
+        override bool onMouseEvent(MouseEvent event) {
+            _mouseInside = false;
+            return super.onMouseEvent(event);
         }
     }
 
@@ -1313,7 +1485,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             text ~= toUTF32(s);
         }
         // TODO
-        EditBox widget = new EditBox("docComments");
+        EditBox widget = new DocsPopupText("docComments");
         widget.styleId = "DOC_POPUP";
         widget.readOnly = true;
         //TextWidget widget = new TextWidget("docComments");
@@ -1387,6 +1559,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     /// the editor is hidden (another tab selected, #141); neither popup would follow it
     void closePopups() {
         cancelIssueTooltip();
+        cancelDefinitionPreview();
         closeDocsPopup();
         cancelCompletionTimer();
         if (_completionPopup)
@@ -1498,6 +1671,11 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             if (!_completionPopup)
                 window.dispatchAction(ACTION_GET_COMPLETIONS, this);
         }
+        if (id == _previewTimer) {
+            _previewTimer = 0;
+            requestDefinitionPreview();
+            return false;
+        }
         return super.onTimer(id);
     }
 
@@ -1506,6 +1684,8 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         if (!focused) {
             cancelCompletionTimer();
             cancelIssueTooltip();
+            cancelDefinitionPreview();
+            _controlHeld = false;
         }
         super.handleFocusChange(focused, receivedFocusFromKeyboard);
     }
@@ -1590,8 +1770,11 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             if (_selectionRange.empty || !_selectionRange.isInsideOrNext(pos))
                 updateCaretPositionByMouse(x, y, false);
         }
+        immutable bool moved = event.action == MouseAction.Move && event.pos != _issueMousePos;
         scheduleIssueTooltip(event);
-        return super.onMouseEvent(event);
+        updateDefinitionPreviewByMouse(event, moved);
+        // the window tells the editor when the mouse leaves it only after a movement that was handled
+        return super.onMouseEvent(event) || isControlMove(event);
     }
 
     protected uint _lastKeyDownCode;
@@ -1599,6 +1782,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     /// handle keys: support autocompletion after . press with delay
     override bool onKeyEvent(KeyEvent event) {
         cancelIssueTooltip();
+        updateDefinitionPreviewByKey(event);
         if (_skipKeyText) {
             _skipKeyText = false;
             if (event.action == KeyAction.Text && isSpaceText(event.text))
@@ -1784,6 +1968,31 @@ unittest {
         assert(!isCompletionAcceptSpace(KeyFlag.RAlt | KeyFlag.LAlt));
         assert(!isCompletionAcceptSpace(KeyFlag.RAlt | KeyFlag.Menu));
     }
+}
+
+/// the name `pos` is in or beside in `line`; false if there is none, or a number
+bool nameInLine(dstring line, int pos, out int start, out int end) {
+    import std.uni : isAlphaNum;
+    static bool isNameChar(dchar ch) {
+        return ch == '_' || isAlphaNum(ch);
+    }
+    if (pos < 0 || pos > line.length)
+        return false;
+    start = end = pos;
+    while (start > 0 && isNameChar(line[start - 1]))
+        start--;
+    while (end < line.length && isNameChar(line[end]))
+        end++;
+    return start < end && !(line[start] >= '0' && line[start] <= '9');
+}
+
+unittest {
+    int start, end;
+    assert(nameInLine("a.größe + 1x"d, 2, start, end) && start == 2 && end == 7);
+    assert(nameInLine("a.größe + 1x"d, 7, start, end) && start == 2 && end == 7);
+    assert(nameInLine("a.größe + 1x"d, 0, start, end) && start == 0 && end == 1);
+    assert(!nameInLine("a.größe + 1x"d, 8, start, end) && !nameInLine("a.größe + 1x"d, 12, start, end));
+    assert(!nameInLine(""d, 0, start, end) && !nameInLine("ab"d, 3, start, end) && !nameInLine("ab"d, -1, start, end));
 }
 
 /// returns true if all characters are valid ident chars

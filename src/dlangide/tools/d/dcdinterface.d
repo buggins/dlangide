@@ -26,6 +26,8 @@ public import dlangide.tools.d.typeindex : TypeDeclaration;
 import dlangide.tools.d.typeindex;
 import dlangide.tools.d.outline : collectFileOutline, collectFileOutlineSafely, collectOutlineSafely, FileOutline, OutlineSymbol;
 import dlangide.tools.d.classhierarchy;
+public import dlangide.tools.d.definitionpreview : DefinitionPreview;
+import dlangide.tools.d.definitionpreview : findDefinitionPreview;
 import dlangide.tools.d.overview;
 import dlangide.tools.d.symbolindex;
 
@@ -287,13 +289,14 @@ class DCDInterface : Thread {
     }
 
     /// puts files changed on disk into the module cache again. DCD does this itself only for the modules a file imports, not
-    /// for those imported by them: their declarations would be found at their old places (DCD thread only)
-    private void readChangedFiles(string[] files, string[] importPaths) {
+    /// for those imported by them: their declarations would be found at their old places (DCD thread only). True if there were any
+    private bool readChangedFiles(string[] files, string[] importPaths) {
         import dlangide.ui.renamefolder : isInFolder;
         import std.file : DirEntry;
         import std.path : baseName, dirName, relativePath, stripExtension;
         import std.array : replace;
         ModuleCache* cache = getModuleCache(importPaths);
+        bool res;
         foreach (file; files) {
             try {
                 auto entry = DirEntry(file);
@@ -319,11 +322,13 @@ class DCDInterface : Thread {
                     }
                 }
                 cache.cacheModule(location);
+                res = true;
             } catch (Exception e) {
                 // swallowed: a file that is deleted meanwhile or can't be read is no reason not to look in the others
                 Log.w("DCD: can't read ", file, " again: ", e.msg);
             }
         }
+        return res;
     }
 
     import dsymbol.modulecache;
@@ -439,6 +444,36 @@ class DCDInterface : Thread {
             }
         }
         auto task = new LookupTask;
+        _queue.put(task);
+        return task;
+    }
+
+    /// where the name at the byte offset `index` of `content` is defined, and the text there (#112); `callback` is called
+    /// in the UI thread, with no lines if nothing was found, and never after the task is cancelled
+    DCDTask getDefinitionPreview(CustomEventTarget guiExecutor, string[] importPaths, string fileName, string content,
+            int index, void delegate(DefinitionPreview preview) callback) {
+        class PreviewTask : DCDTask {
+            private DefinitionPreview _preview;
+            this() {
+                super(guiExecutor, importPaths, fileName, content, index);
+            }
+            override void createRequest() {}
+            override void performRequest() {
+                import std.file : read;
+                ModuleCache* cache = getModuleCache(_importPaths);
+                try {
+                    _preview = findDefinitionPreview(*cache, _importPaths, _filename, _content, _index,
+                        file => readChangedFiles([file], _importPaths), file => cast(string)read(file));
+                } catch (Exception e) {
+                    // swallowed: a file that can't be read, or a declaration DCD fails on: there is no preview
+                    Log.e("DCD definition preview: ", e.msg);
+                }
+            }
+            override void postResults() {
+                callback(_preview);
+            }
+        }
+        auto task = new PreviewTask;
         _queue.put(task);
         return task;
     }

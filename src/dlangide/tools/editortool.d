@@ -24,9 +24,15 @@ class EditorTool
     abstract void getDocComments(DSourceEdit editor, TextPosition caretPosition, void delegate(string[]) callback);
     abstract void getCompletions(DSourceEdit editor, TextPosition caretPosition, void delegate(dstring[] labels, string[] icons, CompletionTypes type) callback);
 
+    /// the file and some lines of the definition of the name at `position`, as text with lines of at most `columns`
+    /// characters (#112); `callback` isn't called if there is none
+    void getDefinitionPreview(DSourceEdit editor, TextPosition position, size_t columns,
+        void delegate(string text) callback) {}
+
     void cancelGoToDefinition() {}
     void cancelGetDocComments() {}
     void cancelGetCompletions() {}
+    void cancelGetDefinitionPreview() {}
 
     protected IDEFrame _frame;
     
