@@ -7,6 +7,7 @@ import dlangide.mcp.dependencies;
 import dlangide.mcp.lint;
 import dlangide.mcp.server;
 import dlangide.mcp.stdio;
+import dlangide.mcp.imports : McpImportTools;
 import dlangide.mcp.symbols : McpSymbolTools;
 import dlangide.mcp.tools;
 import dlangide.tools.d.dcdinterface : DCDInterface;
@@ -43,6 +44,11 @@ interface McpHost {
     @property DCDInterface mcpDcd();
     /// the files and folders that the agent may read
     McpSources mcpSources();
+    /// the normalized name of a D file that the agent may change, and what its projects can import; null and `error` if it may not
+    string mcpEditableFile(string file, out McpSources sources, out string error);
+    /// changes the text of a file, also in its editor; `change` returns the new one, or null to leave the file as it is. Returns why it
+    /// failed, null if it didn't
+    string mcpChangeFile(string file, scope string delegate(string text) change);
     /// what the status line shows of the agent changed: its name, the last tool (null if it isn't known), if a call is running
     void mcpStateChanged(string client, string tool, bool busy);
     /// the client closed the connection
@@ -241,7 +247,7 @@ final class McpSession {
         };
         _server.addTool(dependency);
 
-        foreach (tool; new McpSymbolTools(_host, _uiThread).tools)
+        foreach (tool; new McpSymbolTools(_host, _uiThread).tools ~ new McpImportTools(_host, _uiThread).tools)
             _server.addTool(tool);
     }
 

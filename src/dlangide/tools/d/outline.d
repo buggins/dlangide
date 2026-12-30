@@ -129,6 +129,8 @@ struct ImportedModule {
     bool isStatic;
     /// the types and templates it is in, only visible there: "Outer.Inner"; empty for the module's
     string container;
+    /// in `version`, `debug` or `static if`
+    bool isConditional;
 }
 
 /// a file for the tools of an AI agent (#854): more about each declaration, and the unittests
@@ -259,6 +261,8 @@ private final class OutlineCollector : ASTVisitor {
     ImportedModule[] imports;
     /// the names of the open declarations
     private string[] _containers;
+    /// how many `version`, `debug` and `static if` are around
+    private int _conditions;
     private string _text;
     private LineIndex _lines;
     /// for a FileOutline
@@ -416,6 +420,8 @@ private final class OutlineCollector : ASTVisitor {
     override void visit(const ConditionalDeclaration d) {
         Attributes attributes = _attributes;
         attributes.others = attributes.others.dup;
+        _conditions++;
+        scope(exit) _conditions--;
         foreach (t; d.trueDeclarations)
             visit(t);
         _attributes = attributes; // `private:` in the first branch isn't for the other one
@@ -551,7 +557,7 @@ private final class OutlineCollector : ASTVisitor {
         void addImport(const SingleImport i, ImportedModule.Symbol[] symbols) {
             if (i && i.identifierChain)
                 imports ~= ImportedModule(i.identifierChain.identifiers.map!(t => t.text).join(".").idup, i.rename.text.idup, symbols,
-                    all.protection == "public", all.others.canFind("static"), _containers.join("."));
+                    all.protection == "public", all.others.canFind("static"), _containers.join("."), _conditions > 0);
         }
         foreach (i; d.singleImports)
             addImport(i, null);

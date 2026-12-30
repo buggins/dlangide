@@ -4972,6 +4972,106 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     McpSources mcpSources() {
+        return mcpSourcesOf(currentWorkspace.projects);
+    }
+
+    string mcpEditableFile(string file, out McpSources sources, out string error) {
+        import dlangide.tools.d.dcdreferences : normalizedFileName, sameFile;
+        import dlangide.tools.realpath : realPath;
+        import dlangide.ui.renamefolder : isInFolder;
+        import std.algorithm : any, canFind;
+        import std.file : exists, isFile;
+        import std.path : absolutePath, baseName, buildPath, dirName;
+        if (!currentWorkspace) {
+            error = "No workspace is open";
+            return null;
+        }
+        file = normalizedFileName(absolutePath(file, normalizedFileName(currentWorkspace.dir)));
+        string real_ = realPath(file);
+        if (!real_ || !isFile(file)) {
+            error = "There is no file " ~ file;
+            return null;
+        }
+        Project[] projects;
+        // libraries are only read, also those that DUB keeps in the project's folder
+        foreach (project; currentWorkspace.projects) {
+            string dir = project.isDependency ? null : realPath(project.dir);
+            if (!dir || !isInFolder(real_, dir) || isInFolder(real_, buildPath(dir, ".dub")) || isInFolder(real_, buildPath(dir, ".git")))
+                continue;
+            bool delegate(string) isFragment;
+            immutable bool isSource = project.currentSourcePaths(isFragment).any!((folder) {
+                string realFolder = realPath(folder);
+                return realFolder && isInFolder(real_, realFolder);
+            });
+            string[] folders, named; // dub.json can name files one by one, too
+            if (!isSource)
+                project.allSources(folders, named);
+            if (isSource ? !isFragment(file) : named.any!((name) {
+                string realName = realPath(name);
+                return realName && sameFile(realName, real_);
+            }))
+                projects ~= project;
+        }
+        if (!(file.endsWith(".d") || file.endsWith(".di")) || !projects.length || !allKnownFolders().contains(real_.dirName)) {
+            error = "Not changed: not a D source file in the folder of a project of the workspace: " ~ file;
+            return null;
+        }
+        sources = mcpSourcesOf(projects);
+        if (sources.files.canFind!(f => sameFile(f, file)))
+            return file;
+        // the name that the IDE uses, if the agent followed a symbolic link and that one doesn't
+        foreach (f; sources.files)
+            if (sameFile(f.baseName, real_.baseName) || sameFile(f.baseName, file.baseName))
+                if (string other = realPath(f))
+                    if (sameFile(other, real_))
+                        return f;
+        sources.files ~= file; // a new one, maybe
+        return file;
+    }
+
+    string mcpChangeFile(string file, scope string delegate(string text) change) {
+        import dlangide.tools.d.dcdreferences : sameFile, withoutByteOrderMark;
+        import dlangide.tools.realpath : realPath;
+        import dlangui.core.files : writeFileSafely;
+        import dlangui.core.filewatch : FileState;
+        import std.algorithm : any;
+        import std.file : read;
+        import std.utf : validate;
+        if (string error = mcpCannotChange())
+            return error;
+        // also by another name, if there are symbolic links
+        DSourceEdit[] editors;
+        string real_ = realPath(file);
+        foreach (ed; allOpenedEditors())
+            if (ed.filename.length)
+                if (string other = realPath(ed.filename))
+                    if (real_ && sameFile(other, real_))
+                        editors ~= ed;
+        if (editors.any!(ed => ed.content.modified))
+            return "Not changed: the file has unsaved changes in DlangIDE. The user has to save it first: " ~ file;
+        string content;
+        try {
+            content = cast(string)read(file);
+            validate(content);
+        } catch (Exception e) {
+            return "Not changed: the file can't be read as UTF-8: " ~ e.msg;
+        }
+        string text = withoutByteOrderMark(content);
+        string changed = change(text);
+        if (!changed)
+            return null;
+        FileState written;
+        if (!writeFileSafely(file, cast(const(ubyte)[])(content[0 .. $ - text.length] ~ changed), written))
+            return "Not changed: the file can't be written: " ~ file;
+        foreach (ed; editors) { // one step for Undo
+            ed.content.reload();
+            ed.checkExternalChange(); // removes a message about an older change
+        }
+        return null;
+    }
+
+    /// what `mcpSources` says, only for some projects
+    private McpSources mcpSourcesOf(Project[] projects) {
         import dlangide.tools.d.dcdinterface : sourceFilesUnder;
         import dlangide.tools.d.dcdreferences : fileKey, normalizedFileName;
         import dlangide.ui.renamefolder : isInFolder;
@@ -4980,7 +5080,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         import std.file : exists;
         import std.path : dirName;
         McpSources res;
-        workspaceSourceFiles(null, res.files, res.importPaths);
+        workspaceSourceFiles(null, res.files, res.importPaths, projects);
         res.known = allKnownFolders();
         bool[string] checked; // the folders of the files
         string[] skipped;
@@ -4998,7 +5098,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         bool[string] seen;
         foreach (f; res.files)
             seen[fileKey(f)] = true;
-        foreach (project; currentWorkspace.projects) {
+        foreach (project; projects) {
             bool delegate(string) isFragment;
             // as dub.json names them now: the agent can have added one (#884)
             foreach (dir; project.currentSourcePaths(isFragment)) {
@@ -5030,13 +5130,13 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     fileFolders ~= f.dirName;
             }
         }
-        foreach (project; currentWorkspace.projects)
+        foreach (project; projects)
             if (!project.isDependency)
                 addNamedFiles(project, res.files);
-        foreach (project; currentWorkspace.projects)
+        foreach (project; projects)
             foreach (dependency; project.dependencies)
                 addNamedFiles(dependency, res.libraryFiles);
-        res.folders = res.importPaths ~ currentWorkspace.projects.map!(p => p.dir).filter!isKnown.array ~ fileFolders;
+        res.folders = res.importPaths ~ projects.map!(p => p.dir).filter!isKnown.array ~ fileFolders;
         foreach (folder; skipped.sort) // one that holds others comes before them
             if (!res.skippedFolders.any!(other => isInFolder(folder, other)))
                 res.skippedFolders ~= folder;
