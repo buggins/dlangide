@@ -1371,12 +1371,18 @@ def test_rename_open_files(program):
         result = rename(server, "sub/source/app/ui", "app.gui")
         assert result["isError"] and "isn't valid UTF-8" in result["content"][0]["text"], result
         server.close()
-        # saving would make the line ends the same
+        # saving keeps mixed line ends since DlangUI 0.33.1, else it would make them the same
         with open(path("sub/source/app/ui/mixed.d"), "wb") as f:
             f.write(b"module app.ui.mixed;\r\nint x;\n")
         server = start("sub/source/app/ui/mixed.d")
         result = rename(server, "sub/source/app/ui", "app.gui")
-        assert result["isError"] and "mixed line endings" in result["content"][0]["text"], result
+        if result["isError"]:
+            assert "mixed line endings" in result["content"][0]["text"], result
+        else:
+            with open(path("sub/source/app/gui/mixed.d"), "rb") as f:
+                assert f.read() == b"module app.gui.mixed;\r\nint x;\n"
+            result = rename(server, "sub/source/app/gui", "app.ui")
+            assert not result["isError"], result
         server.close()
         os.remove(path("sub/source/app/ui/mixed.d"))
         server = start("sub/source/app/ui/panel.d", "sub/source/app/ui/old.d")

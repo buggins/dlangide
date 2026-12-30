@@ -719,8 +719,8 @@ unittest {
     }
     foreach (text; ["", "a", "\n", "a\n\n", "a\nb\n", "a\nb", "a\r\nb\r\n", "a\r\nb", "\uFEFFa\r\n\u00FC\r\n"])
         assert(!changes(text), text);
-    foreach (text; ["a\r\nb\n", "a\r\nb\nc\n", "a\nb\r", "f\xFCr\n", "a\u2028b\n"])
+    foreach (text; ["f\xFCr\n", "a\u2028b\n"]) // mixed line endings: only before DlangUI 0.33.1
         assert(changes(text), text);
-    assert(!changes("\uFEFFa\r\nb\r\n"w) && !changes("\uFEFFa\nb\n"d) && changes("\uFEFFa\r\nb\n"w)); // UTF-16, UTF-32
+    assert(!changes("\uFEFFa\r\nb\r\n"w) && !changes("\uFEFFa\nb\n"d) && changes("\uFEFFa\u2028b\n"w)); // UTF-16, UTF-32
     assert(!changes("\uFEFFa\r\nb"d));
 }
