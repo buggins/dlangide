@@ -20,6 +20,8 @@ struct ImportCandidates {
 /// Add all files that can be imported, and the file itself, then call `find`
 struct ImportSearch {
     private static struct Module {
+        /// several if there are other versions of the library
+        string[] files;
         /// it declares the name for all, or for the package of `_file`
         bool declares;
         /// it declares the name, but not for `_file`
@@ -52,6 +54,7 @@ struct ImportSearch {
         import std.path : baseName, stripExtension;
         immutable bool isFile = sameFile(file.name, _file);
         Module m;
+        m.files = [file.name];
         foreach (ref i; file.imports)
             if (!i.container.length) {
                 if (isFile && !i.isConditional)
@@ -78,6 +81,7 @@ struct ImportSearch {
         if (!file.moduleName.splitter('.').all!isIdentifierName) // the name of a file without a module declaration: my-script.d
             return;
         if (auto known = file.moduleName in _modules) { // another version of the library, or a .di file
+            known.files ~= m.files;
             known.declares |= m.declares;
             known.hides |= m.hides;
             known.publicImports ~= m.publicImports;
@@ -141,6 +145,21 @@ struct ImportSearch {
     /// there is a file with this module, other than the one that needs the name
     bool hasModule(string moduleName) const {
         return (moduleName in _modules) !is null;
+    }
+
+    /// the file of a module, or of one of them if there are several versions; null if there is none
+    string fileOf(string moduleName) const {
+        const m = moduleName in _modules;
+        return m ? m.files[0] : null;
+    }
+
+    /// `file` declares the name at module level, for the file that needs it, too; false for a member of a type
+    bool isDeclaredIn(string file) const {
+        import std.algorithm : any;
+        foreach (ref m; _modules)
+            if (m.declares && m.files.any!(f => sameFile(f, file)))
+                return true;
+        return false;
     }
 
     private bool offers(string moduleName, ref bool[string] seen) const {
@@ -238,5 +257,6 @@ unittest {
     assert(find("far").hidden == ["app.sub.b"] && find("narrow").hidden == ["app.sub.b"]);
 
     ImportSearch s = search("read", null);
+    assert(s.isDeclaredIn("std/file.d") && !s.isDeclaredIn("std/shows.d") && !search("member", null).isDeclaredIn("std/shows.d"));
     assert(s.offers("std.file") && !s.offers("std.shows") && s.hasModule("std.shows") && !s.hasModule("std.none"));
 }

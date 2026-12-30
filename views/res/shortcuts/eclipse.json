@@ -14,6 +14,7 @@
         "IDEActions.GoToDefinition": "F3",
         "IDEActions.FindReferences": "Ctrl+Shift+G",
         "IDEActions.RenameSymbol": "Alt+Shift+R",
+        "IDEActions.AddMissingImport": "Ctrl+Shift+M",
         "IDEActions.QuickOutline": "Ctrl+O",
         "IDEActions.GetCompletionSuggestions": "Ctrl+Space",
         "IDEActions.GotoLine": "Ctrl+L",

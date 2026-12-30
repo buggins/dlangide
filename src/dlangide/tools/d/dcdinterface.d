@@ -1031,8 +1031,19 @@ class DCDInterface : Thread {
         }
 
         protected override void readFile(string fileName) {
-            if (!_callbacks.isAllowed || _callbacks.isAllowed(fileName))
-                _search.add(indexOf(fileName));
+            import dlangide.mcp.server : validText;
+            if (_callbacks.isAllowed && !_callbacks.isAllowed(fileName))
+                return;
+            if (string* text = fileKey(fileName) in _callbacks.texts) {
+                try {
+                    _search.add(indexedFile(fileName, collectFileOutline(fileName, validText(*text))));
+                } catch (Exception e) {
+                    // swallowed: half-typed code; the other files are searched
+                    Log.w("DCD: skipped ", fileName, ": ", e.msg);
+                }
+                return;
+            }
+            _search.add(indexOf(fileName));
         }
 
         protected override void postProgress(size_t done, size_t total) {
@@ -1253,6 +1264,8 @@ struct RenameChecksCallbacks {
 
 /// the callbacks of `DCDInterface.findImport`, called in the UI thread
 struct FindImportCallbacks {
+    /// what to read instead of the files on the disk, by `fileKey`; not changed after the call
+    string[string] texts;
     /// false for a file that must not be read; called in the DCD thread
     bool delegate(string fileName) isAllowed;
     void delegate(size_t done, size_t total) onProgress;
