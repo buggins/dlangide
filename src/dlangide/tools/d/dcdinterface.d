@@ -30,6 +30,7 @@ import dlangide.tools.d.classhierarchy;
 public import dlangide.tools.d.definitionpreview : DefinitionPreview;
 import dlangide.tools.d.definitionpreview : findDefinitionPreview;
 import dlangide.tools.d.overview;
+import dlangide.tools.d.renamechecks;
 import dlangide.tools.d.symbolindex;
 
 enum DCDResult : int {
@@ -920,6 +921,103 @@ class DCDInterface : Thread {
         return task;
     }
 
+    /// what a rename can miss or break (#854)
+    class RenameChecksTask : ReadFilesTask {
+        protected ReferenceTarget _target;
+        protected int _line;
+        protected int _column;
+        protected string _newName;
+        protected string[] _changed;
+        protected RenameChecksCallbacks _callbacks;
+        private ClassHierarchy _hierarchy;
+        private RenameChecks _found;
+
+        this(CustomEventTarget guiExecutor, string[] importPaths, string[] files, ReferenceTarget target, int line, int column,
+                string newName, string[] changed, RenameChecksCallbacks callbacks) {
+            super(guiExecutor, importPaths, files);
+            _target = target;
+            _line = line;
+            _column = column;
+            _newName = newName;
+            _changed = changed;
+            _callbacks = callbacks;
+            _hierarchy = ClassHierarchy.forRelated(target.name, newName);
+        }
+
+        protected override void readFile(string fileName) {
+            if (!_callbacks.isAllowed || _callbacks.isAllowed(fileName))
+                _hierarchy.add(indexOf(fileName));
+        }
+
+        protected override void postProgress(size_t done, size_t total) {
+            if (_callbacks.onProgress)
+                postToUiThread(() => _callbacks.onProgress(done, total));
+        }
+
+        /// calls `check` with the text of each file; false if the task was cancelled
+        private bool forEachText(string[] files, scope void delegate(string fileName, string text) check) {
+            import std.file : read;
+            foreach (fileName; files) {
+                runWaitingTasks();
+                if (cancelled)
+                    return false;
+                try {
+                    check(fileName, withoutByteOrderMark(cast(string)read(fileName)));
+                } catch (Exception e) {
+                    // swallowed: the answer names the file
+                    Log.w("DCD rename: skipped ", fileName, ": ", e.msg);
+                    _found.skipped ~= fileName;
+                }
+            }
+            return true;
+        }
+
+        override void performRequest() {
+            import dlangide.tools.d.outline : OutlineKind;
+            import dlangide.tools.d.renamesymbol : hasIdentifier;
+            import std.algorithm : any;
+            ParameterOwner owner;
+            if (!forEachText([_target.fileName], (string fileName, string text) { owner = ownerOfParameter(text, _target.offset); })
+                    || !forEachText(_changed, (string fileName, string text) {
+                        if (hasIdentifier(text, _newName))
+                            _found.conflicts ~= fileName;
+                    }))
+                return;
+            if (owner.isParameter) {
+                forEachText(_files, (string fileName, string text) {
+                    _found.namedArguments ~= findNamedArguments(fileName, text, _target.name, owner);
+                });
+                return;
+            }
+            IndexedFile file = indexOf(_target.fileName);
+            foreach (ref member; file.symbols) {
+                if (member.name != _target.name || member.line != _line || member.column != _column)
+                    continue;
+                // all other files are only needed for a member of a class
+                if (file.symbols.any!(s => (s.kind == OutlineKind.class_ || s.kind == OutlineKind.interface_)
+                        && s.container ~ "." ~ s.name == member.container)) {
+                    super.performRequest();
+                    if (!cancelled)
+                        _found.related = _hierarchy.related(member);
+                }
+                return;
+            }
+        }
+
+        override void postResults() {
+            _callbacks.onFound(_found);
+        }
+    }
+
+    /// checks a rename of `target`, declared at `line` and `column` (0-based), to `newName`; `files`: the workspace's, `changed`: those
+    /// with references
+    DCDTask checkRename(CustomEventTarget guiExecutor, string[] importPaths, string[] files, ReferenceTarget target, int line, int column,
+            string newName, string[] changed, RenameChecksCallbacks callbacks) {
+        auto task = new RenameChecksTask(guiExecutor, importPaths, files, target, line, column, newName, changed, callbacks);
+        _queue.put(task);
+        return task;
+    }
+
     /// finds the module to import for a name (#854)
     class FindImportTask : ReadFilesTask {
         protected FindImportCallbacks _callbacks;
@@ -1143,6 +1241,14 @@ struct FindDerivedCallbacks {
     bool delegate(string fileName) isAllowed;
     void delegate(size_t done, size_t total) onProgress;
     void delegate(DerivedSymbols found) onFound;
+}
+
+/// the callbacks of `DCDInterface.checkRename`, called in the UI thread
+struct RenameChecksCallbacks {
+    /// false for a file that must not be read; called in the DCD thread
+    bool delegate(string fileName) isAllowed;
+    void delegate(size_t done, size_t total) onProgress;
+    void delegate(RenameChecks found) onFound;
 }
 
 /// the callbacks of `DCDInterface.findImport`, called in the UI thread

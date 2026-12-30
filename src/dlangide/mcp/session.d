@@ -8,6 +8,7 @@ import dlangide.mcp.lint;
 import dlangide.mcp.server;
 import dlangide.mcp.stdio;
 import dlangide.mcp.imports : McpImportTools;
+import dlangide.mcp.rename : McpRenameTool;
 import dlangide.mcp.symbols : McpSymbolTools;
 import dlangide.mcp.tools;
 import dlangide.tools.d.dcdinterface : DCDInterface;
@@ -49,6 +50,12 @@ interface McpHost {
     /// changes the text of a file, also in its editor; `change` returns the new one, or null to leave the file as it is. Returns why it
     /// failed, null if it didn't
     string mcpChangeFile(string file, scope string delegate(string text) change);
+    /// a D file with unsaved changes in the IDE; null if there is none
+    string mcpUnsavedSource();
+    /// those of the D files that the agent may change
+    string[] mcpEditableFiles(string[] files);
+    /// changes all these files or none, as `mcpChangeFile`; `change` can set `error` instead
+    string mcpChangeFiles(string[] files, scope string delegate(string file, string text, out string error) change);
     /// what the status line shows of the agent changed: its name, the last tool (null if it isn't known), if a call is running
     void mcpStateChanged(string client, string tool, bool busy);
     /// the client closed the connection
@@ -247,7 +254,8 @@ final class McpSession {
         };
         _server.addTool(dependency);
 
-        foreach (tool; new McpSymbolTools(_host, _uiThread).tools ~ new McpImportTools(_host, _uiThread).tools)
+        auto symbols = new McpSymbolTools(_host, _uiThread);
+        foreach (tool; symbols.tools ~ new McpImportTools(_host, _uiThread).tools ~ new McpRenameTool(_host, _uiThread, symbols).tool)
             _server.addTool(tool);
     }
 
