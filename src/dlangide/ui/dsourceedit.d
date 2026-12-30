@@ -500,7 +500,8 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     override void onContentChange(EditableContent content, EditOperation operation, ref TextRange rangeBefore,
             ref TextRange rangeAfter, Object source) {
         _afterSaveQuestion = null;
-        _lastOperation = operation;
+        if (operation.action != EditAction.SaveContent) // reported after a reload, too
+            _lastOperation = operation;
         if (operation.action == EditAction.ReplaceContent)
             _undoSteps = null;
         _autoClosed.textChanged(operation.action, rangeBefore, rangeAfter); // before super: a smart indent edits again
@@ -706,6 +707,43 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         _undoSteps ~= step;
     }
 
+    /// Reads the file again, after the IDE changed it: one step for Undo. If only spaces and line breaks are different, the marks and the
+    /// caret stay at their code, as with `performEdits`
+    void reloadChangedFile() {
+        import dlangide.tools.d.formatcode : hasSameCode, movedPosition;
+        import std.algorithm : filter;
+        import std.array : array;
+        const(dstring)[] lines = content.lines.dup;
+        auto step = UndoStep(null, caretPos);
+        // those of build messages are looked up again by the reload
+        step.marksBefore = currentMarks().filter!(mark => mark.icon.type != LineIconType.error).array;
+        _lastOperation = null;
+        _holdsMarkChanges = true;
+        content.reload();
+        _holdsMarkChanges = false;
+        if (!_lastOperation || !hasSameCode(lines, content.lines)) {
+            reportHeldMarks();
+            return;
+        }
+        step.operations = [_lastOperation];
+        foreach (mark; step.marksBefore)
+            step.marksAfter ~= Mark(mark.icon, mark.line < lines.length ? movedPosition(lines, content.lines, TextPosition(mark.line, 0)).line
+                : mark.line);
+        placeMarks(step.marksAfter, step.marksBefore);
+        _savedMarks.remember(content.lineIcons);
+        step.caretAfter = movedPosition(lines, content.lines, step.caretBefore);
+        selectionRange = TextRange(step.caretAfter, step.caretAfter);
+        setCaretPos(step.caretAfter.line, step.caretAfter.pos, false);
+        _undoSteps ~= step;
+    }
+
+    private void reportHeldMarks() {
+        LineIcon[] moved = _movedMarks, removed = _removedMarks;
+        _movedMarks = _removedMarks = null;
+        if (moved.length || removed.length)
+            onMarksChange(content, moved, removed);
+    }
+
     private Mark[] currentMarks() {
         Mark[] res;
         foreach (i; 0 .. content.lineIcons.length)
@@ -748,6 +786,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         import std.algorithm : canFind;
         immutable bool undoing = a.id == EditorActions.Undo;
         const Mark[] present = currentMarks();
+        SavedMarkLines saved = _savedMarks;
         _lastOperation = null;
         _holdsMarkChanges = true;
         super.handleAction(a);
@@ -758,17 +797,17 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             while (_lastOperation !is last && (undoing ? content.undo(content) : content.redo(content))) {
             }
             _holdsMarkChanges = false;
+            // undoing a reload changes the text, not the file: its marks are still where they were in it
+            _savedMarks = saved;
             placeMarks(undoing ? step.marksBefore : step.marksAfter, present);
+            rememberMarksIfUnmodified();
             TextPosition caret = undoing ? step.caretBefore : step.caretAfter;
             selectionRange = TextRange(caret, caret);
             setCaretPos(caret.line, caret.pos);
             return;
         }
         _holdsMarkChanges = false;
-        LineIcon[] moved = _movedMarks, removed = _removedMarks;
-        _movedMarks = _removedMarks = null;
-        if (moved.length || removed.length)
-            onMarksChange(content, moved, removed);
+        reportHeldMarks();
     }
 
     /// the closing brackets inserted automatically (#271)

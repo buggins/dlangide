@@ -96,7 +96,7 @@ private FormatResult formatAll(string text, string fileName, FormatDefaults defa
     for (; !range.empty; range.popFront())
         tokens ~= range.front;
     if (range.messages.length)
-        return FormatResult(null, FormatError.unreadable, cast(int)range.messages[0].line, range.messages[0].message);
+        return FormatResult(null, FormatError.unreadable, firstUnreadLine(text, tokens[], cast(int)range.messages[0].line), range.messages[0].message);
 
     FormatResult res = incompleteCode(tokens[]);
     if (res.error)
@@ -118,6 +118,22 @@ private FormatResult formatAll(string text, string fileName, FormatDefaults defa
     formatter.format();
     res.text = output[];
     return res;
+}
+
+/// The line where the first token begins that the lexer can't read, else `line` of its message. That one is where the token ends, which can
+/// be behind the text, and the token itself can have the place of the one before
+private int firstUnreadLine(Token)(string text, const(Token)[] tokens, int line) {
+    import dparse.lexer : str, tok;
+    import std.algorithm : count, countUntil, min;
+    import std.string : stripLeft;
+    ptrdiff_t i = tokens.countUntil!(t => t.type == tok!"");
+    if (i < 0)
+        return line;
+    size_t start;
+    if (i > 0)
+        start = min(text.length, tokens[i - 1].index + (tokens[i - 1].text.length ? tokens[i - 1].text.length : str(tokens[i - 1].type).length));
+    start = text.length - text[start .. $].stripLeft.length;
+    return cast(int)text[0 .. start].count('\n') + 1;
 }
 
 /// The brackets must match, and the code must have an end: dfmt and libdparse read behind the last token otherwise, and the
@@ -390,8 +406,8 @@ private Part[] partsOf(const(dstring)[] lines, const(dstring)[] newLines) {
 }
 
 /// what makes `lines` to `newLines`, from top to bottom, but only for code in the lines from `first` to `last`. The lines of
-/// `marks` (breakpoints, bookmarks) begin an edit, as they stay at its first line
-LinesEdit[] formatEdits(const(dstring)[] lines, const(dstring)[] newLines, int first, int last, const(int)[] marks) {
+/// `marks` (breakpoints, bookmarks) begin an edit, as they stay at its first line. `joined`: few edits, for an editor
+LinesEdit[] formatEdits(const(dstring)[] lines, const(dstring)[] newLines, int first, int last, const(int)[] marks, bool joined = true) {
     import std.algorithm : any, equal;
     LinesEdit[] res;
     foreach (part; partsOf(lines, newLines)) {
@@ -403,13 +419,13 @@ LinesEdit[] formatEdits(const(dstring)[] lines, const(dstring)[] newLines, int f
         if (equal(lines[part.first .. part.next], newLines[part.newFirst .. part.newNext]))
             continue;
         dstring[] replacement = newLines[part.newFirst .. part.newNext].dup;
-        if (res.length && res[$ - 1].lastLine + 1 == part.first && !marks.any!(line => line >= part.first && line < part.next)) {
+        if (joined && res.length && res[$ - 1].lastLine + 1 == part.first && !marks.any!(line => line >= part.first && line < part.next)) {
             res[$ - 1].lastLine = part.next - 1;
             res[$ - 1].lines ~= replacement;
         } else
             res ~= LinesEdit(part.first, part.next - 1, replacement);
     }
-    return joinEdits(res, lines, marks, MAX_EDITS);
+    return joined ? joinEdits(res, lines, marks, MAX_EDITS) : res;
 }
 
 /// each edit takes some time in a large file
@@ -444,6 +460,89 @@ private LinesEdit[] joinEdits(LinesEdit[] edits, const(dstring)[] lines, const(i
             res ~= edits[i];
     }
     return res;
+}
+
+/// a file's text after formatting
+struct FormattedFile {
+    /// null if nothing had to be changed, or for an error
+    string text;
+    /// `line` is one of the new text if there is no `error`
+    FormatResult result;
+    /// the lines from the first change to the last one in the new text, from 0
+    int firstLine;
+    int lastLine;
+    /// the file has only so many lines, none of those to format; -1 if it has them
+    int lineCount = -1;
+}
+
+/// Formats a file's text (without a byte order mark), or only its code in the lines from `first` to `last`. Lines that stay as they are
+/// keep their line ends; new ones get the line end of the first line they replace
+FormattedFile formatFile(string text, string fileName, FormatDefaults defaults, int first = 0, int last = int.max) {
+    import std.algorithm : endsWith, map, max, min;
+    import std.array : array, join, split;
+    import std.utf : toUTF32, toUTF8;
+    FormattedFile res;
+    string[] rawLines = text.length ? text.split('\n') : [""]; // an empty text has a line, too
+    immutable bool isCrLf = rawLines.length > 1 && rawLines[0].endsWith('\r');
+    static string withoutReturn(string line) {
+        return line.endsWith('\r') ? line[0 .. $ - 1] : line;
+    }
+    string[] oldLines = rawLines.map!withoutReturn.array;
+    immutable size_t lineCount = rawLines.length - (rawLines[$ - 1].length ? 0 : 1);
+    if (first && first >= lineCount) {
+        res.lineCount = cast(int)lineCount;
+        return res;
+    }
+    res.result = formatCode(oldLines.join('\n'), fileName, defaults);
+    if (res.result.error)
+        return res;
+    dstring[] lines = oldLines.map!(line => line.toUTF32).array;
+    dstring[] formatted = res.result.text.length ? res.result.text.toUTF32.split('\n') : [""d];
+    if (last >= lines.length)
+        last = cast(int)lines.length - 1;
+    string[] newLines; // with the '\r' at their end
+    int next;
+    foreach (edit; formatEdits(lines, formatted, first, last, null, false)) {
+        newLines ~= rawLines[next .. edit.firstLine];
+        immutable bool hasReturn = edit.firstLine + 1 < rawLines.length ? rawLines[edit.firstLine].endsWith('\r') : isCrLf;
+        foreach (line; edit.lines)
+            newLines ~= line.toUTF8 ~ (hasReturn ? "\r" : "");
+        next = edit.lastLine + 1;
+    }
+    if (!next)
+        return res;
+    newLines ~= rawLines[next .. $];
+    newLines[$ - 1] = withoutReturn(newLines[$ - 1]);
+    // an edit can begin and end with lines that stay
+    immutable size_t common = min(rawLines.length, newLines.length);
+    size_t same, sameAtEnd;
+    while (same < common && rawLines[same] == newLines[same])
+        same++;
+    while (sameAtEnd < common - same && rawLines[$ - 1 - sameAtEnd] == newLines[$ - 1 - sameAtEnd])
+        sameAtEnd++;
+    if (!sameAtEnd && !newLines[$ - 1].length)
+        sameAtEnd = 1; // no line, only what is after the last line end
+    // only empty lines at the end were removed: the last line that is left
+    immutable size_t lastLeft = newLines.length - (newLines.length > 1 && !newLines[$ - 1].length ? 2 : 1);
+    res.firstLine = cast(int)min(same, lastLeft);
+    res.lastLine = max(res.firstLine, cast(int)(newLines.length - sameAtEnd) - 1);
+    if (res.result.line) {
+        immutable int line = res.result.line <= lines.length ? res.result.line - 1 : cast(int)lines.length - 1;
+        dstring[] all = newLines.map!(l => withoutReturn(l).toUTF32).array;
+        res.result.line = movedPosition(lines, all, TextPosition(line, 0)).line + 1;
+    }
+    res.text = newLines.join('\n');
+    return res;
+}
+
+/// true if only spaces and line breaks are different
+bool hasSameCode(const(dstring)[] lines, const(dstring)[] newLines) {
+    import std.algorithm : equal, filter, joiner, map;
+    import std.uni : isWhite;
+    static auto visible(const(dstring)[] all) {
+        return all.map!(line => line[]).joiner.filter!(ch => !isWhite(ch)); // `map`: DMD 2.100 can't join const strings
+    }
+    return equal(visible(lines), visible(newLines));
 }
 
 /// where `position` of `lines` is in `newLines`, which have the same code
@@ -497,6 +596,11 @@ unittest {
 
     r = formatCode("int a;\nauto s = \"x;\n", "m.d", FormatDefaults());
     assert(r.error == FormatError.unreadable && !r.text);
+    // where it begins, not where the text ends
+    foreach (code; ["int a;\nauto s = \"x;\n\n", "int a;\nauto s = `x\nb\n", "auto s =\n  \"x;\n", "auto s =\n  'ю", "int a;\nauto s = q\"EOS\nb\n",
+        "int a;\nauto s = 'ab';\nint b;\n", "\n\"x"])
+        assert(formatCode(code, "m.d", FormatDefaults()).line == 2, code);
+    assert(formatCode("int a;\nauto x = 1.0e;\nint b;\nint c;\n", "m.d", FormatDefaults()).line == 2);
     r = formatCode("int  a;\nvoid f(int) if {\n}\n", "m.d", FormatDefaults());
     assert(!r.error && r.line == 2 && r.message.length && r.text.length);
 
@@ -624,4 +728,40 @@ unittest {
     moves([" "d], [""d], 0, 1, 0, 0);
     moves(["f( ); "d, "  g();"], ["f();"d, "    g();"], 0, 6, 0, 4);
     moves(["f( ); "d, "  g();"], ["f();"d, "    g();"], 1, 1, 1, 4);
+}
+
+unittest {
+    static FormattedFile format(string text, int first = 0, int last = int.max) {
+        return formatFile(text, "m.d", FormatDefaults(), first, last);
+    }
+    // the line ends stay, also mixed ones
+    FormattedFile f = format("int  a;\r\nint b;\nint  c;\nvoid f() {}\r\n\r\n");
+    assert(f.text == "int a;\r\nint b;\nint c;\nvoid f()\r\n{\r\n}\r\n", f.text);
+    assert(f.firstLine == 0 && f.lastLine == 5);
+    f = format("int a;\r\nvoid f() {}\r\n");
+    assert(f.text == "int a;\r\nvoid f()\r\n{\r\n}\r\n" && f.firstLine == 1 && f.lastLine == 3, f.text);
+    foreach (text; ["", "int a;\r\n", "int a;\n", "\r\n"])
+        assert(!format(text).text && !format(text).result.error, text);
+    // without a line break at the end
+    f = format("int  a;\r\nint  b;");
+    assert(f.text == "int a;\r\nint b;\r\n" && f.lastLine == 1, f.text);
+    f = format("int a;\nint b;\n\n\n\n");
+    assert(f.text == "int a;\nint b;\n" && f.firstLine == 1 && f.lastLine == 1, f.text);
+    // lines between many changed ones
+    {
+        import std.array : replicate;
+        f = format("int  a;\r\nint b;\n".replicate(60));
+        assert(f.text == "int a;\r\nint b;\n".replicate(60) && f.firstLine == 0 && f.lastLine == 118);
+    }
+    assert(hasSameCode(["a b"d, "c"d], ["ab"d, ""d, " c"d]) && !hasSameCode(["a"d, "b"d], ["b"d, "a"d]));
+    // some lines only
+    f = format("int  a;\nint  b;\n", 99);
+    assert(!f.text && f.lineCount == 2 && format("int  a;\nint  b;\n", 2).lineCount == 2 && format("int  a;\nint  b;", 1).lineCount == -1);
+    f = format("int  a;\nint  b;\nint  c;\n", 1, 1);
+    assert(f.text == "int  a;\nint b;\nint  c;\n" && f.firstLine == 1 && f.lastLine == 1);
+    assert(!format("int  a;\nint b;\n", 1, 1).text);
+    // the line of a message is one of the new text
+    f = format("int  a; int  b;\nvoid f(int) if {\n}\n");
+    assert(f.result.line == 3 && f.text.length, f.text);
+    assert(format("auto s = \"x;\n").result.error == FormatError.unreadable);
 }
