@@ -294,17 +294,20 @@ Other programs have a configuration file, often in this form:
 | `overview` | what a module, a package or a library offers: its modules and their public declarations with the start of their comments, also of the standard library |
 | `list_dependencies` | a project's dependencies: the selected version, local folder or commit, the versions that the packages ask for, and the downloaded ones |
 | `set_dependency` | selects a version or a local folder for a dependency, or lets DUB select it, in `dub.selections.json`; has to be allowed first |
+| `add_import` | finds the module that offers a name and adds its import to a file, at the right place; has to be allowed first |
+| `sort_imports` | sorts the imports of a file, each group by itself; has to be allowed first |
 | `file_outline` | the declarations and unit tests of a file, with types, attributes and, if asked for, the first line of each comment |
 
 What an agent can do is set in the preferences, "AI agents (MCP)": only read, or also build, run tests and select build options (the
-default), or also change files of the projects: for now, only `dub.selections.json`. It takes effect at once, also for agents that use another DlangIDE window; only a build that has begun goes on. `--mcp-allow=read`
+default), or also change files of the projects: `dub.selections.json`, and the imports of D files. It takes effect at once, also for agents that use another DlangIDE window; only a build that has begun goes on. `--mcp-allow=read`
 limits a single agent to reading, `--mcp-allow=build` to what doesn't change files. Your preferences count for all agents, also with `--settings-dir`. Tools that aren't
 allowed aren't offered to the agent.
 
 An icon in the status line shows that an agent can use the IDE. It is green while the agent does something; its tooltip has the
 agent's name.
 
-No tool edits source files. `build`, `check` and `run_tests` save all files that are open in the IDE first, unless one was changed on disk too, and
+Only `add_import` and `sort_imports` edit source files: those in the folders of the workspace's projects, not libraries, and no file with
+unsaved changes in the IDE. In an open editor, Undo brings the old text back. `build`, `check` and `run_tests` save all files that are open in the IDE first, unless one was changed on disk too, and
 run the commands in the project's `dub.json` (`check`: only the `preGenerateCommands`). `set_build_options` changes the selection in the menu and the toolbar.
 `set_dependency` changes `dub.selections.json`, and DUB then downloads what is missing; if that fails, the file is put back.
 The other tools change nothing. The IDE closes when the agent does, but stays open with

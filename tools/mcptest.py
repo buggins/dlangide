@@ -1031,6 +1031,104 @@ def test_symbols(program):
         server.close()
 
 
+def test_imports(program):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        directory = os.path.realpath(directory)
+        home = os.path.join(directory, "home")
+        os.makedirs(os.path.join(home, ".dlangide"))
+        with open(os.path.join(home, ".dlangide", "settings.json"), "w") as f:
+            f.write('{"mcp": {"allow": "edit"}}')
+        project = os.path.join(directory, "app")
+
+        def write(file, content):
+            path = os.path.join(directory, file)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(content.encode())
+            return path
+
+        def content(path):
+            with open(path, "rb") as f:
+                return f.read().decode()
+
+        write("app/dub.json", json.dumps({"name": "app", "targetType": "library", "dependencies": {"lib": {"path": "lib"}},
+                                          "subPackages": ["./other"], "sourceFiles": ["named.d"]}))
+        named = write("app/named.d", "module named;\nimport std.string;\nimport std.array;\n")
+        write("app/notnamed.d", "module notnamed;\n")
+        write("app/dub.selections.json", '{"fileVersion": 1, "versions": {"lib": {"path": "lib"}}}')
+        write("app/lib/dub.json", '{"name": "lib", "targetType": "library"}')
+        library = write("app/lib/source/lib/names.d", "module lib.names;\nvoid libraryName() {}\nprivate int hiddenName;\n")
+        write("app/other/dub.json", '{"name": "other", "targetType": "library"}')
+        write("app/other/source/otherproject.d", "module otherproject;\nvoid otherName() {}\nvoid twice() {}\n")
+        write("app/source/app/first.d", "module app.first;\nvoid twice() {}\n")
+        write("app/source/app/second.d", "module app.second;\nvoid twice() {}\npackage int packageName;\n")
+        write("elsewhere/x.d", "module x;\n")
+        file = write("app/source/app/main.d", "\ufeffmodule app.main;\r\n\r\nimport std.string : splitLines;\r\nimport std.array;\r\n")
+        server = Server(program, "--mcp", project, home=home)
+        initialize(server)
+
+        def call(name, /, **arguments):
+            return server.request("tools/call", {"name": name, "arguments": arguments})["result"]
+
+        def add(**arguments):
+            result = call("add_import", **{"file": file, **arguments})
+            assert not result["isError"], result
+            result = result["structuredContent"]
+            assert not result["changed"] or content(file).splitlines()[result["line"] - 1].lstrip("\ufeff") == result["text"], result
+            return result["changed"], result["module"]
+
+        start = content(file)
+        # refused: nothing is changed
+        for arguments, text in (({"name": "twice"}, "app.first, app.second"), ({"name": "otherName"}, "No module"),
+                                ({"name": "hiddenName"}, "private"), ({"name": "string"}, "needs no import"), ({"name": "a.b"}, "single name"),
+                                ({"name": "twice", "module": "lib.names"}, "doesn't offer"), ({"name": "x", "file": library}, "Not changed"),
+                                ({"name": "x", "file": "../elsewhere/x.d"}, "Not changed"), ({"name": "x", "file": "source/none.d"}, "no file"),
+                                ({"name": "x", "file": "dub.json"}, "Not changed"),
+                                ({"name": "x", "file": "notnamed.d"}, "Not changed")):
+            result = call("add_import", **{"file": file, **arguments})
+            assert result["isError"] and text in result["content"][0]["text"], (arguments, result)
+            assert content(file) == start
+        assert add(name="strip") == (True, "std.string")
+        assert add(name="strip") == (False, "std.string")
+        assert add(name="twice", module="app.second") == (True, "app.second")
+        assert add(name="packageName") == (False, "app.second")
+        assert add(name="libraryName", selective=True, file="source/app/main.d") == (True, "lib.names")
+        assert content(file) == ("\ufeffmodule app.main;\r\n\r\nimport std.string : splitLines, strip;\r\nimport std.array;\r\n"
+                                 "import app.second;\r\nimport lib.names : libraryName;\r\n"), content(file)
+        result = call("sort_imports", file=file)["structuredContent"]
+        assert result["changed"] and (result["firstLine"], result["lastLine"]) == (3, 6), result
+        assert content(file) == ("\ufeffmodule app.main;\r\n\r\nimport app.second;\r\nimport lib.names : libraryName;\r\n"
+                                 "import std.array;\r\nimport std.string : splitLines, strip;\r\n"), content(file)
+        assert not call("sort_imports", file=file)["structuredContent"]["changed"]
+        assert os.path.samefile(call("sort_imports", file="named.d")["structuredContent"]["file"], named)
+        assert content(named) == "module named;\nimport std.array;\nimport std.string;\n"
+        if os.name == "posix":
+            os.symlink(library, os.path.join(project, "source", "link.d"))
+            result = call("sort_imports", file="source/link.d")
+            assert result["isError"] and "Not changed" in result["content"][0]["text"], result
+            # the same file by another name: it isn't searched twice
+            own = write("app/source/app/own.d", "module app.own;\nvoid onlyHere() {}\n")
+            os.symlink(project, os.path.join(directory, "applink"))
+            result = call("add_import", file="../applink/source/app/own.d", name="onlyHere")
+            assert result["isError"] and "needs no import" in result["content"][0]["text"], result
+            assert call("sort_imports", file="../applink/source/app/own.d")["structuredContent"]["file"] == own
+        # one for a condition only
+        file = write("app/source/app/condition.d", "module app.condition;\nversion (unittest) import std.string;\n")
+        assert add(name="strip", module="std.string") == (True, "std.string")
+        server.close()
+        # the user forbids it while the search runs: the first one of a server takes some seconds
+        file = write("app/source/app/late.d", "module app.late;\n")
+        server = Server(program, "--mcp", project, home=home)
+        initialize(server)
+        server.start("tools/call", {"name": "add_import", "arguments": {"file": file, "name": "strip", "module": "std.string"}})
+        time.sleep(0.3)
+        with open(os.path.join(home, ".dlangide", "settings.json"), "w") as f:
+            f.write('{"mcp": {"allow": "read"}}')
+        late = server.answer()["result"]
+        assert late["isError"] and "doesn't allow" in late["content"][0]["text"] and content(file) == "module app.late;\n", late
+        server.close()
+
+
 def test_modern(program):
     server = Server(program, "--mcp=stdio")
     result = server.modern_request("server/discover")["result"]
@@ -1068,7 +1166,7 @@ def test_allowed(program):
             if allow in ("read", "later") or option == "read":
                 assert not changing and "doesn't allow build" in text, (changing, text)
             else:
-                edit = {"set_dependency"} if allow == "edit" and option is None else set()
+                edit = {"set_dependency", "add_import", "sort_imports"} if allow == "edit" and option is None else set()
                 assert changing == {"build", "check", "lint", "run_tests", "set_build_options"} | edit and "No workspace" in text, (changing, text)
                 result = server.request("tools/call", {"name": "set_dependency", "arguments": {"name": "a", "reset": True}})["result"]
                 assert result["isError"] and ("No workspace" if edit else "that change no files") in result["content"][0]["text"], result
@@ -1303,7 +1401,7 @@ def test_same_workspace(program):
 def main():
     program = os.path.abspath(sys.argv[1])
     for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_additional_parameters, \
-            test_check, test_lint, test_dependencies, test_symbols, test_run_tests, test_command_line, \
+            test_check, test_lint, test_dependencies, test_imports, test_symbols, test_run_tests, test_command_line, \
             test_shared_settings, test_same_workspace:
         test(program)
         print(test.__name__, "ok", flush=True)

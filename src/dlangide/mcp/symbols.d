@@ -610,22 +610,23 @@ final class McpSymbolTools {
         return file;
     }
 
-    /// answers the call and returns null if the argument is missing, empty or no string
-    private static string stringArgument(McpCall call, string name) {
-        JSONValue* value = name in call.arguments;
-        if (value && value.type == JSONType.string && value.str.length)
-            return value.str;
-        call.fail(name ~ " must be a string that isn't empty");
-        return null;
-    }
+}
+
+/// answers the call and returns null if the argument is missing, empty or no string
+package string stringArgument(McpCall call, string name) {
+    JSONValue* value = name in call.arguments;
+    if (value && value.type == JSONType.string && value.str.length)
+        return value.str;
+    call.fail(name ~ " must be a string that isn't empty");
+    return null;
 }
 
 /// the end of a message
-private enum string OUTSIDE = ". Folders outside of the projects count only if they belonged to them when the workspace was opened: the user has"
+package enum string OUTSIDE = ". Folders outside of the projects count only if they belonged to them when the workspace was opened: the user has"
     ~ " to open it again after adding one";
 
 /// a result with the folders that weren't searched, if there are some
-private JSONValue withSkipped(JSONValue result, const ref McpSources sources) {
+package JSONValue withSkipped(JSONValue result, const ref McpSources sources) {
     import std.algorithm : map;
     import std.array : array;
     if (sources.skippedFolders.length)
@@ -657,7 +658,7 @@ private string fileInFolders(string file, string[] folders) {
 }
 
 /// a symbolic link to a place outside of the `folders`, or one that can't be followed
-private bool isLinkElsewhere(string file, string[] folders) {
+package bool isLinkElsewhere(string file, string[] folders) {
     import std.file : isSymlink;
     try {
         return isSymlink(file) && !fileInFolders(file, folders);
@@ -666,7 +667,7 @@ private bool isLinkElsewhere(string file, string[] folders) {
     }
 }
 
-private string countText(size_t done, size_t total) {
+package string countText(size_t done, size_t total) {
     import std.conv : to;
     return done.to!string ~ " of " ~ total.to!string ~ " files";
 }

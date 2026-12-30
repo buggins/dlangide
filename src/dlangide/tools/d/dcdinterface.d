@@ -24,6 +24,7 @@ public import dlangide.tools.d.dcdreferences : ReferenceTarget, SymbolReference;
 import dlangide.tools.d.dcdreferences;
 public import dlangide.tools.d.typeindex : TypeDeclaration;
 import dlangide.tools.d.typeindex;
+import dlangide.tools.d.importsearch : ImportCandidates, ImportSearch;
 import dlangide.tools.d.outline : collectFileOutline, collectFileOutlineSafely, collectOutlineSafely, FileOutline, OutlineSymbol;
 import dlangide.tools.d.classhierarchy;
 public import dlangide.tools.d.definitionpreview : DefinitionPreview;
@@ -919,6 +920,47 @@ class DCDInterface : Thread {
         return task;
     }
 
+    /// finds the module to import for a name (#854)
+    class FindImportTask : ReadFilesTask {
+        protected FindImportCallbacks _callbacks;
+        private ImportSearch _search;
+        private ImportCandidates _found;
+
+        this(CustomEventTarget guiExecutor, string[] importPaths, string[] files, string name, string file, FindImportCallbacks callbacks) {
+            super(guiExecutor, importPaths, files);
+            _search = ImportSearch(name, file);
+            _callbacks = callbacks;
+        }
+
+        protected override void readFile(string fileName) {
+            if (!_callbacks.isAllowed || _callbacks.isAllowed(fileName))
+                _search.add(indexOf(fileName));
+        }
+
+        protected override void postProgress(size_t done, size_t total) {
+            if (_callbacks.onProgress)
+                postToUiThread(() => _callbacks.onProgress(done, total));
+        }
+
+        override void performRequest() {
+            super.performRequest();
+            if (!cancelled)
+                _found = _search.find();
+        }
+
+        override void postResults() {
+            _callbacks.onFound(_found, _search);
+        }
+    }
+
+    /// finds the modules that offer `name` to `file`, in `files`, which has it too, and the D files under `importPaths`
+    DCDTask findImport(CustomEventTarget guiExecutor, string[] importPaths, string[] files, string name, string file,
+            FindImportCallbacks callbacks) {
+        auto task = new FindImportTask(guiExecutor, importPaths, files, name, file, callbacks);
+        _queue.put(task);
+        return task;
+    }
+
     /// collects the public declarations of modules (#854)
     class OverviewTask : ReadFilesTask {
         protected string _name;
@@ -1101,6 +1143,15 @@ struct FindDerivedCallbacks {
     bool delegate(string fileName) isAllowed;
     void delegate(size_t done, size_t total) onProgress;
     void delegate(DerivedSymbols found) onFound;
+}
+
+/// the callbacks of `DCDInterface.findImport`, called in the UI thread
+struct FindImportCallbacks {
+    /// false for a file that must not be read; called in the DCD thread
+    bool delegate(string fileName) isAllowed;
+    void delegate(size_t done, size_t total) onProgress;
+    /// `search` can be asked for other modules
+    void delegate(ImportCandidates found, ImportSearch search) onFound;
 }
 
 /// the callbacks of `DCDInterface.overview`, called in the UI thread
