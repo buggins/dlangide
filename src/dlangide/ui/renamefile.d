@@ -63,19 +63,31 @@ void moduleNames(string oldPath, string newPath, string declared, const(string)[
     newModule = (parts[0 .. $ - 1] ~ base).join(".");
 }
 
-/// true if the lines of a file don't all end in the same way
-bool hasMixedLineEnds(const(ubyte)[] content) {
-    size_t cr, lf, crlf;
-    foreach (i, c; content) {
-        if (c == '\r')
-            cr++;
-        if (c != '\n')
-            continue;
-        lf++;
-        if (i && content[i - 1] == '\r')
-            crlf++;
+/// true if saving the text of the open file without changes would change the file (#903), for example because invalid characters are
+/// replaced, or mixed line endings made the same
+bool savingDamages(string fileName) {
+    import std.file : read;
+    try {
+        return savingChanges(cast(ubyte[])read(fileName));
+    } catch (Exception e) {
+        // swallowed: a file that can't be read is found by the check for changes on disk
+        return false;
     }
-    return cr && lf && (crlf != cr || crlf != lf);
+}
+
+/// true if a file with the content `data` has another one after it was loaded into an editor and saved; a line end added at the end
+/// doesn't count
+private bool savingChanges(ubyte[] data) {
+    import dlangui.core.editable : EditableContent;
+    import dlangui.core.streams : MemoryInputStream, MemoryOutputStream;
+    import std.algorithm : all, startsWith;
+    auto content = new EditableContent(true);
+    scope(exit) destroy(content);
+    auto saved = new MemoryOutputStream;
+    if (!content.load(new MemoryInputStream(data)) || !content.save(saved, null) || !saved.data.startsWith(data))
+        return true;
+    const(ubyte)[] added = saved.data[data.length .. $];
+    return added.length > 8 || !added.all!(b => b == '\r' || b == '\n' || b == 0); // CRLF in UTF-32: 8 bytes
 }
 
 /// true if the project file (`dub.json`, `dub.sdl`) text mentions the file at `relativePath` (from the project's
@@ -425,6 +437,15 @@ class FileRename {
         }
     }
 
+    /// false (reported) if the file isn't as it was scanned, or its editor would damage it
+    protected bool canChange(ref FileChange c) {
+        immutable bool same = unchanged(c);
+        if (same && !(c.editor && savingDamages(c.fileName)))
+            return true;
+        showError(trMsg(same ? "RENAME_DAMAGES" : "RENAME_FILE_CHANGED", "file", toUTF32(c.fileName.baseName)));
+        return false;
+    }
+
     /// the new text of a file (with its byte order mark if it had one), or false if an edit doesn't apply
     protected static bool newText(const ref FileChange c, out string result) {
         string text = c.editor ? c.text : withoutByteOrderMark(c.text);
@@ -457,12 +478,14 @@ class FileRename {
                 showError(trMsg("RENAME_FILE_CHANGED", "file", oldBase()));
                 return;
             }
-        }
-        foreach (c; (_hasOwn ? [_own] : null) ~ _changes)
-            if (!unchanged(c)) {
-                showError(trMsg("RENAME_FILE_CHANGED", "file", toUTF32(c.fileName.baseName)));
+            if (savingDamages(ownEditor.filename)) {
+                showError(trMsg("RENAME_DAMAGES", "file", oldBase()));
                 return;
             }
+        }
+        foreach (c; (_hasOwn ? [_own] : null) ~ _changes)
+            if (!canChange(c))
+                return;
         if (moving && !createFolders(_newPath.dirName))
             return;
         if (!renameOwnFile(ownEditor)) {
@@ -500,7 +523,7 @@ class FileRename {
     string renameAtOnce(DSourceEdit[] editors,
             scope string delegate(string[] files, scope string delegate(string file, string text, out string error)) changeFiles) {
         import dlangui.core.filewatch : FileChangeKind;
-        import std.file : exists, read, rename;
+        import std.file : exists, rename;
         import dlangide.ui.renamefolder : movedPath;
         if (exists(_newPath))
             return "Not changed: this exists already: " ~ _newPath;
@@ -512,15 +535,9 @@ class FileRename {
                         ~ ed.filename;
                 ed.checkExternalChange(); // removes a message about the change
             }
-            if (ed.content.invalidCharCount)
-                return "Not changed: this file is open in DlangIDE, and it isn't valid UTF-8. The user has to close it first: " ~ ed.filename;
-            try {
-                if (hasMixedLineEnds(cast(const(ubyte)[])read(ed.filename))) // saving makes them all the same
-                    return "Not changed: this file is open in DlangIDE, and it has mixed line endings. The user has to close it first: "
-                        ~ ed.filename;
-            } catch (Exception e) {
-                return "Not changed: this file can't be read: " ~ ed.filename ~ ": " ~ e.msg;
-            }
+            if (savingDamages(ed.filename))
+                return "Not changed: this file is open in DlangIDE, and saving it would change it: it isn't valid UTF-8 or has mixed line endings."
+                    ~ " The user has to close it first: " ~ ed.filename;
         }
         FileChange[string] byName;
         string[] names;
@@ -697,8 +714,13 @@ unittest {
     assert(mentionsFile(`mainSourceFile "source\app.d"`, "source/app.d"));
     assert(!mentionsFile(`{"mainSourceFile": "source/app2.d"}`, "source/app.d"));
     assert(!mentionsFile(`{"name": "x"}`, "source/app.d"));
-    foreach (text; ["", "a", "a\nb\n", "a\r\nb\r\n", "a\rb\r"])
-        assert(!hasMixedLineEnds(cast(const(ubyte)[])text), text);
-    foreach (text; ["a\r\nb\n", "a\nb\r", "a\r\nb\rc\n\n", "\n\r"])
-        assert(hasMixedLineEnds(cast(const(ubyte)[])text), text);
+    static bool changes(const(void)[] data) {
+        return savingChanges(cast(ubyte[])data.dup);
+    }
+    foreach (text; ["", "a", "\n", "a\n\n", "a\nb\n", "a\nb", "a\r\nb\r\n", "a\r\nb", "\uFEFFa\r\n\u00FC\r\n"])
+        assert(!changes(text), text);
+    foreach (text; ["f\xFCr\n", "a\u2028b\n"]) // mixed line endings: only before DlangUI 0.33.1
+        assert(changes(text), text);
+    assert(!changes("\uFEFFa\r\nb\r\n"w) && !changes("\uFEFFa\nb\n"d) && changes("\uFEFFa\u2028b\n"w)); // UTF-16, UTF-32
+    assert(!changes("\uFEFFa\r\nb"d));
 }
