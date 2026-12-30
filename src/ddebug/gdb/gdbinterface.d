@@ -437,7 +437,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
     private class RunToBreakpointRequest : GDBRequest {
         string number; // from the result
         this(string file, int line) {
-            command = "-break-insert -t " ~ quotePathIfNeeded(file) ~ ":" ~ to!string(line);
+            command = "-break-insert -t " ~ breakpointLocation(file, line);
         }
         override bool beforeSend() {
             // triggered twice before the program ran (the action stays enabled until *running)
@@ -629,6 +629,22 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         return buf.dup;
     }
 
+    /// the location for `-break-insert`: the quotes are around the file and the line together, GDB and mago-mi refuse a line
+    /// after them (#888)
+    static string breakpointLocation(string file, int line) {
+        import std.string : indexOfAny;
+        string location = file ~ ":" ~ to!string(line);
+        return location.indexOfAny(" \"'\t") >= 0 ? quoteMIString(location) : quotePathIfNeeded(location);
+    }
+
+    unittest {
+        assert(breakpointLocation("/src/app.d", 7) == "/src/app.d:7");
+        assert(breakpointLocation(`C:\src\app.d`, 7) == `C:\\src\\app.d:7`);
+        assert(breakpointLocation(`C:\my src\app.d`, 7) == `"C:\\my src\\app.d:7"`);
+        assert(breakpointLocation(`/a"b c/app.d`, 7) == `"/a\"b c/app.d:7"`);
+        assert(breakpointLocation("/a b\n\r\tc/app.d", 7) == `"/a b\n\r\tc/app.d:7"`);
+    }
+
     /// `-break-insert`. A location without code yet (a DLL or shared library loaded later) is refused; then it is
     /// inserted again with -f, as a pending breakpoint, set when the library is loaded, and the first error is kept
     /// to show why it isn't bound (#745). With -f only, a location that never gets code (a file outside the program,
@@ -665,9 +681,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 cmd ~= "-d "; // create disabled
             if (bp.condition.length && !isMagoDebugger)
                 cmd ~= "-c " ~ quoteMIString(bp.condition) ~ " "; // (#78)
-            cmd ~= quotePathIfNeeded(bp.fullFilePath);
-            cmd ~= ":";
-            cmd ~= to!string(bp.line);
+            cmd ~= breakpointLocation(bp.fullFilePath, bp.line);
             command = cmd.dup; 
         }
 
@@ -1047,10 +1061,11 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         }
     }
 
-    /// a quoted MI c-string
+    /// a quoted MI c-string; in one line: the rest after a line break would be a command of its own
     static string quoteMIString(string s) {
         import std.array : replace;
-        return "\"" ~ s.replace(`\`, `\\`).replace(`"`, `\"`) ~ "\"";
+        return "\"" ~ s.replace(`\`, `\\`).replace(`"`, `\"`).replace("\n", `\n`).replace("\r", `\r`)
+            .replace("\t", `\t`) ~ "\"";
     }
 
     void initRequestsCompleted(bool successful = true) {
@@ -3282,7 +3297,7 @@ unittest {
     gdb.execRunToLine("/src/source/app.d", 12);
     assert(commands(gdb) == ["-break-insert -t /src/source/app.d:12", "-exec-continue"]);
     gdb.execRunToLine("/src/my source/app.d", 3);
-    assert(commands(gdb)[2] == `-break-insert -t "/src/my source/app.d":3`);
+    assert(commands(gdb)[2] == `-break-insert -t "/src/my source/app.d:3"`);
     gdb._requests.cancelPendingRequests();
 
     // the hit: GDB has deleted the breakpoint; a pause without a breakpoint of the IDE, at the frame's line
