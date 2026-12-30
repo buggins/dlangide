@@ -186,6 +186,8 @@ SettingsPage createSettingsPages(ShortcutModel shortcuts, string shortcutPresetD
     SettingsPage rdmd = dlang.addChild("dlang/rdmd", UIString.fromRaw("rdmd"d));
     rdmd.addExecutableFileNameEdit("dlang/rdmd/executable", UIString.fromId("OPTION_RDMD_EXECUTABLE"c), "rdmd");
     rdmd.addStringEdit("dlang/rdmd/additional_params", UIString.fromId("OPTION_RDMD_ADDITIONAL_PARAMS"c), "");
+    SettingsPage dscanner = dlang.addChild("dlang/dscanner", UIString.fromRaw("D-Scanner"d));
+    dscanner.addExecutableFileNameEdit("dlang/dscanner/executable", UIString.fromId("OPTION_DSCANNER_EXECUTABLE"c), "dscanner");
     SettingsPage ddebug = dlang.addChild("dlang/debugger", UIString.fromId("OPTION_DEBUGGER"c));
     version (Windows) {
         ddebug.addExecutableFileNameEdit("dlang/debugger/executable", UIString.fromId("OPTION_DEBUGGER_EXECUTABLE"c), "gdb");

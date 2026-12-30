@@ -3,6 +3,7 @@ module dlangide.mcp.session;
 
 import dlangide.mcp.buildoptions;
 import dlangide.mcp.dependencies;
+import dlangide.mcp.lint;
 import dlangide.mcp.server;
 import dlangide.mcp.stdio;
 import dlangide.mcp.symbols : McpSymbolTools;
@@ -24,6 +25,8 @@ interface McpHost {
     void mcpBuild(McpCall call, string projectName, bool rebuild, BuildOptions options);
     /// looks for errors in a project (null: the startup project) or only in `files`, without building; answers the call then
     void mcpCheck(McpCall call, string projectName, string[] files, bool tests, BuildOptions options);
+    /// what D-Scanner has to read: a project (null: the startup project) or only `files`. False and `error` if that isn't possible
+    bool mcpLint(string projectName, string[] files, out LintRequest request, out string error);
     /// runs the tests of a project (null: the startup project), at most `seconds` with their build
     void mcpTest(McpCall call, string projectName, int seconds, BuildOptions options);
     /// selects the options in the IDE, all or none, and answers the call
@@ -138,6 +141,19 @@ final class McpSession {
         };
         check.run = &runCheck;
         _server.addTool(check);
+
+        McpTool lint = {
+            name: "lint",
+            title: "D-Scanner's warnings",
+            description: "Looks for suspicious code and style problems in a project of the workspace, or only in some of its files,"
+                ~ " with D-Scanner and the project's dscanner.ini. It doesn't find compile errors except wrong syntax: use check for them."
+                ~ " Files are read as they are saved.",
+            inputSchema: LINT_INPUT_SCHEMA,
+            outputSchema: LINT_SCHEMA,
+            access: McpAccess.build
+        };
+        lint.run = &runLint;
+        _server.addTool(lint);
 
         McpTool tests = {
             name: "run_tests",
@@ -305,20 +321,58 @@ final class McpSession {
         BuildOptions options;
         if (!projectArgument(call, project) || !optionArguments(call, options))
             return;
-        if (JSONValue* list = "files" in call.arguments) {
-            if (list.type == JSONType.array)
-                foreach (ref f; list.array)
-                    files ~= f.type == JSONType.string ? f.str : null;
-            import std.algorithm : any;
-            if (!files.length || files.any!(f => !f.length)) {
-                call.fail("files must be a list of file names that isn't empty");
-                return;
-            }
-        }
+        if (!filesArgument(call, files))
+            return;
         bool tests;
         if (!flagArgument(call, "tests", tests))
             return;
         _host.mcpCheck(call, project, files, tests, options);
+    }
+
+    private void runLint(McpCall call) {
+        import core.atomic : atomicLoad, atomicStore;
+        import core.thread : Thread;
+        string project, error;
+        string[] files;
+        LintRequest request;
+        if (!projectArgument(call, project) || !filesArgument(call, files))
+            return;
+        if (!_host.mcpLint(project, files, request, error)) {
+            call.fail(error);
+            return;
+        }
+        auto cancelled = new shared bool;
+        call.onCancel = () { atomicStore(*cancelled, true); }; // also when the window closes
+        // no daemon: the program is stopped before the IDE ends
+        new Thread(() {
+            JSONValue result;
+            string message;
+            try
+                result = lint(request, () => atomicLoad(*cancelled));
+            catch (Exception e) // the call must be answered
+                message = e.msg;
+            post(() {
+                if (message)
+                    call.fail(message);
+                else
+                    call.succeed(result);
+            });
+        }).start();
+    }
+
+    /// `files`: null if the argument is missing. Answers the call and returns false if it is wrong
+    private static bool filesArgument(McpCall call, out string[] files) {
+        import std.algorithm : any;
+        if (JSONValue* list = "files" in call.arguments) {
+            if (list.type == JSONType.array)
+                foreach (ref f; list.array)
+                    files ~= f.type == JSONType.string ? f.str : null;
+            if (!files.length || files.any!(f => !f.length)) {
+                call.fail("files must be a list of file names that isn't empty");
+                return false;
+            }
+        }
+        return true;
     }
 
     /// ditto

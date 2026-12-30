@@ -71,6 +71,7 @@ class IDESettings : SharedSettingsFile {
         dubSettings.setStringDef("additional_params", "");
         rdmdSettings.setStringDef("executable", "rdmd");
         rdmdSettings.setStringDef("additional_params", "");
+        dscannerSettings.setStringDef("executable", "dscanner");
         dmdToolchainSettings.setStringDef("executable", "dmd");
         dmdToolchainSettings.setStringDef("dub_additional_params", "");
         ldcToolchainSettings.setStringDef("executable", "ldc2");
@@ -112,6 +113,11 @@ class IDESettings : SharedSettingsFile {
 
     @property Setting rdmdSettings() {
         Setting res = _setting.objectByPath("dlang/rdmd", true);
+        return res;
+    }
+
+    @property Setting dscannerSettings() {
+        Setting res = _setting.objectByPath("dlang/dscanner", true);
         return res;
     }
 
@@ -311,6 +317,10 @@ class IDESettings : SharedSettingsFile {
 
     @property string rdmdExecutable() {
         return executableOf(rdmdSettings, "rdmd");
+    }
+
+    @property string dscannerExecutable() {
+        return executableOf(dscannerSettings, "dscanner");
     }
 
     @property string rdmdAdditionalParams() {
