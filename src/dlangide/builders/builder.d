@@ -4,13 +4,14 @@ import dlangui.core.logger;
 import dlangide.workspace.project;
 import dlangide.workspace.workspace;
 import dlangide.ui.outputpanel;
+import dlangide.builders.testresults : builtTestProgram, hidesTestProgram, NO_START_OPTION;
 import dlangide.ui.messages;
 import dlangide.builders.extprocess;
 import dlangui.widgets.appframe;
 import std.algorithm;
 import std.array;
 import core.thread;
-import core.time : Duration, MonoTime, msecs;
+import core.time : Duration, MonoTime, msecs, seconds;
 import std.string;
 import std.conv;
 
@@ -141,6 +142,10 @@ class Builder : BackgroundOperationWatcher {
                 _extprocess.killsChildren = true; // a test that hangs would go on without dub
                 _box.maxLength = MAX_TEST_OUTPUT;
                 break;
+            case BuildTests:
+                opDescriptionId = "BUILD_OP_DESCRIPTION_BUILD";
+                _extprocess.killsChildren = true; // see testsGoOn()
+                break;
             default:
                 break;
         }
@@ -167,6 +172,26 @@ class Builder : BackgroundOperationWatcher {
         if (text.length && !_abandoned) {
             _log.appendText(null, text, !automatic);
         }
+        if (_buildOp == BuildOperation.BuildTests && _testsStarted == MonoTime.init && text.length) {
+            _lastLines ~= text.to!string;
+            if (builtTestProgram(_lastLines)) {
+                _testsStarted = MonoTime.currTime;
+                _box.limitFurtherText(MAX_TEST_OUTPUT);
+            } else
+                _lastLines = _lastLines[_lastLines.lastIndexOf('\n') + 1 .. $]; // the line can come in parts
+        }
+    }
+
+    /// `BuildTests`: when DUB has started the test program, and the end of the log until then
+    private MonoTime _testsStarted;
+    private string _lastLines;
+    /// `BuildTests`: the program should end at once
+    enum TESTS_END_TIME = 5.seconds;
+
+    /// `BuildTests`: true if the test program doesn't end at once: it doesn't read the runtime's options and runs the tests,
+    /// which can hang or print in an endless loop. It is built, so it can be ended (#200)
+    private bool testsGoOn() {
+        return _testsStarted != MonoTime.init && (_box.full || MonoTime.currTime - _testsStarted > TESTS_END_TIME);
     }
 
     /// the exit code of dub; int.min if it was cancelled or didn't start
@@ -250,7 +275,7 @@ class Builder : BackgroundOperationWatcher {
                     } else {
                         params ~= "run".dup;
                     }
-                } else if (_buildOp == BuildOperation.Test) {
+                } else if (_buildOp.among(BuildOperation.Test, BuildOperation.BuildTests)) {
                     params ~= "test".dup;
                     if (!_arch.empty)
                         params ~= ("--arch=" ~ _arch).dup;
@@ -267,17 +292,20 @@ class Builder : BackgroundOperationWatcher {
                 if (!_buildOp.among(BuildOperation.Clean, BuildOperation.Upgrade, BuildOperation.ResolveDependencies)) {
                     if (string name = _project.embeddedSubpackageName) // else dub takes the main package of the folder
                         params ~= (":" ~ name).dup;
-                    if (_buildOp != BuildOperation.Test) // tests have a build type of their own
+                    if (!_buildOp.among(BuildOperation.Test, BuildOperation.BuildTests)) // tests have a build type of their own
                         params ~= ("--build=" ~ buildType(_buildConfig).dubName).dup;
                     foreach (param; _additionalParams)
-                        params ~= param.dup;
+                        if (_buildOp != BuildOperation.BuildTests || !hidesTestProgram(param))
+                            params ~= param.dup;
                 }
 
                 // `dub test` prefers a configuration "unittest" if none is given
                 if (_projectConfig.name != ProjectConfiguration.DEFAULT_NAME
-                        && !_buildOp.among(BuildOperation.Test, BuildOperation.ResolveDependencies)) {
+                        && !_buildOp.among(BuildOperation.Test, BuildOperation.BuildTests, BuildOperation.ResolveDependencies)) {
                     params ~= "--config=".dup ~ _projectConfig.name;
                 }
+                if (_buildOp == BuildOperation.BuildTests)
+                    params ~= ["--".dup, NO_START_OPTION.dup]; // the last ones: for the test program
             }
             
             _box.writeText(trMsg("MSG_BUILDER_RUNNING", "dir", dir, "command", program ~ " " ~ params.join(' ')) ~ "\n"d);
@@ -302,6 +330,8 @@ class Builder : BackgroundOperationWatcher {
         if (_extprocess.killsChildren) {
             // not poll(): it would wait for a child process that a test has left running
             if (!_extprocess.hasFinished()) {
+                if (testsGoOn())
+                    _extprocess.kill();
                 super.update();
                 return;
             }

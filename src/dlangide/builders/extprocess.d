@@ -34,6 +34,12 @@ class ProtectedTextStorage : TextReader, TextWriter {
 
     /// the most characters it takes, 0: no limit; set before it is used
     size_t maxLength;
+    /// from now on it takes at most `count` characters more; also while it is used
+    void limitFurtherText(size_t count) {
+        _mutex.lock();
+        scope(exit) _mutex.unlock();
+        maxLength = _length + count;
+    }
     /// true if there was more text than `maxLength`: the rest is dropped
     @property bool full() { return _full; }
 
@@ -621,6 +627,17 @@ unittest {
     assert(finished && process.result == 3);
     // the pipe has ended: no child holds it
     assert(process._stdoutReader.finished);
+}
+
+// limitFurtherText: the text before it doesn't count
+unittest {
+    auto box = new ProtectedTextStorage();
+    box.writeText("a long text"d);
+    box.limitFurtherText(3);
+    box.writeText("abc"d);
+    assert(!box.full && box.readText() == "a long textabc"d);
+    box.writeText("d"d);
+    assert(box.full && !box.readText().length);
 }
 
 // maxLength: the text that doesn't fit is dropped

@@ -227,6 +227,7 @@ class WorkspacePanel : DockWindow {
                 ACTION_PROJECT_BUILD,
                 ACTION_PROJECT_REBUILD,
                 ACTION_PROJECT_CLEAN,
+                ACTION_DEBUG_UNITTESTS,
                 ACTION_PROJECT_UPDATE_DEPENDENCIES,
                 ACTION_PROJECT_DEPENDENCIES,
                 ACTION_PROJECT_REVEAL_IN_EXPLORER,

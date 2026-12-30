@@ -26,7 +26,9 @@ enum BuildOperation {
     /// selects versions for the dependencies that have none in `dub.selections.json` (#844)
     ResolveDependencies,
     /// `dub test`; it isn't a build of the project: the Errors tab and get_errors don't change
-    Test
+    Test,
+    /// builds the test program of `dub test` without running the tests, to debug them (#200)
+    BuildTests
 }
 
 /// a build type of DUB; the numbers are saved in the workspace settings

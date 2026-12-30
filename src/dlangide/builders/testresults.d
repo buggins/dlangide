@@ -14,6 +14,78 @@ struct TestFailure {
     string message;
 }
 
+/// DUB can't build the test program without running it. With this option, a value that the D runtime doesn't know, the runtime
+/// ends the program before its first module constructor and test (#200)
+enum string NO_START_OPTION = "--DRT-oncycle=none";
+
+/// the test program that `dub test -- NO_START_OPTION` has built and started, as printed in its `log`: relative to its
+/// working directory; null if it wasn't built
+string builtTestProgram(string log) {
+    import std.string : endsWith, lastIndexOf, lineSplitter, startsWith, stripRight;
+    enum string RUNNING = "Running ", END = " " ~ NO_START_OPTION;
+    enum string PADDED = "     " ~ RUNNING; // as printed by DUB since 1.31
+    foreach (line; log.lineSplitter) {
+        line = line.stripRight;
+        if (!line.endsWith(END) || line.endsWith(" --" ~ END)) // the latter: the IDE's own line with DUB's parameters
+            continue;
+        line = line[0 .. $ - END.length];
+        // the output of a build command can come before it, without a line end
+        ptrdiff_t at = line.lastIndexOf(PADDED);
+        if (at >= 0)
+            at += PADDED.length;
+        else if (line.startsWith(RUNNING)) // the path can have the word, too
+            at = RUNNING.length;
+        else if ((at = line.lastIndexOf(RUNNING)) >= 0)
+            at += RUNNING.length;
+        if (at > 0 && at < line.length)
+            return line[at .. $];
+    }
+    return null;
+}
+
+/// true if the tests ran although the program was started with NO_START_OPTION, in a `log` with a `builtTestProgram`: it has
+/// switched off the options of the D runtime (`rt_cmdline_enabled`). Also if they were ended by the IDE: DUB hasn't printed
+/// the program's exit code then
+bool testsRan(string log, int exitCode) {
+    import std.algorithm : canFind;
+    return exitCode == 0 || !log.canFind("Program exited with code ") || parseTestResults(log).passedModules >= 0;
+}
+
+/// true for the parameters of DUB that switch off its line with the test program
+bool hidesTestProgram(string dubParameter) {
+    import std.algorithm : among;
+    import std.string : startsWith, stripLeft, toLower;
+    return dubParameter.startsWith("-") && dubParameter.stripLeft("-").toLower.among("q", "quiet", "verror", "vquiet") != 0;
+}
+
+/// true if DUB itself has read the option after "--" and ended, as old versions for Windows do (seen with 1.29)
+bool dubTookOption(string log) {
+    import std.algorithm : canFind;
+    return !builtTestProgram(log) && log.canFind("DRT invalid cycle handling option");
+}
+
+unittest {
+    enum string LOG = "Running (in /x): /usr/bin/dub test -- " ~ NO_START_OPTION ~ "\n    Starting Performing \"unittest\" build\n     Linking a-test\r\n";
+    assert(builtTestProgram(LOG ~ "     Running my out/a-test " ~ NO_START_OPTION ~ "\r\nError Program exited with code -4\n") == "my out/a-test");
+    assert(!builtTestProgram(LOG) && !builtTestProgram(null) && !builtTestProgram("Running " ~ NO_START_OPTION));
+    // output of a build command before it, without a line end; "Running" in the path; DUB before 1.31
+    assert(builtTestProgram("generating...     Running ../a-test " ~ NO_START_OPTION) == "../a-test");
+    assert(builtTestProgram("Running it     Running my Running out/a " ~ NO_START_OPTION) == "my Running out/a");
+    assert(builtTestProgram("Running my Running out/a " ~ NO_START_OPTION) == "my Running out/a");
+    assert(builtTestProgram("generating...Running ./a " ~ NO_START_OPTION) == "./a");
+
+    enum string STARTED = LOG ~ "     Running a-test " ~ NO_START_OPTION ~ "\n";
+    assert(testsRan(STARTED ~ "1 modules passed unittests\n", 0));
+    assert(testsRan(STARTED ~ "1/2 modules FAILED unittests\nError Program exited with code 1\n", 2));
+    assert(testsRan(STARTED ~ "waiting...\n", -9));
+    assert(!testsRan(STARTED ~ "Error Program exited with code -4\n", 2));
+
+    assert(hidesTestProgram("-q") && hidesTestProgram("--quiet") && hidesTestProgram("--vquiet") && hidesTestProgram("--verror"));
+    assert(!hidesTestProgram("-v") && !hidesTestProgram("quiet") && !hidesTestProgram("--force") && !hidesTestProgram(""));
+
+    assert(dubTookOption("\nobject.Error#(0): DRT invalid cycle handling option: none\n") && !dubTookOption(LOG));
+}
+
 struct TestResults {
     /// the tests were built and started
     bool started;
