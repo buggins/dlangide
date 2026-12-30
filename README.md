@@ -297,6 +297,7 @@ Other programs have a configuration file, often in this form:
 | `add_import` | finds the module that offers a name and adds its import to a file, at the right place; has to be allowed first |
 | `sort_imports` | sorts the imports of a file, each group by itself; has to be allowed first |
 | `rename_symbol` | renames a symbol and its uses in the files of the workspace's projects, all or none; first it only shows the places. Has to be allowed first |
+| `rename_module` | renames or moves a module or package with its file or folder, and the imports in the workspace's projects, all or nothing; first it only shows the places. Has to be allowed first |
 | `file_outline` | the declarations and unit tests of a file, with types, attributes and, if asked for, the first line of each comment |
 
 What an agent can do is set in the preferences, "AI agents (MCP)": only read, or also build, run tests and select build options (the
@@ -307,7 +308,7 @@ allowed aren't offered to the agent.
 An icon in the status line shows that an agent can use the IDE. It is green while the agent does something; its tooltip has the
 agent's name.
 
-Only `add_import`, `sort_imports` and `rename_symbol` edit source files: those in the folders of the workspace's projects, not libraries, and no file with
+Only `add_import`, `sort_imports`, `rename_symbol` and `rename_module` edit source files: those in the folders of the workspace's projects, not libraries, and no file with
 unsaved changes in the IDE. In an open editor, Undo brings the old text back. `build`, `check` and `run_tests` save all files that are open in the IDE first, unless one was changed on disk too, and
 run the commands in the project's `dub.json` (`check`: only the `preGenerateCommands`). `set_build_options` changes the selection in the menu and the toolbar.
 `set_dependency` changes `dub.selections.json`, and DUB then downloads what is missing; if that fails, the file is put back.

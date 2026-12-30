@@ -63,6 +63,21 @@ void moduleNames(string oldPath, string newPath, string declared, const(string)[
     newModule = (parts[0 .. $ - 1] ~ base).join(".");
 }
 
+/// true if the lines of a file don't all end in the same way
+bool hasMixedLineEnds(const(ubyte)[] content) {
+    size_t cr, lf, crlf;
+    foreach (i, c; content) {
+        if (c == '\r')
+            cr++;
+        if (c != '\n')
+            continue;
+        lf++;
+        if (i && content[i - 1] == '\r')
+            crlf++;
+    }
+    return cr && lf && (crlf != cr || crlf != lf);
+}
+
 /// true if the project file (`dub.json`, `dub.sdl`) text mentions the file at `relativePath` (from the project's
 /// folder), with either separator
 bool mentionsFile(string projectFileText, string relativePath) {
@@ -94,8 +109,13 @@ class FileRename {
     /// breakpoints and bookmarks)
     void delegate(string oldPath, string newPath, DSourceEdit editor) fileRenamed;
 
+    /// for an AI agent (#854): gets the errors instead of a message box; null: the user is asked and told
+    void delegate(dstring message) onError;
+    /// ditto: called instead of the question, with what may be missed. `renameAtOnce` renames
+    void delegate(dstring[] notes) onQuestion;
+
     /// a file to change: its text as scanned (as read, with a byte order mark; an editor's text) and the edits
-    protected static struct FileChange {
+    static struct FileChange {
         string fileName;
         DSourceEdit editor;
         string text;
@@ -141,6 +161,10 @@ class FileRename {
     protected const(Action) okAction() { return moving ? ACTION_MOVE_OK : ACTION_RENAME_FILE_OK; }
 
     protected void showError(dstring message) {
+        if (onError) {
+            onError(message);
+            return;
+        }
         _window.showMessageBox(UIString.fromId(titleId()), UIString.fromRaw(message));
     }
 
@@ -249,9 +273,9 @@ class FileRename {
                 return;
             }
             _hasOwn = false; // its declaration stays
-            dstring note = otherFilesNote(_oldModule, findOther);
+            dstring[] note = otherFilesNote(_oldModule, findOther);
             if (note.length)
-                ask(trMsg("RENAME_FILE_PLAIN_QUESTION", "name", oldBase(), "newName", newBase()) ~ note);
+                ask(trMsg("RENAME_FILE_PLAIN_QUESTION", "name", oldBase(), "newName", newBase()), note);
             else
                 renameFiles();
             return;
@@ -267,22 +291,23 @@ class FileRename {
             : trMsg("RENAME_FILE_QUESTION", "name", oldBase(), "newName", newBase(), "module", _oldModule,
                 "newModule", _newModule, "count", edits, "files", _changes.length);
         import std.algorithm : canFind;
+        dstring[] notes;
         if (!_oldModule.canFind('.') && _changes.length) // only where other files import it
-            message ~= "\n\n"d ~ trMsg("RENAME_FILE_NO_PACKAGE", "module", _oldModule);
+            notes ~= trMsg("RENAME_FILE_NO_PACKAGE", "module", _oldModule);
         if (notChanged)
-            message ~= "\n\n"d ~ trMsg("RENAME_FILE_NOT_CHANGED", "module", _oldModule, "count", notChanged);
+            notes ~= trMsg("RENAME_FILE_NOT_CHANGED", "module", _oldModule, "count", notChanged);
         if (skipped)
-            message ~= "\n\n"d ~ trMsg("RENAME_FILE_SKIPPED", "count", skipped, "file", skippedFile);
-        message ~= otherFilesNote(_oldModule, findOther);
+            notes ~= trMsg("RENAME_FILE_SKIPPED", "count", skipped, "file", skippedFile);
+        notes ~= otherFilesNote(_oldModule, findOther);
         if (projectFileMentions(projectFile))
-            message ~= "\n\n"d ~ trMsg("RENAME_FILE_PROJECT_FILE", "file", toUTF32(projectFile.baseName),
+            notes ~= trMsg("RENAME_FILE_PROJECT_FILE", "file", toUTF32(projectFile.baseName),
                     "name", oldBase());
-        ask(message);
+        ask(message, notes);
     }
 
     /// for the question: how many of `otherFiles` import the module or package `name`, going by the edits `find` finds
     /// for a source; empty if none do
-    protected dstring otherFilesNote(string name, scope ModuleEdits delegate(string source) find) {
+    protected dstring[] otherFilesNote(string name, scope ModuleEdits delegate(string source) find) {
         size_t count;
         string first;
         foreach (f; otherFiles) {
@@ -299,8 +324,7 @@ class FileRename {
             if (!count++)
                 first = f.baseName;
         }
-        return count ? "\n\n"d ~ trMsg("RENAME_FILE_OTHER_PROJECTS", "module", name, "count", count, "file", first)
-            : null;
+        return count ? [trMsg("RENAME_FILE_OTHER_PROJECTS", "module", name, "count", count, "file", first)] : null;
     }
 
     /// for a move: true, with the error shown, if the module of the workspace file `f` (text `source`, empty if it
@@ -314,8 +338,14 @@ class FileRename {
         return true;
     }
 
-    /// the question `message`, with the Rename (Move) and Cancel buttons
-    protected void ask(dstring message) {
+    /// the question `message` with `notes` about what isn't changed, with the Rename (Move) and Cancel buttons
+    protected void ask(dstring message, dstring[] notes) {
+        if (onQuestion) {
+            onQuestion(notes);
+            return;
+        }
+        foreach (note; notes)
+            message ~= "\n\n"d ~ note;
         _window.showMessageBox(UIString.fromId(titleId()), UIString.fromRaw(message),
                 [okAction(), ACTION_CANCEL], 0, delegate(const Action result) {
                     if (result.id == okAction().id)
@@ -454,6 +484,111 @@ class FileRename {
         }
     }
 
+    /// the files to change, by their old names
+    FileChange[] changes() { return (_hasOwn ? [_own] : null) ~ _changes; }
+
+    /// calls `fileRenamed` after the rename of `renameAtOnce`
+    protected void followRenamed(DSourceEdit[] editors) {
+        fileRenamed(_oldPath, _newPath, editors.length ? editors[0] : null);
+    }
+
+    /**
+        For an AI agent (#854), after `onQuestion`: changes and renames all or nothing. The files must have been scanned as they are on
+        disk, without editors. `editors`: of the renamed file, or of the files in the renamed folder, without unsaved changes.
+        `changeFiles` changes the text of all files or of none, and returns the error or null. Returns the error, or null.
+    */
+    string renameAtOnce(DSourceEdit[] editors,
+            scope string delegate(string[] files, scope string delegate(string file, string text, out string error)) changeFiles) {
+        import dlangui.core.filewatch : FileChangeKind;
+        import std.file : exists, read, rename;
+        import dlangide.ui.renamefolder : movedPath;
+        if (exists(_newPath))
+            return "Not changed: this exists already: " ~ _newPath;
+        // their text is saved under the new name: it must be the file's, with all its characters
+        foreach (ed; editors) {
+            if (ed.content.checkExternalChange() != FileChangeKind.unchanged) {
+                if (!exists(ed.filename) || !ed.content.reload())
+                    return "Not changed: this file is open in DlangIDE, but it was deleted or can't be read. The user has to close it first: "
+                        ~ ed.filename;
+                ed.checkExternalChange(); // removes a message about the change
+            }
+            if (ed.content.invalidCharCount)
+                return "Not changed: this file is open in DlangIDE, and it isn't valid UTF-8. The user has to close it first: " ~ ed.filename;
+            try {
+                if (hasMixedLineEnds(cast(const(ubyte)[])read(ed.filename))) // saving makes them all the same
+                    return "Not changed: this file is open in DlangIDE, and it has mixed line endings. The user has to close it first: "
+                        ~ ed.filename;
+            } catch (Exception e) {
+                return "Not changed: this file can't be read: " ~ ed.filename ~ ": " ~ e.msg;
+            }
+        }
+        FileChange[string] byName;
+        string[] names;
+        foreach (c; changes) {
+            byName[c.fileName] = c;
+            names ~= c.fileName;
+        }
+        string error = changeFiles(names, (string file, string text, out string error) {
+            string res;
+            if (withoutByteOrderMark(byName[file].text) != text || !applyTextEdits(text, byName[file].edits, res))
+                error = "it was changed just now. Try again";
+            return res;
+        });
+        if (error)
+            return error;
+        string failed;
+        bool renamed;
+        foreach (ed; editors)
+            if (ed.content.checkExternalChange() != FileChangeKind.unchanged) // it couldn't be loaded again after the change
+                failed = "DlangIDE can't read this open file: " ~ ed.filename;
+        dstring folderError;
+        auto oldOnError = onError;
+        onError = (dstring message) { folderError = message; };
+        immutable bool hasFolder = !failed && createFolders(_newPath.dirName);
+        onError = oldOnError;
+        if (!hasFolder) {
+            if (!failed)
+                failed = toUTF8(folderError);
+        } else {
+            try {
+                rename(_oldPath, _newPath);
+                renamed = true;
+            } catch (Exception e) {
+                failed = e.msg;
+                removeCreatedFolders();
+            }
+        }
+        DSourceEdit[] moved;
+        if (!failed)
+            foreach (ed; editors) {
+                if (!ed.saveQuietlyAs(movedPath(normalizedFileName(ed.filename), _oldPath, _newPath))) { // an editor has no other way to take a name
+                    failed = "DlangIDE can't save this open file under its new name: " ~ ed.filename;
+                    break;
+                }
+                moved ~= ed;
+            }
+        if (failed) {
+            string kept; // what couldn't be changed back
+            if (renamed) {
+                try {
+                    rename(_newPath, _oldPath);
+                    removeCreatedFolders();
+                } catch (Exception e) {
+                    followRenamed(moved);
+                    return "Renamed, but not all open editors follow: " ~ failed ~ ". It couldn't be changed back: " ~ e.msg;
+                }
+                foreach (ed; moved)
+                    if (!ed.saveQuietlyAs(movedPath(normalizedFileName(ed.filename), _newPath, _oldPath)))
+                        kept = ed.filename;
+            }
+            if (string error2 = changeFiles(names, (string file, string text, out string error) => withoutByteOrderMark(byName[file].text)))
+                kept = error2;
+            return (kept ? "Not renamed, but not everything could be changed back (" ~ kept ~ "): " : "Not changed: ") ~ failed;
+        }
+        followRenamed(moved);
+        return null;
+    }
+
     /// renames the file itself, with its own declaration changed; returns false (reported) with nothing changed
     protected bool renameOwnFile(DSourceEdit ownEditor) {
         import std.file : remove, rename;
@@ -562,4 +697,8 @@ unittest {
     assert(mentionsFile(`mainSourceFile "source\app.d"`, "source/app.d"));
     assert(!mentionsFile(`{"mainSourceFile": "source/app2.d"}`, "source/app.d"));
     assert(!mentionsFile(`{"name": "x"}`, "source/app.d"));
+    foreach (text; ["", "a", "a\nb\n", "a\r\nb\r\n", "a\rb\r"])
+        assert(!hasMixedLineEnds(cast(const(ubyte)[])text), text);
+    foreach (text; ["a\r\nb\n", "a\nb\r", "a\r\nb\rc\n\n", "\n\r"])
+        assert(hasMixedLineEnds(cast(const(ubyte)[])text), text);
 }

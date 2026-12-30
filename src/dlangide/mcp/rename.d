@@ -1,4 +1,5 @@
-/// The tool `rename_symbol` of the MCP server (#854): as Rename Symbol in the IDE (#759), without its questions
+/// The tools `rename_symbol` and `rename_module` of the MCP server (#854): as Rename Symbol (#759) and Move (#328) in the IDE, without
+/// their questions
 module dlangide.mcp.rename;
 
 import dlangide.mcp.folders : McpSources;
@@ -52,6 +53,53 @@ private enum string SCHEMA = `{
     "required": ["renamed", "count", "files", "places", "problems", "unresolved"]
 }`;
 
+private enum string MODULE_INPUT_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "path": {"type": "string", "description": "The file of a module, or the folder of a package"},
+        "newName": {"type": "string", "description": "The whole new name of the module or package: app.ui.shapes"},
+        "apply": {"type": "boolean", "description": "True: rename. Without it, nothing is changed: the result says what would be"},
+        "ignoreProblems": {"type": "boolean", "description": "True: rename although the result has problems"}
+    },
+    "required": ["path", "newName"],
+    "additionalProperties": false
+}`;
+
+private enum string MODULE_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "renamed": {"type": "boolean", "description": "False: nothing was changed, since apply is missing or there are problems"},
+        "oldName": {"type": "string"},
+        "newPath": {"type": "string", "description": "The file or folder after the rename"},
+        "count": {"type": "integer", "description": "The places with the name: module declarations, imports, names with the module in front"},
+        "files": {"type": "array", "items": {"type": "string"}, "description": "The files with these places, by their old names"},
+        "places": {"type": "array", "description": "At most 200", "items": ` ~ PLACES ~ `},
+        "problems": {"type": "array", "items": {"type": "string"}, "description": "What isn't changed; empty if there is nothing"}
+    },
+    "required": ["renamed", "oldName", "newPath", "count", "files", "places", "problems"]
+}`;
+
+/// a place with the old name of a module, 0-based
+struct ModulePlace {
+    string file;
+    int line;
+    int column;
+    string text;
+}
+
+/// a checked rename of a module or package
+struct ModuleRename {
+    /// why it isn't possible; null if it is
+    string error;
+    string oldName;
+    string oldPath;
+    string newPath;
+    ModulePlace[] places;
+    string[] problems;
+    /// renames now, all or nothing; returns the error or null
+    string delegate() apply;
+}
+
 /// used in the UI thread
 final class McpRenameTool {
     private McpHost _host;
@@ -64,14 +112,36 @@ final class McpRenameTool {
         _symbols = symbols;
     }
 
-    @property McpTool tool() {
-        McpTool res = {name: "rename_symbol", title: "Rename a symbol",
+    @property McpTool[] tools() {
+        McpTool symbol = {name: "rename_symbol", title: "Rename a symbol",
             description: "Renames a symbol and all its uses in the D files of the workspace's projects, by meaning, not only by name. Call it"
                 ~ " first without apply to see the places. Changes all files or none. Not renamed: comments and strings, and methods that"
                 ~ " override the symbol or that it overrides: the problems name them, rename them, too, with ignoreProblems. For names of variables, functions, types"
-                ~ " and their members, not of modules. Use check afterwards.",
+                ~ " and their members, not of modules: rename_module. Use check afterwards.",
             inputSchema: INPUT_SCHEMA, outputSchema: SCHEMA, access: McpAccess.edit, run: &run};
-        return res;
+        McpTool module_ = {name: "rename_module", title: "Rename or move a module or package",
+            description: "Gives a module or a package another name: moves its file or folder to the name's place in the same source folder, and"
+                ~ " changes the module declarations, imports and names with the module in front, in the D files of the workspace's projects"
+                ~ " that can use it. Call it first without apply to see the places. Changes all or nothing. Not changed: strings, comments"
+                ~ " and dub.json. Use check afterwards.",
+            inputSchema: MODULE_INPUT_SCHEMA, outputSchema: MODULE_SCHEMA, access: McpAccess.edit, run: &runModule};
+        return [symbol, module_];
+    }
+
+    private void runModule(McpCall call) {
+        string path = stringArgument(call, "path");
+        string newName = path ? stringArgument(call, "newName") : null;
+        bool apply, ignoreProblems;
+        if (!newName || !flagArgument(call, "apply", apply) || !flagArgument(call, "ignoreProblems", ignoreProblems))
+            return;
+        ModuleRename found = _host.mcpRenameModule(path, newName);
+        immutable bool rename = !found.error && apply && (ignoreProblems || !found.problems.length);
+        if (rename)
+            found.error = found.apply();
+        if (found.error)
+            call.fail(found.error);
+        else
+            call.succeed(moduleJson(rename, found));
     }
 
     private void run(McpCall call) {
@@ -261,6 +331,22 @@ private string[] problemsOf(size_t unresolved, size_t outside, const string[] sk
     return res;
 }
 
+private JSONValue moduleJson(bool renamed, const ModuleRename rename) {
+    import std.algorithm : canFind, map;
+    import std.array : array;
+    JSONValue[] places;
+    string[] files;
+    foreach (ref p; rename.places) {
+        if (!files.canFind(p.file))
+            files ~= p.file;
+        if (places.length < 200)
+            places ~= placeJson(p.file, p.line, p.column, p.text);
+    }
+    return JSONValue(["renamed": JSONValue(renamed), "oldName": JSONValue(rename.oldName), "newPath": JSONValue(validText(rename.newPath)),
+        "count": JSONValue(rename.places.length), "files": JSONValue(files.map!(f => validText(f)).array), "places": JSONValue(places),
+        "problems": JSONValue(rename.problems.map!(p => validText(p)).array)]);
+}
+
 /// the other methods of an override, and clashes in base classes or derived ones
 private string[] relatedProblems(const RelatedMembers related, string name, string newName) {
     import dlangide.tools.d.symbolindex : IndexedSymbol;
@@ -303,7 +389,7 @@ private JSONValue resultJson(bool renamed, const RenameFile[] files, const Symbo
 }
 
 unittest {
-    foreach (schema; [INPUT_SCHEMA, SCHEMA])
+    foreach (schema; [INPUT_SCHEMA, SCHEMA, MODULE_INPUT_SCHEMA, MODULE_SCHEMA])
         assert(parseJSON(schema)["type"].str == "object");
     assert(!problemsOf(0, 0, null, null, null, "x").length);
     string[] problems = problemsOf(2, 1, ["a.d"], ["/lib"], ["b.d", "c.d"], "x");

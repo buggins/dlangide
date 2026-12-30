@@ -234,7 +234,7 @@ class FolderRename : FileRename {
         // a move goes by the source folder its name was offered for (the innermost of the workspace's)
         _oldPackage = folderPackageName(_oldPath, moving ? [_moveSourcePath] : sourcePaths);
         if (!_oldPackage.length || !isModuleName(_oldPackage)) { // no package: the folder alone
-            askOrRename(plainQuestion(), mentioned);
+            askOrRename(plainQuestion(), null, mentioned);
             return;
         }
         _newPackage = moving ? _movedName : renamedPackageName(_oldPackage, _newPath.baseName);
@@ -293,8 +293,14 @@ class FolderRename : FileRename {
             if (found.edits.length)
                 _changes ~= FileChange(fileName, ed, text, found.edits);
         }
-        dstring note = otherFilesNote(_oldPackage, (string source) => packageRenameEdits(source, _oldPackage, target,
+        dstring[] note = otherFilesNote(_oldPackage, (string source) => packageRenameEdits(source, _oldPackage, target,
                 false, true));
+        dstring[] missed;
+        if (notChanged)
+            missed ~= trMsg("RENAME_FILE_NOT_CHANGED", "module", _oldPackage, "count", notChanged);
+        if (skipped)
+            missed ~= trMsg("RENAME_FILE_SKIPPED", "count", skipped, "file", skippedFile);
+        note = missed ~ note;
         if (!_newPackage.length) {
             // no identifier: the package's name can't follow
             if (_changes.length) {
@@ -302,11 +308,11 @@ class FolderRename : FileRename {
                         "files", _changes.length));
                 return;
             }
-            askOrRename(plainQuestion() ~ note, mentioned || note.length);
+            askOrRename(plainQuestion(), note, mentioned || note.length);
             return;
         }
         if (!_changes.length) { // no module of the package is declared or imported anywhere
-            askOrRename(plainQuestion() ~ note, mentioned || note.length);
+            askOrRename(plainQuestion(), note, mentioned || note.length);
             return;
         }
         size_t edits;
@@ -319,16 +325,13 @@ class FolderRename : FileRename {
             : trMsg("RENAME_FOLDER_QUESTION", "name", oldBase(), "newName", newBase(), "package", _oldPackage,
                 "newPackage", _newPackage, "count", edits, "files", _changes.length);
         import std.algorithm : canFind;
+        dstring[] notes;
         if (!_oldPackage.canFind('.'))
-            message ~= "\n\n"d ~ trMsg("RENAME_FOLDER_NO_PACKAGE", "package", _oldPackage);
-        if (notChanged)
-            message ~= "\n\n"d ~ trMsg("RENAME_FILE_NOT_CHANGED", "module", _oldPackage, "count", notChanged);
-        if (skipped)
-            message ~= "\n\n"d ~ trMsg("RENAME_FILE_SKIPPED", "count", skipped, "file", skippedFile);
-        message ~= note;
+            notes ~= trMsg("RENAME_FOLDER_NO_PACKAGE", "package", _oldPackage);
+        notes ~= note;
         if (mentioned)
-            message ~= "\n\n"d ~ trMsg("RENAME_FILE_PROJECT_FILE", "file", _mentionedIn, "name", oldBase());
-        ask(message);
+            notes ~= trMsg("RENAME_FILE_PROJECT_FILE", "file", _mentionedIn, "name", oldBase());
+        ask(message, notes);
     }
 
     /// true if the module `name` is the package `pkg` or one of its modules
@@ -339,15 +342,19 @@ class FolderRename : FileRename {
 
     /// a plain rename: at once, or with `needsQuestion` after the question `message` (with the project files that name
     /// the folder)
-    protected void askOrRename(dstring message, bool needsQuestion) {
-        if (!needsQuestion) {
+    protected void askOrRename(dstring message, dstring[] notes, bool needsQuestion) {
+        if (!needsQuestion && !onQuestion) {
             renameFiles();
             return;
         }
         // e.g. "stringImportPaths": ["views"]
         if (_mentionedIn.length)
-            message ~= "\n\n"d ~ trMsg("RENAME_FILE_PROJECT_FILE", "file", _mentionedIn, "name", oldBase());
-        ask(message);
+            notes ~= trMsg("RENAME_FILE_PROJECT_FILE", "file", _mentionedIn, "name", oldBase());
+        ask(message, notes);
+    }
+
+    override protected void followRenamed(DSourceEdit[] editors) {
+        folderRenamed(_oldPath, _newPath, editors);
     }
 
     /// checks every file and editor, renames the folder, saves its files' editors under their new names, then

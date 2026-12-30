@@ -430,6 +430,11 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         return !changedOnDisk() && _content.save();
     }
 
+    /// saves to the file `fn`, which the editor has from then on, without showing an error; false if it fails
+    bool saveQuietlyAs(string fn) {
+        return super.save(fn);
+    }
+
     /// runs when the save question is answered and nothing is left to save (see saveChecked)
     protected void delegate() _afterSaveQuestion;
 
