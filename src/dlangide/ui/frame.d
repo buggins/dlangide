@@ -39,6 +39,8 @@ import dlangide.ui.settings;
 import dlangide.ui.shortcutmodel : checkShortcut, createShortcutModel, ShortcutCheck, ShortcutModel;
 import dlangide.ui.stepstatus : ShortcutStepStatus;
 import dlangide.ui.debuggerui;
+import dlangide.ui.debugprogram;
+import ddebug.common.programenv : EnvironmentVariable;
 
 import dlangide.workspace.dependencylist : DependenciesChange, DependencyList, isTrackedByGit, PackageUse, unusedSelections;
 import dlangide.workspace.selections : SelectionsUpdate;
@@ -326,6 +328,14 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     */
     private bool tryStartRestart() {
         import std.file : exists, isFile;
+        if (_restartProgram.file) {
+            auto program = _restartProgram;
+            _restartProgram = DebuggedProgram.init;
+            // nothing is built: the file needn't be free
+            if (!isExecutionActive && !_currentBackgroundOperation)
+                debugProgram(program);
+            return false;
+        }
         Project project = _restartProject;
         if (!project)
             return false;
@@ -398,6 +408,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     private void cancelRestart() {
         _restartAfter = null;
         _restartProject = null;
+        _restartProgram = DebuggedProgram.init;
         if (_restartTimer) {
             cancelTimer(_restartTimer);
             _restartTimer = 0;
@@ -409,9 +420,13 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     private Project _debugProject;
     /// its test program if it debugs the unit tests (#200)
     private Project.TestProgram _debugTests;
+    /// the program of the current session if no project builds it (#891), else without a file
+    private DebuggedProgram _debugProgram;
     /// Restart (#728): the stopped session whose end starts the new one, null if none; the project to debug again
     private ProgramExecution _restartAfter;
     private Project _restartProject;
+    /// ditto; a program that no project builds (#891)
+    private DebuggedProgram _restartProgram;
     /// Restart (#728): the timer of the checks for the executable, 0 if none; the checks done
     private ulong _restartTimer;
     private int _restartWaits;
@@ -428,9 +443,11 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             return;
         ProgramExecution stopped = _execution;
         Project project = _debugProject;
+        auto program = _debugProgram;
         stopExecution();
         _restartAfter = stopped;
         _restartProject = project;
+        _restartProgram = program;
     }
 
     /// `tests`: the unit tests, debugged instead of the project's program if there is a file
@@ -446,23 +463,92 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             window.showMessageBox(UIString.fromId("ERROR_CANNOT_DEBUG_PROJECT"c), UIString.fromId("ERROR_CANNOT_FIND_EXEC"c));
             return;
         }
+        if (startDebugger(executableFileName, programOptions(project, tests), "ERROR_CANNOT_DEBUG_PROJECT")) {
+            _debugProject = project;
+            _debugTests = tests;
+        }
+    }
+
+    /// Debug > Debug another program: asks for a program that no project builds (#891)
+    void askForProgramToDebug() {
+        auto dlg = new DebugProgramDialog(window, _settings.debuggedPrograms);
+        dlg.start = &debugProgram;
+        dlg.show();
+    }
+
+    /// debugs a program that no project builds, as `checkedProgram` returns it (#891). It works without a workspace, too
+    protected void debugProgram(DebuggedProgram program) {
+        stopExecution();
+        ProgramOptions options;
+        options.args = splitCommandLine(program.args);
+        options.dir = program.dir;
+        if (startDebugger(program.file, options, "ERROR_CANNOT_DEBUG_PROGRAM")) {
+            _debugProgram = program;
+            _settings.rememberDebuggedProgram(program);
+        }
+    }
+
+    /// how a program is started
+    private static struct ProgramOptions {
+        string[] args;
+        /// the working directory
+        string dir;
+        bool externalConsole;
+        EnvironmentVariable[] variables;
+        bool inheritEnvironment = true;
+    }
+
+    /// `tests`: a test program: started as by DUB, without the arguments and the working directory of the project's program
+    private static ProgramOptions programOptions(Project project, Project.TestProgram tests = Project.TestProgram.init) {
+        ProgramOptions res;
+        res.args = tests.file ? null : splitCommandLine(project.runArgs);
+        res.dir = tests.file ? tests.dir : project.workingDirectory;
+        res.externalConsole = project.runInExternalConsole;
+        res.variables = project.settings.environmentVariables;
+        res.inheritEnvironment = project.settings.inheritEnvironment;
+        return res;
+    }
+
+    /// starts the debug session; false if there is no debugger: a message box with the title `errorTitle` (an id) says so
+    private bool startDebugger(string executableFileName, ProgramOptions options, string errorTitle) {
         string debuggerExecutable = _settings.debuggerExecutable;
         if (debuggerExecutable.empty) {
-            window.showMessageBox(UIString.fromId("ERROR_CANNOT_DEBUG_PROJECT"c), UIString.fromId("ERROR_NO_DEBUGGER"c));
-            return;
+            window.showMessageBox(UIString.fromId(errorTitle), UIString.fromId("ERROR_NO_DEBUGGER"c));
+            return false;
         }
 
         GDBInterface program = new GDBInterface();
         DebuggerProxy debuggerProxy = new DebuggerProxy(program, &executeInUiThread);
         debuggerProxy.setDebuggerExecutable(debuggerExecutable);
-        setExecutableParameters(debuggerProxy, project, executableFileName, tests);
+        setExecutableParameters(debuggerProxy, options, executableFileName);
         _execution = debuggerProxy;
-        _debugProject = project;
-        _debugTests = tests;
+        _debugProject = null; // set by the callers
+        _debugTests = Project.TestProgram.init;
+        _debugProgram = DebuggedProgram.init;
         _debugHandler = new DebuggerUIHandler(this, debuggerProxy);
-        _debugHandler.onBreakpointListUpdated(currentWorkspace.getBreakpoints());
-        _debugHandler.setWatchExpressions(currentWorkspace.watchExpressions);
+        _debugHandler.onBreakpointListUpdated(debugMarks.getBreakpoints());
+        _debugHandler.setWatchExpressions(debugMarks.watchExpressions);
         _debugHandler.run();
+        return true;
+    }
+
+    /// keeps the breakpoints and watch expressions while no workspace is open, until the IDE ends (#891)
+    private Workspace _marksWithoutWorkspace;
+
+    /// the workspace the breakpoints and watch expressions are kept in: the open one, else one without a file
+    private Workspace debugMarks() {
+        if (currentWorkspace)
+            return currentWorkspace;
+        if (!_marksWithoutWorkspace)
+            _marksWithoutWorkspace = new Workspace(null);
+        return _marksWithoutWorkspace;
+    }
+
+    /// the workspace's source file of a place in the debugger, null if there is none
+    ProjectSourceFile findSourceFile(string projectFilePath, string fullFilePath) {
+        if (_debugProgram.file)
+            projectFilePath = null; // source/app.d of another program isn't the one of the workspace's project (#891)
+        return currentWorkspace ? currentWorkspace.findSourceFile(projectFilePath, fullFilePath) : null;
     }
 
     protected void buildAndRunProject(Project project) {
@@ -497,31 +583,27 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             return;
         }
         auto program = new ProgramExecutionNoDebug;
-        setExecutableParameters(program, project, executableFileName);
+        setExecutableParameters(program, programOptions(project), executableFileName);
         program.setProgramExecutionStatusListener(this);
         _execution = program;
         _statusLine.setStatusText(trMsg("MSG_STATUS_RUNNING")); // (#668)
         program.run();
     }
 
-    /// `tests`: a test program: started as by DUB, without the arguments and the working directory of the project's program
-    bool setExecutableParameters(ProgramExecution program, Project project, string executableFileName,
-            Project.TestProgram tests = Project.TestProgram.init) {
-        string[] args = tests.file ? null : splitCommandLine(project.runArgs);
+    private void setExecutableParameters(ProgramExecution program, ProgramOptions options, string executableFileName) {
         string externalConsoleExecutable = null;
-        string workingDirectory = tests.file ? tests.dir : project.workingDirectory;
         string tty = _logPanel.terminalDeviceName;
         _logPanel.resetTerminalMode();
         version(Windows) {
             // mago-mi runs the program in the terminal's pseudo console if it supports it (GDBInterface asks it,
             // #508), else in a console window; without an internal terminal (no pseudo console before Windows 10
             // 1809) the program gets a console window
-            if (program.isMagoDebugger && (project.runInExternalConsole || tty.empty))
+            if (program.isMagoDebugger && (options.externalConsole || tty.empty))
                 tty = "external-console";
-            else if (project.runInExternalConsole)
+            else if (options.externalConsole)
                 tty = null; // a console program started by the IDE gets its own console window
         } else {
-            if (project.runInExternalConsole) {
+            if (options.externalConsole) {
                 externalConsoleExecutable = toolPath(_settings.terminalExecutable);
                 if (externalConsoleExecutable)
                     tty = null; // it's used if there is one (#861)
@@ -537,11 +619,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _statusLine.setBackgroundOperationStatus("debug-start", status);
         import ddebug.common.programenv : gdbEnvironmentCommands, programEnvironment;
         import std.process : environment;
-        auto variables = project.settings.environmentVariables;
-        foreach (ref variable; variables)
+        foreach (ref variable; options.variables)
             if (!variable.valid)
                 _logPanel.logLine(trMsg("MSG_INVALID_ENVIRONMENT_VARIABLE", "name", variable.name));
-        auto programVariables = programEnvironment(variables, project.settings.inheritEnvironment, environment.toAA);
+        auto programVariables = programEnvironment(options.variables, options.inheritEnvironment, environment.toAA);
         import std.algorithm.searching : canFind;
         if (program.isDebugger && !program.isMagoDebugger && !_settings.debuggerExecutable.canFind("lldb-mi")) {
             string[] notExact;
@@ -549,7 +630,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             foreach (name; notExact)
                 _logPanel.logLine(trMsg("MSG_GDB_ENVIRONMENT", "name", name));
         }
-        program.setExecutableParams(executableFileName, args, workingDirectory, programVariables);
+        program.setExecutableParams(executableFileName, options.args, options.dir, programVariables);
         if (!tty.empty) {
             Log.d("Terminal window device name: ", tty);
             program.setTerminalTty(tty);
@@ -558,7 +639,6 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 _logPanel.activateTerminalTab(true);
         } else
             program.setTerminalExecutable(externalConsoleExecutable);
-        return true;
     }
 
     void runWithRdmd(string filename) {
@@ -766,10 +846,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 editor.modifiedStateChange = &onModifiedStateChange;
                 editor.messageAction = &onEditorMessageAction;
                 editor.deletedFileKeptOpen = &onDeletedFileKeptOpen;
+                // by the full path: also in files outside the workspace's projects (#690, #699), and without one (#891)
+                editor.breakpointListChanged = this; //onBreakpointListChanged
+                editor.setBreakpointList(debugMarks.getFileBreakpoints(filename, file));
                 if (currentWorkspace) {
-                    // by the full path: also in files outside the workspace's projects (#690, #699)
-                    editor.breakpointListChanged = this; //onBreakpointListChanged
-                    editor.setBreakpointList(currentWorkspace.getFileBreakpoints(filename, file));
                     editor.bookmarkListChanged = this; //onBookmarkListChanged
                     editor.setBookmarkList(currentWorkspace.getFileBookmarks(filename, file));
                 }
@@ -1890,8 +1970,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         switch (a.id) {
             case IDEActions.EditPreferences:
                 return true;
-            case IDEActions.WindowShowWorkspaceExplorer:
             case IDEActions.WindowShowBreakpoints:
+                a.state = ACTION_STATE_ENABLED; // there can be some without a workspace, too (#891)
+                return true;
+            case IDEActions.WindowShowWorkspaceExplorer:
             case IDEActions.WindowShowErrors:
                 a.state = currentWorkspace !is null ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
                 return true;
@@ -1994,6 +2076,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 else
                     a.state = ACTION_STATE_DISABLE;
                 return true;
+            case IDEActions.DebugProgram:
+                a.state = !isExecutionActive && buildActionsEnabled ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
+                return true;
             case IDEActions.DebugContinue:
             case IDEActions.DebugPause:
             case IDEActions.DebugStepInto:
@@ -2024,7 +2109,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 return true;
             case IDEActions.DebugAddWatch:
                 // the editor's expression at the caret (#650)
-                a.state = currentWorkspace && currentEditor && currentEditor.isDSourceFile
+                a.state = currentEditor && currentEditor.isDSourceFile
                     ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
                 return true;
             case IDEActions.QuickOutline:
@@ -2260,6 +2345,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     return true;
                 case IDEActions.DebugUnittests:
                     buildAndDebugProject(cast(Project)a.objectParam, true);
+                    return true;
+                case IDEActions.DebugProgram:
+                    askForProgramToDebug();
                     return true;
                 case IDEActions.DebugPause:
                 case IDEActions.DebugStepInto:
@@ -2613,18 +2701,16 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /// sets the debugger's watch expressions (#650): kept in the workspace, evaluated while debugging
     void setWatchExpressions(string[] expressions, bool showWatches = false) {
-        if (!currentWorkspace)
-            return;
-        currentWorkspace.watchExpressions = expressions;
+        debugMarks.watchExpressions = expressions;
         if (_debugHandler)
             _debugHandler.setWatchExpressions(expressions, showWatches);
     }
 
     /// adds a watch expression (#650), if it isn't watched yet
     void addWatchExpression(string expression) {
-        if (!currentWorkspace || !expression.length)
+        if (!expression.length)
             return;
-        string[] list = currentWorkspace.watchExpressions;
+        string[] list = debugMarks.watchExpressions;
         foreach (e; list)
             if (e == expression) {
                 setWatchExpressions(list, true); // shows the Watch tab
@@ -2634,11 +2720,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     void onBreakpointListChanged(ProjectSourceFile sourcefile, string filename, Breakpoint[] breakpoints) {
-        if (!currentWorkspace)
-            return;
-        currentWorkspace.setFileBreakpoints(filename, sourcefile, breakpoints);
+        debugMarks.setFileBreakpoints(filename, sourcefile, breakpoints);
         if (_debugHandler)
-            _debugHandler.onBreakpointListUpdated(currentWorkspace.getBreakpoints());
+            _debugHandler.onBreakpointListUpdated(debugMarks.getBreakpoints());
         updateBreakpointsPanel();
     }
 
@@ -2657,8 +2741,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             w.enableRequested = &enableBreakpoints;
             w.removeRequested = &removeBreakpoints;
             w.conditionRequested = &setBreakpointCondition;
-            w.projectLabelOf = (Breakpoint bp) => currentWorkspace ? currentWorkspace.breakpointProjectLabel(bp)
-                : BreakpointsWidget.projectLabel(bp);
+            w.projectLabelOf = (Breakpoint bp) => debugMarks.breakpointProjectLabel(bp);
             _logPanel.getTabs.addTab(w, UIString.fromId("BREAKPOINTS_TAB"c), null, true);
             updateBreakpointsPanel();
         }
@@ -2669,7 +2752,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     /// shows the workspace's breakpoints in the Breakpoints tab, if it is open
     protected void updateBreakpointsPanel() {
         if (BreakpointsWidget w = breakpointsWidget()) {
-            w.breakpoints = currentWorkspace ? currentWorkspace.getBreakpoints() : null;
+            w.breakpoints = debugMarks.getBreakpoints();
             w.states = _breakpointStates;
         }
     }
@@ -2687,47 +2770,39 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     protected void setBreakpointCondition(Breakpoint bp, string condition) {
-        if (!currentWorkspace)
-            return;
         bp.condition = condition;
-        currentWorkspace.breakpointsModified();
+        debugMarks.breakpointsModified();
         onBreakpointsChangedByPanel();
     }
 
     /// after the panel changed the workspace's breakpoints: the editors, the debugger and the panel follow (#78)
     protected void onBreakpointsChangedByPanel() {
         foreach (ed; allOpenedEditors()) {
-            ed.setBreakpointList(currentWorkspace.getFileBreakpoints(ed.filename, ed.projectSourceFile));
+            ed.setBreakpointList(debugMarks.getFileBreakpoints(ed.filename, ed.projectSourceFile));
             ed.invalidate();
         }
         if (_debugHandler)
-            _debugHandler.onBreakpointListUpdated(currentWorkspace.getBreakpoints());
+            _debugHandler.onBreakpointListUpdated(debugMarks.getBreakpoints());
         updateBreakpointsPanel();
     }
 
     protected void enableBreakpoints(Breakpoint[] bps, bool enabled) {
-        if (!currentWorkspace)
-            return;
         foreach (bp; bps)
             bp.enabled = enabled;
-        currentWorkspace.breakpointsModified();
+        debugMarks.breakpointsModified();
         onBreakpointsChangedByPanel();
     }
 
     protected void removeBreakpoints(Breakpoint[] bps) {
-        if (!currentWorkspace)
-            return;
-        currentWorkspace.removeBreakpoints(bps);
+        debugMarks.removeBreakpoints(bps);
         onBreakpointsChangedByPanel();
     }
 
     protected void goToBreakpoint(Breakpoint bp) {
-        if (!currentWorkspace)
-            return;
         // through its own project: another project can have a file with the same relative path
         // a DUB package's breakpoint never by a workspace project of the same name (#700)
         Project project = bp.projectName.length && !bp.dependencyVersion.length
-            ? currentWorkspace.findProjectByName(bp.projectName) : null;
+            ? debugMarks.findProjectByName(bp.projectName) : null;
         // else by its full path: a DUB package's file, one without a project (#690)
         string filename = project ? project.relativeToAbsolutePath(bp.projectFilePath) : bp.fullFilePath;
         if (!filename.length)
@@ -3728,6 +3803,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     void setWorkspace(Workspace ws) {
         Workspace old = currentWorkspace;
+        // its breakpoints and watch expressions are those of `old`, or those without a workspace (#891)
+        if (_debugHandler && old !is ws)
+            stopExecution();
         closeAllDocuments();
         // saved again: closing the editors put back the breakpoints and bookmarks of discarded changes (#708)
         if (old && old !is ws) {
@@ -5768,7 +5846,7 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out 
         ACTION_RUN_WITH_RDMD);
 
     MenuItem debugItem = new MenuItem(new Action(23, "MENU_DEBUG"));
-    debugItem.add(ACTION_DEBUG_START, ACTION_DEBUG_START_NO_DEBUG, ACTION_DEBUG_UNITTESTS,
+    debugItem.add(ACTION_DEBUG_START, ACTION_DEBUG_START_NO_DEBUG, ACTION_DEBUG_UNITTESTS, ACTION_DEBUG_PROGRAM,
         ACTION_DEBUG_CONTINUE, ACTION_DEBUG_STOP, ACTION_DEBUG_PAUSE,
         ACTION_DEBUG_RESTART,
         ACTION_DEBUG_STEP_INTO,

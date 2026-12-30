@@ -144,6 +144,8 @@ Debugger support
 
 Set the debugger executable in Edit / Preferences / D / Debugger.
 
+Debug / Debug another program starts a program that no project of the workspace builds, e.g. one built by a script, with its arguments and working directory. It needs no open workspace: open the source files in the editor to set breakpoints (without a workspace, they are kept until the IDE is closed). Build the program with debug information (`-g`).
+
 Programs started without the debugger run in the internal terminal (Output panel) on Linux and macOS.
 
 
