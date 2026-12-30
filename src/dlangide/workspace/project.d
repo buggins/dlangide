@@ -805,11 +805,13 @@ class Project : WorkspaceItem {
 
     /// `viewPaths`: the string import folders, shown after the source folders (#348)
     private ProjectFolder findItems(string[] srcPaths, string[] viewPaths) {
+        import dlangide.ui.renamefolder : isInFolder;
+        import std.algorithm : any;
         auto folder = new ProjectFolder(_filename.dirName);
         folder.project = this;
-        foreach(customPath; srcPaths) {
-            string path = relativeToAbsolutePath(customPath);
-            if (folder.loadDir(path))
+        foreach (path; srcPaths) {
+            // one in another source folder is shown there: the tree shows each file once
+            if (srcPaths.any!(p => p != path && isInFolder(path, p)) || folder.loadDir(path))
                 _sourcePaths ~= path;
         }
         _stringImportPaths = null;
@@ -894,37 +896,67 @@ class Project : WorkspaceItem {
         list ~= item;
     }
 
-    /// add item to string array ignoring duplicates
+    /// add item to string array ignoring duplicates, also those that differ only in case where the file system ignores it
     protected void addRelativePathIfExists(ref string[] list, string item) {
+        import dlangide.tools.d.dcdreferences : sameFile;
+        import std.algorithm : any;
         item = relativeToAbsolutePath(item);
-        if (item.exists && item.isDir)
-            addUnique(list, item);
+        if (item.exists && item.isDir && !list.any!(p => sameFile(p, item)))
+            list ~= item;
     }
 
-    /// find source paths for project
+    /// the source folders of the project: `sourcePaths` of `package_` (the content of dub.json) and its configurations, also those
+    /// for one platform (`sourcePaths-posix`, #883), and "src" and "source" if the package has no `sourcePaths` for all
+    /// platforms, as DUB does. Those for other systems come last: DCD takes a module from the first folder that has it
     protected string[] findSourcePaths(Setting package_) {
+        import std.algorithm : startsWith;
         string[] res;
-        res.assumeSafeAppend;
-        string[] srcPaths = package_.getStringArray("sourcePaths");
-        foreach(s; srcPaths)
-            addRelativePathIfExists(res, s);
-        Setting configs = package_.objectByPath("configurations");
-        if (configs) {
-            for (int i = 0; i < configs.length; i++) {
-                Setting s = configs[i];
-                if (s) {
-                    string[] paths = s.getStringArray("sourcePaths");
-                    foreach(path; paths)
-                        addRelativePathIfExists(res, path);
-                }
+        string[] others;
+        // returns true if there are some for all platforms
+        bool addPaths(Setting settings) {
+            bool forAll;
+            foreach (string key, Setting value; settings) {
+                if ((key != "sourcePaths" && !key.startsWith("sourcePaths-")) || !value.isArray)
+                    continue;
+                forAll |= key == "sourcePaths";
+                foreach (path; value.strArray)
+                    addRelativePathIfExists(isForOtherSystem(key) ? others : res, buildNormalizedPath(path));
             }
+            return forAll;
         }
-        if (!res.length) {
+        void addDefaults() {
             addRelativePathIfExists(res, "src");
             addRelativePathIfExists(res, "source");
         }
-
+        immutable bool forAll = addPaths(package_);
+        if (Setting configs = package_.objectByPath("configurations"))
+            foreach (i; 0 .. configs.length)
+                if (configs[i] && configs[i].isObject)
+                    addPaths(configs[i]);
+        // also if none of the folders exists: more useful than an empty tree
+        if (!forAll || !(res.length + others.length))
+            addDefaults();
+        foreach (path; others)
+            addRelativePathIfExists(res, path);
         return res;
+    }
+
+    /// `key` of a dub.json is only for another operating system than this one: "sourcePaths-windows-x86_64" on Linux
+    private static bool isForOtherSystem(string key) {
+        import std.algorithm : canFind, splitter;
+        version (Windows)
+            static immutable string[] own = ["windows"];
+        else version (OSX)
+            static immutable string[] own = ["posix", "osx", "darwin"];
+        else version (linux)
+            static immutable string[] own = ["posix", "linux"];
+        else
+            static immutable string[] own = ["posix", "freebsd", "netbsd", "openbsd", "dragonfly", "solaris"];
+        static immutable string[] systems = ["windows", "posix", "linux", "osx", "darwin", "freebsd", "netbsd", "openbsd", "dragonfly", "solaris"];
+        foreach (part; key.splitter('-'))
+            if (systems.canFind(part) && !own.canFind(part))
+                return true;
+        return false;
     }
 
     /// the string import folders of the project (#348: templates of vibe.d, resources of dlangui): `stringImportPaths` of
@@ -1832,6 +1864,55 @@ unittest {
     s2.save();
     auto s3 = openProjectSettings(fn, oldFn);
     assert(s3.buildSettings.getString("toolchain") == "dmd");
+}
+
+// source folders: for one platform (#883), of configurations, in each other
+unittest {
+    import std.algorithm : map;
+    import std.array : array, join;
+    import std.conv : to;
+    string root = buildNormalizedPath(tempDir, "dlangide-sources-test-" ~ to!string(thisProcessID));
+    scope(exit) if (root.exists) rmdirRecurse(root);
+    foreach (dir; ["source/sub", "posix", "windows", "one"]) {
+        mkdirRecurse(buildNormalizedPath(root, dir));
+        std.file.write(buildNormalizedPath(root, dir, "mod.d"), "");
+    }
+    string projectFile = buildNormalizedPath(root, "dub.json");
+    // the source folders for a dub.json, then those that the tree shows
+    string sources(string json) {
+        std.file.write(projectFile, json);
+        auto project = new Project(null, projectFile);
+        scope(exit) destroy(project);
+        assert(project.load());
+        bool delegate(string) isFragment;
+        assert(project.currentSourcePaths(isFragment) == project.sourcePaths);
+        string[] folders;
+        foreach (i; 0 .. project.items.childCount)
+            if (project.items.child(i).isFolder)
+                folders ~= project.items.child(i).filename;
+        static string names(string[] paths, string root) {
+            import std.array : replace;
+            return paths.map!(p => relativePath(p, root).replace(`\`, "/")).array.join(" ");
+        }
+        return names(project.sourcePaths, root) ~ "; " ~ names(folders, root);
+    }
+    // as DUB: the default stays without `sourcePaths` for all platforms
+    version (Windows)
+        enum string both = "windows source posix";
+    else
+        enum string both = "posix source windows"; // the other system's last
+    assert(sources(`{"name": "t", "sourcePaths-posix": ["posix"], "sourcePaths-windows-x86_64": ["windows", "missing"]}`) == both ~ "; " ~ both);
+    assert(sources(`{"name": "t", "sourcePaths-windows": ["windows"], "sourcePaths-posix-ldc": ["posix"]}`) == both ~ "; " ~ both);
+    assert(sources(`{"name": "t", "sourcePaths": ["one"], "configurations": [{"name": "c", "sourcePaths-x86_64": ["posix/"]}]}`)
+        == "one posix; one posix");
+    assert(sources(`{"name": "t", "configurations": [{"name": "c", "sourcePaths": ["one"]}]}`) == "one source; one source");
+    assert(sources(`{"name": "t", "sourcePaths": [], "sourcePaths-posix": ["posix"]}`) == "posix; posix");
+    assert(sources(`{"name": "t", "sourcePaths": ["missing"], "sourcePathsOther": ["one"]}`) == "source; source");
+    // in another one: still a source folder, but shown once
+    assert(sources(`{"name": "t", "sourcePaths": ["source/sub", "source"]}`) == "source/sub source; source");
+    // Windows, macOS: the same folder
+    if (filenameCmp("a", "A") == 0)
+        assert(sources(`{"name": "t", "configurations": [{"name": "c", "sourcePaths": ["Source"]}]}`) == "Source; Source");
 }
 
 // string import folders in the project tree (#348)

@@ -4796,8 +4796,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     void mcpSourceFiles(out string[] files, out string[] importPaths) {
         import dlangide.tools.d.dcdinterface : sourceFilesUnder;
         import dlangide.tools.d.dcdreferences : fileKey, normalizedFileName;
+        import dlangide.tools.realpath : realPath;
         import dlangide.ui.renamefolder : isInFolder;
-        import std.algorithm : any, filter;
+        import std.algorithm : any, canFind, filter, map;
         import std.array : array;
         import std.file : exists;
         workspaceSourceFiles(null, files, importPaths);
@@ -4806,15 +4807,28 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         bool[string] seen;
         foreach (f; files)
             seen[fileKey(f)] = true;
-        foreach (project; currentWorkspace.projects)
-            foreach (dir; project.sourcePaths)
+        string[] projectFolders = currentWorkspace.projects.map!(p => realPath(p.dir)).filter!(d => d.length > 0).array;
+        foreach (project; currentWorkspace.projects) {
+            bool delegate(string) isFragment;
+            // as dub.json names them now: the agent can have added one (#884). A folder outside of the projects only if it was
+            // loaded with them: the agent can read the files of all these folders
+            foreach (dir; project.currentSourcePaths(isFragment)) {
+                if (!project.sourcePaths.canFind(dir)) {
+                    string real_ = realPath(dir);
+                    if (!real_ || !projectFolders.any!(p => isInFolder(real_, p)))
+                        continue;
+                }
+                if (!importPaths.canFind(dir))
+                    importPaths ~= dir;
                 foreach (f; sourceFilesUnder(dir)) {
                     string name = normalizedFileName(f);
-                    if (fileKey(name) in seen || project.stringImportPaths.any!(p => isInFolder(name, normalizedFileName(p))))
+                    if (fileKey(name) in seen || isFragment(name))
                         continue;
                     seen[fileKey(name)] = true;
                     files ~= name;
                 }
+            }
+        }
     }
 
     /// a build requested by the agent

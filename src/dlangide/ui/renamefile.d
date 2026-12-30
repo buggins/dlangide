@@ -42,10 +42,13 @@ void moduleNames(string oldPath, string newPath, string declared, const(string)[
     import std.array : join, split;
     if (!isDModuleExtension(oldPath.extension) || oldPath.baseName.stripExtension == "package")
         return;
-    string implicit;
+    string implicit, innermost;
     foreach (p; sourcePaths)
-        if ((implicit = implicitModuleName(p, oldPath)) !is null)
-            break;
+        if (p.length > innermost.length)
+            if (string name = implicitModuleName(p, oldPath)) {
+                implicit = name;
+                innermost = p;
+            }
     if (implicit is null)
         return; // not under a source folder: no module name to follow
     // a declared name that doesn't end with the file's name (`module myproject.entry;` in app.d): the module's name
@@ -534,6 +537,9 @@ unittest {
     string oldModule, newModule;
     moduleNames(buildPath(src, "pkg", "util.d"), buildPath(src, "pkg", "tools.d"), null, [src], oldModule, newModule);
     assert(oldModule == "pkg.util" && newModule == "pkg.tools");
+    // the innermost source folder
+    moduleNames(buildPath(src, "pkg", "util.d"), buildPath(src, "pkg", "tools.d"), null, [src, buildPath(src, "pkg")], oldModule, newModule);
+    assert(oldModule == "util" && newModule == "tools");
     // the declared name wins (a file not where its name says)
     moduleNames(buildPath(src, "util.d"), buildPath(src, "tools.di"), "lib.util", [src], oldModule, newModule);
     assert(oldModule == "lib.util" && newModule == "lib.tools");
