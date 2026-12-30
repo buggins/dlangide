@@ -11,7 +11,7 @@ import std.conv : to;
 import std.array : empty;
 import ddebug.common.externalterminal : HOLD_SCRIPT, TerminalScript;
 import ddebug.common.programenv : commandForLog, gdbEnvironmentCommands;
-import std.algorithm : startsWith, endsWith, equal;
+import std.algorithm : canFind, startsWith, endsWith, equal;
 import core.thread;
 
 abstract class ConsoleDebuggerInterface : DebuggerBase, TextWriter {
@@ -629,6 +629,55 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         return buf.dup;
     }
 
+    /// the text for `-exec-arguments` (#894): GDB and mago-mi don't read it as MI strings. On Windows it is the program's
+    /// command line, on other systems GDB's shell splits it (and would replace `$` and `*`); lldb-mi reads double quotes.
+    /// Redirections (`< input.txt`) work with GDB, if the operator is an argument of its own
+    static string programArguments(const string[] args, bool windows, bool lldb) {
+        import std.array : join, replace;
+        import std.process : escapeWindowsArgument;
+        string[] res;
+        foreach (a; args) {
+            string arg = a.replace("\r\n", " ").replace("\n", " ").replace("\r", " "); // the rest would be another command
+            if (windows)
+                res ~= arg.length && !arg.canFind!(c => c == ' ' || c == '\t' || c == '"') ? arg
+                    : escapeWindowsArgument(arg).idup;
+            else if (lldb)
+                res ~= quotePathIfNeeded(arg);
+            else if (["<", ">", ">>", "2>", "2>>", "2>&1"].canFind(arg))
+                res ~= arg;
+            else // fish reads \\ in single quotes as one backslash, sh as two
+                res ~= "'" ~ arg.replace("'", "\0").replace(`\`, `'"\\"'`).replace("\0", `'"'"'`) ~ "'";
+        }
+        return res.join(" ");
+    }
+
+    unittest {
+        string[] args = ["-x", "a b", "", `C:\d d\`, `q"u`, "it's", "$HOME", "*"];
+        assert(programArguments(args, true, false) == `-x "a b" "" "C:\d d\\" "q\"u" it's $HOME *`, programArguments(args, true, false));
+        assert(programArguments(args, false, false) == `'-x' 'a b' '' 'C:'"\\"'d d'"\\"'' 'q"u' 'it'"'"'s' '$HOME' '*'`);
+        assert(programArguments(["<", "a b", "2>&1", "<b>", "x\r\n-gdb-exit"], false, false) == `< 'a b' 2>&1 '<b>' 'x -gdb-exit'`);
+        assert(programArguments(["x\n-gdb-exit"], true, false) == `"x -gdb-exit"`);
+        assert(programArguments(["-x", "a b"], false, true) == `-x "a b"`);
+        version (Posix) {
+            // as GDB's shell reads it
+            import std.process : executeShell;
+            assert(executeShell(`printf '%s\n' ` ~ programArguments(args, false, false)).output
+                == "-x\na b\n\nC:\\d d\\\nq\"u\nit's\n$HOME\n*\n");
+        }
+        version (Windows) {
+            import core.stdc.wchar_ : wcslen;
+            import core.sys.windows.shellapi : CommandLineToArgvW;
+            import core.sys.windows.winbase : LocalFree;
+            import std.utf : toUTF16z;
+            int count;
+            wchar** list = CommandLineToArgvW(("a.exe " ~ programArguments(args, true, false)).toUTF16z, &count);
+            scope (exit) LocalFree(list);
+            assert(count == args.length + 1);
+            foreach (i, arg; args)
+                assert(list[i + 1][0 .. wcslen(list[i + 1])].to!string == arg);
+        }
+    }
+
     /// the location for `-break-insert`: the quotes are around the file and the line together, GDB and mago-mi refuse a line
     /// after them (#888)
     static string breakpointLocation(string file, int line) {
@@ -1010,9 +1059,13 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
 
         /// called if resultClass is error
         override void onError() {
-            if (_mandatory)
+            if (_mandatory) {
+                // why the program doesn't start (#894)
+                string msg = params ? params.getString("msg") : null;
+                if (msg.length && !initRequestsError)
+                    _callback.onDebuggerMessage(msg);
                 initRequestsError++;
-            else
+            } else
                 initRequestsWarnings++;
             finishedInitRequests++;
             checkFinished();
@@ -1111,13 +1164,12 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         submitRequest(new GDBInitRequest("-gdb-set target-async off", false));
         submitRequest(new GDBInitRequest("-gdb-set auto-solib-add on", false));
         if (_executableArgs.length) {
-            char[] buf;
-            for(uint i = 0; i < _executableArgs.length; i++) {
-                if (i > 0) 
-                    buf ~= " ";
-                buf ~= quotePathIfNeeded(_executableArgs[i]);
-            }
-            submitRequest(new GDBInitRequest(("-exec-arguments " ~ buf).dup, true));
+            version (Windows)
+                enum bool windows = true;
+            else
+                enum bool windows = false;
+            submitRequest(new GDBInitRequest("-exec-arguments "
+                ~ programArguments(_executableArgs, windows, isLldbDebugger), true));
         }
         if (!isMagoDebugger && !isLldbDebugger) {
             string[] notExact; // the IDE has told the user
