@@ -286,6 +286,7 @@ Other programs have a configuration file, often in this form:
 | `get_errors` | the messages of the last build, without building |
 | `find_definition`, `find_references`, `get_documentation` | for a symbol given by file, line and name |
 | `find_symbol` | types, functions, variables and enum members by name, also in libraries |
+| `find_derived` | the classes and interfaces derived from one, or the methods that override one, also in libraries |
 | `get_source` | the source of a declaration by its name, e.g. `Shape.area`, with its comments and overloads |
 | `list_dependencies` | a project's dependencies: the selected version, local folder or commit, the versions that the packages ask for, and the downloaded ones |
 | `set_dependency` | selects a version or a local folder for a dependency, or lets DUB select it, in `dub.selections.json`; has to be allowed first |

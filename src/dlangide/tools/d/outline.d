@@ -82,6 +82,13 @@ struct OutlineSymbol {
     size_t begin;
     /// ditto
     size_t end;
+    /// the names of the base classes of a class or interface, or of what an alias stands for, without template arguments; null for
+    /// one that isn't just a name: `typeof(x)`
+    string[] refersTo;
+    /// the types of a function's parameters
+    string[] parameterTypes;
+    /// a function with template parameters
+    bool isTemplate;
 
     /// the text shown for the symbol
     @property string label() const {
@@ -104,6 +111,26 @@ OutlineSymbol[] collectOutline(string fileName, string text) {
     return collect(fileName, text, false).symbols;
 }
 
+/// a module imported by a file
+struct ImportedModule {
+    /// a symbol of `import m : name = original;`
+    static struct Symbol {
+        string name;
+        string original;
+    }
+    /// of the module
+    string name;
+    /// `import rename = name;`
+    string rename;
+    /// `import name : symbols;`; empty if all are imported
+    Symbol[] symbols;
+    bool isPublic;
+    /// `static import name;`: its symbols need the whole name
+    bool isStatic;
+    /// the types and templates it is in, only visible there: "Outer.Inner"; empty for the module's
+    string container;
+}
+
 /// a file for the tools of an AI agent (#854): more about each declaration, and the unittests
 struct FileOutline {
     /// the name of the file without a module declaration
@@ -111,6 +138,8 @@ struct FileOutline {
     /// the comment of the module declaration without its decoration
     string documentation;
     OutlineSymbol[] symbols;
+    /// without those in functions
+    ImportedModule[] imports;
 }
 
 /// as `collectOutline`
@@ -140,6 +169,7 @@ private FileOutline collect(string fileName, string text, bool details) {
         res.documentation = m ? cleanDocComment(m.comment.idup) : null;
     }
     res.symbols = collector.levels[0];
+    res.imports = collector.imports;
     return res;
 }
 
@@ -180,6 +210,44 @@ private size_t tokenEnd(const Token t) {
     return t.index + (t.text.length ? t.text.length : str(t.type).length);
 }
 
+/// `type` without its template arguments; null if it isn't a name, e.g. `typeof(a)`
+private string nameOfType(string type) {
+    import std.algorithm : all;
+    import std.ascii : isAlphaNum;
+    import std.string : chompPrefix;
+    string res;
+    size_t i;
+    while (i < type.length) {
+        if (type[i] == '!') {
+            i++;
+            while (i < type.length && type[i] == ' ')
+                i++;
+            if (i < type.length && type[i] == '(') {
+                int depth;
+                for (; i < type.length; i++) {
+                    if (type[i] == '(')
+                        depth++;
+                    else if (type[i] == ')' && --depth == 0)
+                        break;
+                }
+                i++;
+            } else {
+                while (i < type.length && type[i] != '.')
+                    i++;
+            }
+            continue;
+        }
+        res ~= type[i++];
+    }
+    res = res.chompPrefix("."); // of the module
+    return res.length && res.all!(c => c.isAlphaNum || c == '_' || c == '.' || c >= 0x80) ? res : null;
+}
+
+unittest {
+    assert(nameOfType("Base") == "Base" && nameOfType("a.b.Base!(int, B!(c))") == "a.b.Base" && nameOfType("Outer!int.Inner") == "Outer.Inner");
+    assert(nameOfType(".Base") == "Base" && nameOfType("typeof(a)") is null && nameOfType("A!(") == "A" && nameOfType("") is null);
+}
+
 private void ignoreParserMessage(string fileName, size_t line, size_t column, string message, bool isError) {
 }
 
@@ -187,6 +255,10 @@ private final class OutlineCollector : ASTVisitor {
     alias visit = ASTVisitor.visit;
     /// the symbols of the open declarations, the innermost last; `levels[0]` the file's
     OutlineSymbol[][] levels;
+    /// for a FileOutline
+    ImportedModule[] imports;
+    /// the names of the open declarations
+    private string[] _containers;
     private string _text;
     private LineIndex _lines;
     /// for a FileOutline
@@ -386,19 +458,23 @@ private final class OutlineCollector : ASTVisitor {
     /// adds a declaration with the declarations inside it
     private void withMembers(OutlineSymbol s, const BaseNode node) {
         levels ~= null;
+        _containers ~= s.name;
         Attributes attributes = _attributes;
         _attributes = Attributes.init;
         node.accept(this);
         _attributes = attributes;
         s.children = levels[$ - 1];
         levels = levels[0 .. $ - 1];
+        _containers = _containers[0 .. $ - 1];
         add(s);
     }
 
-    private void aggregate(T)(const T d, OutlineKind kind, string detail = null) {
-        if (d.name.text.length)
-            withMembers(symbol(d.name.text, d.name.index, kind, d, detail), d);
-        else
+    private void aggregate(T)(const T d, OutlineKind kind, string detail = null, string[] refersTo = null) {
+        if (d.name.text.length) {
+            OutlineSymbol s = symbol(d.name.text, d.name.index, kind, d, detail);
+            s.refersTo = refersTo;
+            withMembers(s, d);
+        } else
             d.accept(this); // an anonymous struct or union: its members belong to the enclosing type
     }
 
@@ -448,8 +524,44 @@ private final class OutlineCollector : ASTVisitor {
         return res;
     }
 
-    override void visit(const ClassDeclaration d) { aggregate(d, OutlineKind.class_, typeParameters(d)); }
-    override void visit(const InterfaceDeclaration d) { aggregate(d, OutlineKind.interface_, typeParameters(d)); }
+    private string[] baseNames(const BaseClassList list) {
+        string[] res;
+        if (_details && list)
+            foreach (item; list.items)
+                res ~= nameOfType(text(item));
+        return res;
+    }
+
+    override void visit(const ClassDeclaration d) {
+        aggregate(d, OutlineKind.class_, typeParameters(d), baseNames(d.baseClassList));
+    }
+    override void visit(const InterfaceDeclaration d) {
+        aggregate(d, OutlineKind.interface_, typeParameters(d), baseNames(d.baseClassList));
+    }
+    override void visit(const ImportDeclaration d) {
+        import std.algorithm : canFind, map;
+        import std.array : join;
+        if (!_details)
+            return;
+        Attributes all = _attributes;
+        all.others = null;
+        if (_declaration)
+            foreach (a; _declaration.attributes)
+                addAttribute(all, a);
+        void addImport(const SingleImport i, ImportedModule.Symbol[] symbols) {
+            if (i && i.identifierChain)
+                imports ~= ImportedModule(i.identifierChain.identifiers.map!(t => t.text).join(".").idup, i.rename.text.idup, symbols,
+                    all.protection == "public", all.others.canFind("static"), _containers.join("."));
+        }
+        foreach (i; d.singleImports)
+            addImport(i, null);
+        if (d.importBindings) {
+            ImportedModule.Symbol[] symbols;
+            foreach (b; d.importBindings.importBinds)
+                symbols ~= ImportedModule.Symbol(b.left.text.idup, (b.right.text.length ? b.right : b.left).text.idup);
+            addImport(d.importBindings.singleImport, symbols);
+        }
+    }
     override void visit(const StructDeclaration d) { aggregate(d, OutlineKind.struct_, typeParameters(d)); }
     override void visit(const UnionDeclaration d) { aggregate(d, OutlineKind.union_, typeParameters(d)); }
     override void visit(const TemplateDeclaration d) {
@@ -476,7 +588,12 @@ private final class OutlineCollector : ASTVisitor {
 
     override void visit(const FunctionDeclaration d) {
         string detail = text(d.templateParameters) ~ text(d.parameters) ~ typeDetail(d.returnType);
-        add(symbol(d.name.text, d.name.index, OutlineKind.function_, d, detail));
+        OutlineSymbol s = symbol(d.name.text, d.name.index, OutlineKind.function_, d, detail);
+        s.isTemplate = d.templateParameters !is null;
+        if (_details && d.parameters)
+            foreach (p; d.parameters.parameters)
+                s.parameterTypes ~= text(p.type);
+        add(s);
         // not into the body: its declarations are local
     }
     override void visit(const Constructor d) {
@@ -523,13 +640,25 @@ private final class OutlineCollector : ASTVisitor {
     }
 
     override void visit(const AliasDeclaration d) {
-        foreach (init; d.initializers)
-            add(symbol(init.name.text, init.name.index, init.templateParameters ? OutlineKind.template_
-                    : OutlineKind.alias_, init, text(init.templateParameters)));
+        foreach (init; d.initializers) {
+            OutlineSymbol s = symbol(init.name.text, init.name.index, init.templateParameters ? OutlineKind.template_
+                    : OutlineKind.alias_, init, text(init.templateParameters));
+            setTarget(s, init.type);
+            add(s);
+        }
         // the old syntax: `alias int Number;`
         if (d.declaratorIdentifierList)
-            foreach (name; d.declaratorIdentifierList.identifiers)
-                add(symbol(name.text, name.index, OutlineKind.alias_, d, typeDetail(d.type)));
+            foreach (name; d.declaratorIdentifierList.identifiers) {
+                OutlineSymbol s = symbol(name.text, name.index, OutlineKind.alias_, d, typeDetail(d.type));
+                setTarget(s, d.type);
+                add(s);
+            }
+    }
+
+    /// what an alias stands for
+    private void setTarget(ref OutlineSymbol s, const BaseNode type) {
+        if (string name = _details ? nameOfType(text(type)) : null)
+            s.refersTo = [name];
     }
 
     // not into function bodies, function literals, unittests and invariants: their declarations are local

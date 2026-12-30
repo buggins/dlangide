@@ -6,6 +6,7 @@ import dlangide.mcp.server;
 import dlangide.mcp.session : McpHost;
 import dlangide.tools.d.dcdinterface;
 import dlangide.tools.d.dcdreferences;
+import dlangide.tools.d.classhierarchy : DerivedSymbols;
 import dlangide.tools.d.outline : FileOutline, OutlineKind, OutlineSymbol;
 import dlangide.tools.d.symbolindex;
 import dlangide.tools.d.symbollookup : SymbolLookup;
@@ -93,6 +94,37 @@ private enum string FOUND_SCHEMA = `{
         }}
     },
     "required": ["count", "symbols"]
+}`;
+
+private enum string DERIVED_INPUT_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "name": {"type": "string", "description": "A class or interface: Shape, or if there are several with that name app.shapes.Shape; or a method with its class: Shape.area"},
+        "file": {"type": "string", "description": "The D source file it is declared in, if several have one with the same whole name"}
+    },
+    "required": ["name"],
+    "additionalProperties": false
+}`;
+
+private enum string DERIVED_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "symbol": {"type": "object", "description": "What was asked for",
+            "properties": {` ~ SYMBOL_PROPERTIES ~ `},
+            "required": ["name", "kind", "container", "file", "line"]
+        },
+        "count": {"type": "integer", "description": "All that were found"},
+        "derived": {"type": "array", "description": "The derived classes and interfaces, or the overriding methods; direct ones first, at most 200", "items": {
+            "type": "object",
+            "properties": {` ~ SYMBOL_PROPERTIES ~ `,
+                "base": {"type": "string", "description": "What it, or the method's class, is derived from"},
+                "direct": {"type": "boolean", "description": "False: derived from another class of this list"},
+                "uncertain": {"type": "boolean", "description": "True: which class of that name a base class is wasn't found out, or whether a method has the same parameter types as the interface's"}
+            },
+            "required": ["name", "kind", "container", "file", "line", "base", "direct"]
+        }}
+    },
+    "required": ["symbol", "count", "derived"]
 }`;
 
 private enum string SOURCE_INPUT_SCHEMA = `{
@@ -187,6 +219,9 @@ final class McpSymbolTools {
             tool("find_symbol", "Find symbol", "Finds types, functions, variables, constants and enum members by name in the"
                 ~ " workspace, its libraries and the standard library. The first call can take some seconds.", FIND_INPUT_SCHEMA,
                 FOUND_SCHEMA, &findSymbol),
+            tool("find_derived", "Derived classes, overriding methods", "The classes and interfaces derived from one, directly or not, or the"
+                ~ " methods that override one, in the workspace, its libraries and the standard library. Classes declared in functions or by"
+                ~ " mixins aren't found. The first call can take some seconds.", DERIVED_INPUT_SCHEMA, DERIVED_SCHEMA, &findDerived),
             tool("get_source", "Source of a declaration", "The source of a function, type or other declaration by its name, with its"
                 ~ " comments and all overloads, without reading the whole file. Also in libraries and the standard library. The first"
                 ~ " call without a file can take some seconds.", SOURCE_INPUT_SCHEMA, SOURCE_SCHEMA, &getSource),
@@ -281,6 +316,30 @@ final class McpSymbolTools {
         callbacks.onProgress = (size_t done, size_t total) { call.progress(countText(done, total)); };
         callbacks.onFound = (IndexedSymbol[] symbols, size_t count) { call.succeed(foundJson(symbols, count)); };
         start(call, _host.mcpDcd.findSymbols(_uiThread, importPaths, files, SymbolQuery(name, group), callbacks));
+    }
+
+    private void findDerived(McpCall call) {
+        string name = stringArgument(call, "name");
+        if (!name)
+            return;
+        string[] files, importPaths;
+        string file;
+        if ("file" in call.arguments) {
+            file = fileArgument(call, files, importPaths);
+            if (!file)
+                return;
+        } else if (!sourceFiles(call, files, importPaths))
+            return;
+        string[] folders = allowedFolders(importPaths);
+        FindDerivedCallbacks callbacks = {isAllowed: (string file) => !isLinkElsewhere(file, folders)};
+        callbacks.onProgress = (size_t done, size_t total) { call.progress(countText(done, total)); };
+        callbacks.onFound = (DerivedSymbols found) {
+            if (found.error)
+                call.fail(found.error);
+            else
+                call.succeed(derivedJson(found));
+        };
+        start(call, _host.mcpDcd.findDerived(_uiThread, importPaths, files, SymbolQuery(name), file, callbacks));
     }
 
     private void getSource(McpCall call) {
@@ -480,6 +539,20 @@ private JSONValue foundJson(IndexedSymbol[] symbols, size_t count) {
     import std.algorithm : map;
     import std.array : array;
     return JSONValue(["count": JSONValue(cast(long)count), "symbols": JSONValue(symbols.map!symbolJson.array)]);
+}
+
+private JSONValue derivedJson(DerivedSymbols found) {
+    enum size_t MAX_DERIVED = 200;
+    JSONValue[] list;
+    foreach (d; found.derived[0 .. $ < MAX_DERIVED ? $ : MAX_DERIVED]) {
+        JSONValue j = symbolJson(d.symbol);
+        j["base"] = JSONValue(validText(d.base));
+        j["direct"] = JSONValue(d.direct);
+        if (d.uncertain)
+            j["uncertain"] = JSONValue(true);
+        list ~= j;
+    }
+    return JSONValue(["symbol": symbolJson(found.base), "count": JSONValue(cast(long)found.derived.length), "derived": JSONValue(list)]);
 }
 
 /// more isn't sent in one answer

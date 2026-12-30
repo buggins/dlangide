@@ -16,6 +16,35 @@ struct IndexedSymbol {
     /// the position of the name, 0-based
     int line;
     int column;
+    /// see OutlineSymbol
+    string protection;
+    /// ditto
+    string attributes;
+    /// ditto
+    const(string)[] refersTo;
+    /// ditto
+    const(string)[] parameterTypes;
+    /// ditto
+    bool isTemplate;
+
+    /// from a const array
+    IndexedSymbol copy() const {
+        return IndexedSymbol(name, kind, detail, container, fileName, line, column, protection, attributes, refersTo,
+            parameterTypes, isTemplate);
+    }
+}
+
+/// what is kept of a file
+struct IndexedFile {
+    string name;
+    string moduleName;
+    const(ImportedModule)[] imports;
+    IndexedSymbol[] symbols;
+}
+
+///
+IndexedFile indexedFile(string fileName, FileOutline outline) {
+    return IndexedFile(fileName, outline.moduleName, outline.imports, indexedSymbols(fileName, outline));
 }
 
 /// the declarations of a file, without unittests
@@ -25,7 +54,8 @@ IndexedSymbol[] indexedSymbols(string fileName, const FileOutline outline) {
         foreach (ref s; level) {
             if (s.kind == OutlineKind.unittest_)
                 continue;
-            res ~= IndexedSymbol(s.name, s.kind, s.detail, container, fileName, s.line, s.column);
+            res ~= IndexedSymbol(s.name, s.kind, s.detail, container, fileName, s.line, s.column, s.protection, s.attributes,
+                s.refersTo, s.parameterTypes, s.isTemplate);
             if (s.children.length)
                 add(s.children, container ~ "." ~ s.name);
         }
@@ -81,6 +111,11 @@ struct SymbolQuery {
     /// the symbol has this name
     bool matches(const ref IndexedSymbol s) const {
         return s.name == _name && s.kind.isIn(_group) && isOwner(s.container);
+    }
+
+    /// its last name is that of the symbol, wherever that is declared
+    bool hasName(const ref IndexedSymbol s) const {
+        return s.name == _name;
     }
 
     /// how well the name matches, as in Open Type
