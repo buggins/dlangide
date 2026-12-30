@@ -2,6 +2,7 @@
 /// files as they are saved: the agent sees the same, and unsaved changes in the editors don't matter
 module dlangide.mcp.symbols;
 
+import dlangide.mcp.folders : McpSources;
 import dlangide.mcp.server;
 import dlangide.mcp.session : McpHost;
 import dlangide.tools.d.dcdinterface;
@@ -59,10 +60,13 @@ private enum string REFERENCES_SCHEMA = `{
             },
             "required": ["file", "line", "column", "text", "declaration", "resolved"]
         }},
-        "skippedFiles": {"type": "array", "items": {"type": "string"}, "description": "Files that couldn't be read"}
+        "skippedFiles": {"type": "array", "items": {"type": "string"}, "description": "Files that couldn't be read"}` ~ SKIPPED_PROPERTY ~ `
     },
     "required": ["definition", "count", "unresolvedCount", "references", "skippedFiles"]
 }`;
+
+private enum string SKIPPED_PROPERTY = `,
+        "skippedFolders": {"type": "array", "items": {"type": "string"}, "description": "Not searched: folders outside of the projects that were added after the workspace was opened. The user has to open it again first"}`;
 
 private enum string FIND_INPUT_SCHEMA = `{
     "type": "object",
@@ -91,7 +95,7 @@ private enum string FOUND_SCHEMA = `{
             "type": "object",
             "properties": {` ~ SYMBOL_PROPERTIES ~ `},
             "required": ["name", "kind", "container", "file", "line"]
-        }}
+        }}` ~ SKIPPED_PROPERTY ~ `
     },
     "required": ["count", "symbols"]
 }`;
@@ -122,7 +126,7 @@ private enum string DERIVED_SCHEMA = `{
                 "uncertain": {"type": "boolean", "description": "True: which class of that name a base class is wasn't found out, or whether a method has the same parameter types as the interface's"}
             },
             "required": ["name", "kind", "container", "file", "line", "base", "direct"]
-        }}
+        }}` ~ SKIPPED_PROPERTY ~ `
     },
     "required": ["symbol", "count", "derived"]
 }`;
@@ -150,7 +154,7 @@ private enum string SOURCE_SCHEMA = `{
                 "truncated": {"type": "boolean", "description": "True: the source is too long and goes on in the file"}
             },
             "required": ["name", "kind", "container", "file", "line", "firstLine", "lastLine", "source"]
-        }}
+        }}` ~ SKIPPED_PROPERTY ~ `
     },
     "required": ["count", "declarations"]
 }`;
@@ -231,22 +235,23 @@ final class McpSymbolTools {
     }
 
     private void findDefinition(McpCall call) {
-        lookup(call, false, (SymbolLookup found, string[] files, string[] importPaths) { call.succeed(definitionJson(found)); });
+        lookup(call, false, (SymbolLookup found, McpSources sources) { call.succeed(definitionJson(found)); });
     }
 
     private void getDocumentation(McpCall call) {
-        lookup(call, true, (SymbolLookup found, string[] files, string[] importPaths) {
+        lookup(call, true, (SymbolLookup found, McpSources sources) {
             JSONValue res = definitionJson(found);
             JSONValue[] docs;
-            foreach (doc; found.documentation)
-                docs ~= JSONValue(validText(doc));
+            foreach (i, doc; found.documentation)
+                if (sources.known.contains(found.documentationFiles[i]))
+                    docs ~= JSONValue(validText(doc));
             res["documentation"] = JSONValue(docs);
             call.succeed(res);
         });
     }
 
     private void findReferences(McpCall call) {
-        lookup(call, false, (SymbolLookup found, string[] files, string[] importPaths) {
+        lookup(call, false, (SymbolLookup found, McpSources sources) {
             SymbolReference[] references;
             string[] skipped;
             FindReferencesCallbacks callbacks;
@@ -259,16 +264,16 @@ final class McpSymbolTools {
                 call.progress(countText(done, total));
             };
             callbacks.onSkipped = (string fileName) { skipped ~= validText(fileName); };
-            callbacks.onFinished = () { call.succeed(referencesJson(found, references, skipped)); };
-            start(call, _host.mcpDcd.findReferencesTo(_uiThread, importPaths, found.target, files, callbacks));
+            callbacks.onFinished = () { call.succeed(withSkipped(referencesJson(found, references, skipped), sources)); };
+            start(call, _host.mcpDcd.findReferencesTo(_uiThread, sources.importPaths, found.target, sources.files, callbacks));
         });
     }
 
     /// finds the symbol the call's arguments name; answers the call itself if that fails
     private void lookup(McpCall call, bool withDocumentation,
-            void delegate(SymbolLookup, string[] files, string[] importPaths) found) {
-        string[] files, importPaths;
-        string file = fileArgument(call, files, importPaths);
+            void delegate(SymbolLookup, McpSources) found) {
+        McpSources sources;
+        string file = fileArgument(call, sources);
         if (!file)
             return;
         JSONValue* line = "line" in call.arguments;
@@ -279,12 +284,14 @@ final class McpSymbolTools {
         string name = stringArgument(call, "name");
         if (!name)
             return;
-        start(call, _host.mcpDcd.lookupSymbol(_uiThread, importPaths, file, cast(int)line.integer - 1, name, withDocumentation, files,
+        start(call, _host.mcpDcd.lookupSymbol(_uiThread, sources.importPaths, file, cast(int)line.integer - 1, name, withDocumentation, sources.files,
             (SymbolLookup result) {
                 if (result.error)
                     call.fail(result.error);
+                else if (!sources.known.contains(result.target.fileName)) // an import can lead there by a link
+                    call.fail("The declaration is in a file that can't be read: " ~ result.target.fileName ~ OUTSIDE);
                 else
-                    found(result, files, importPaths);
+                    found(result, sources);
             }));
     }
 
@@ -308,74 +315,75 @@ final class McpSymbolTools {
                     return;
             }
         }
-        string[] files, importPaths;
-        if (!sourceFiles(call, files, importPaths))
+        McpSources sources;
+        if (!findSources(call, sources))
             return;
-        string[] folders = allowedFolders(importPaths);
+        string[] folders = sources.folders;
         FindSymbolsCallbacks callbacks = {limit: 50, isAllowed: (string file) => !isLinkElsewhere(file, folders)};
         callbacks.onProgress = (size_t done, size_t total) { call.progress(countText(done, total)); };
-        callbacks.onFound = (IndexedSymbol[] symbols, size_t count) { call.succeed(foundJson(symbols, count)); };
-        start(call, _host.mcpDcd.findSymbols(_uiThread, importPaths, files, SymbolQuery(name, group), callbacks));
+        callbacks.onFound = (IndexedSymbol[] symbols, size_t count) { call.succeed(withSkipped(foundJson(symbols, count), sources)); };
+        start(call, _host.mcpDcd.findSymbols(_uiThread, sources.importPaths, sources.files, SymbolQuery(name, group), callbacks));
     }
 
     private void findDerived(McpCall call) {
         string name = stringArgument(call, "name");
         if (!name)
             return;
-        string[] files, importPaths;
+        McpSources sources;
         string file;
         if ("file" in call.arguments) {
-            file = fileArgument(call, files, importPaths);
+            file = fileArgument(call, sources);
             if (!file)
                 return;
-        } else if (!sourceFiles(call, files, importPaths))
+        } else if (!findSources(call, sources))
             return;
-        string[] folders = allowedFolders(importPaths);
+        string[] folders = sources.folders;
         FindDerivedCallbacks callbacks = {isAllowed: (string file) => !isLinkElsewhere(file, folders)};
         callbacks.onProgress = (size_t done, size_t total) { call.progress(countText(done, total)); };
         callbacks.onFound = (DerivedSymbols found) {
             if (found.error)
                 call.fail(found.error);
             else
-                call.succeed(derivedJson(found));
+                call.succeed(withSkipped(derivedJson(found), sources));
         };
-        start(call, _host.mcpDcd.findDerived(_uiThread, importPaths, files, SymbolQuery(name), file, callbacks));
+        start(call, _host.mcpDcd.findDerived(_uiThread, sources.importPaths, sources.files, SymbolQuery(name), file, callbacks));
     }
 
     private void getSource(McpCall call) {
+        import std.array : join;
         string name = stringArgument(call, "name");
         if (!name)
             return;
-        string[] files, importPaths;
+        McpSources sources;
         immutable bool inFile = ("file" in call.arguments) !is null;
         if (inFile) {
-            string file = fileArgument(call, files, importPaths);
+            string file = fileArgument(call, sources);
             if (!file)
                 return;
-            files = [file];
-            importPaths = null;
-        } else if (!sourceFiles(call, files, importPaths))
+            sources = McpSources([file]);
+        } else if (!findSources(call, sources))
             return;
         FindSymbolsCallbacks callbacks = {limit: 20};
         if (!inFile) { // one file has been checked
-            string[] folders = allowedFolders(importPaths);
+            string[] folders = sources.folders;
             callbacks.isAllowed = (string file) => !isLinkElsewhere(file, folders);
         }
         callbacks.onProgress = (size_t done, size_t total) { call.progress(countText(done, total)); };
-        callbacks.onSources = (SymbolSource[] sources, size_t count) {
+        callbacks.onSources = (SymbolSource[] found, size_t count) {
             if (count)
-                call.succeed(sourcesJson(sources, count));
+                call.succeed(withSkipped(sourcesJson(found, count), sources));
             else
-                call.fail("There is no declaration " ~ name ~ (inFile ? " in " ~ files[0] : "")
-                    ~ ". Upper and lower case count; find_symbol finds similar names. Local declarations aren't found");
+                call.fail("There is no declaration " ~ name ~ (inFile ? " in " ~ sources.files[0] : "")
+                    ~ ". Upper and lower case count; find_symbol finds similar names. Local declarations aren't found"
+                    ~ (sources.skippedFolders.length ? ". Not searched: " ~ sources.skippedFolders.join(", ") ~ OUTSIDE : ""));
         };
-        start(call, _host.mcpDcd.findSymbols(_uiThread, importPaths, files, SymbolQuery(name), callbacks));
+        start(call, _host.mcpDcd.findSymbols(_uiThread, sources.importPaths, sources.files, SymbolQuery(name), callbacks));
     }
 
     private void fileOutline(McpCall call) {
         import std.file : read;
-        string[] files, importPaths;
-        string file = fileArgument(call, files, importPaths);
+        McpSources sources;
+        string file = fileArgument(call, sources);
         if (!file)
             return;
         bool comments;
@@ -401,49 +409,42 @@ final class McpSymbolTools {
         call.onCancel = () { task.cancel(); };
     }
 
-    private bool sourceFiles(McpCall call, out string[] files, out string[] importPaths) {
+    private bool findSources(McpCall call, out McpSources sources) {
+        import std.algorithm : filter;
+        import std.array : array;
         if (!_host.mcpWorkspace) {
             call.fail("No workspace is open in DlangIDE");
             return false;
         }
-        _host.mcpSourceFiles(files, importPaths);
-        import std.algorithm : filter;
-        import std.array : array;
-        string[] folders = allowedFolders(importPaths);
-        files = files.filter!(f => !isLinkElsewhere(f, folders)).array;
+        sources = _host.mcpSources;
+        string[] folders = sources.folders;
+        sources.files = sources.files.filter!(f => !isLinkElsewhere(f, folders)).array;
         return true;
     }
 
-    private string[] allowedFolders(string[] importPaths) {
-        string[] res = importPaths.dup;
-        foreach (project; _host.mcpWorkspace.projects)
-            res ~= project.dir;
-        return res;
-    }
-
     /// the normalized name of the call's `file`; answers the call and returns null if it isn't a D file of the workspace
-    /// or its libraries: the agent can't read other files through the IDE. Also gives the files and import paths to search
-    private string fileArgument(McpCall call, out string[] files, out string[] importPaths) {
+    /// or its libraries: the agent can't read other files through the IDE. Also gives what to search
+    private string fileArgument(McpCall call, out McpSources sources) {
         import std.algorithm : canFind;
         import std.file : exists, isFile;
         import std.path : absolutePath;
         string file = stringArgument(call, "file");
-        if (!file || !sourceFiles(call, files, importPaths))
+        if (!file || !findSources(call, sources))
             return null;
         file = normalizedFileName(absolutePath(file, normalizedFileName(_host.mcpWorkspace.dir)));
-        string[] folders = allowedFolders(importPaths);
+        string[] folders = sources.folders;
         if (!exists(file) && isSourceFileIn(file, folders)) {
             call.fail("There is no file " ~ file);
             return null;
         }
         string found = fileInFolders(file, folders);
         if (!found || !isFile(found)) {
-            call.fail("Not a D source file of the workspace or of a library it uses: " ~ file);
+            call.fail("Not a D source file of the workspace or of a library it uses: " ~ file ~ OUTSIDE);
             return null;
         }
         file = found;
-        if (!files.canFind!(f => sameFile(f, file)))
-            files ~= file; // a new one, maybe
+        if (!sources.files.canFind!(f => sameFile(f, file)))
+            sources.files ~= file; // a new one, maybe
         return file;
     }
 
@@ -455,6 +456,19 @@ final class McpSymbolTools {
         call.fail(name ~ " must be a string that isn't empty");
         return null;
     }
+}
+
+/// the end of a message
+private enum string OUTSIDE = ". Folders outside of the projects count only if they belonged to them when the workspace was opened: the user has"
+    ~ " to open it again after adding one";
+
+/// a result with the folders that weren't searched, if there are some
+private JSONValue withSkipped(JSONValue result, const ref McpSources sources) {
+    import std.algorithm : map;
+    import std.array : array;
+    if (sources.skippedFolders.length)
+        result["skippedFolders"] = JSONValue(sources.skippedFolders.map!(f => validText(f)).array);
+    return result;
 }
 
 private bool isSourceFileIn(string file, string[] folders) {

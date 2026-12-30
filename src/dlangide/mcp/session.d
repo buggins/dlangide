@@ -1,6 +1,7 @@
 /// The MCP server of a running IDE (#807): connects the transport, the protocol and the IDE
 module dlangide.mcp.session;
 
+import dlangide.mcp.folders : McpSources;
 import dlangide.mcp.buildoptions;
 import dlangide.mcp.dependencies;
 import dlangide.mcp.lint;
@@ -40,8 +41,8 @@ interface McpHost {
     /// the result of the last build
     JSONValue mcpLastBuild();
     @property DCDInterface mcpDcd();
-    /// the D files of the workspace and its libraries, and the import paths
-    void mcpSourceFiles(out string[] files, out string[] importPaths);
+    /// the files and folders that the agent may read
+    McpSources mcpSources();
     /// what the status line shows of the agent changed: its name, the last tool (null if it isn't known), if a call is running
     void mcpStateChanged(string client, string tool, bool busy);
     /// the client closed the connection

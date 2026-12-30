@@ -11,6 +11,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -718,7 +719,7 @@ def test_dependencies(program):
 
 
 def test_symbols(program):
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as elsewhere:
         make_project(directory)
         source = os.path.join(directory, "source", "app.d")
         library = os.path.join(directory, "lib", "source", "mcplib.d")
@@ -727,6 +728,23 @@ def test_symbols(program):
                     "/// A thing.\nclass LibraryThing {\n    int size;\n}\n")
         with open(source, "w") as f:
             f.write("import mcplib;\n\nvoid main() {\n    int a = twice(1);\n    int b = twice(a);\n}\n")
+        # outside of the project, but there from the start (#886): a dependency for which DUB has selected nothing yet, a linked file
+        os.makedirs(os.path.join(elsewhere, "late", "source"))
+        with open(os.path.join(elsewhere, "late", "dub.json"), "w") as f:
+            json.dump({"name": "late"}, f)
+        with open(os.path.join(elsewhere, "late", "source", "late.d"), "w") as f:
+            f.write("module late;\nclass LateThing {}\n")
+        with open(os.path.join(directory, "dub.json")) as f:
+            package = json.load(f)
+        package["dependencies"]["late"] = {"path": os.path.join(elsewhere, "late")}
+        with open(os.path.join(directory, "dub.json"), "w") as f:
+            json.dump(package, f)
+        if sys.platform != "win32":
+            with open(os.path.join(elsewhere, "shared.d"), "w") as f:
+                f.write("module shared_;\nclass SharedThing {}\n")
+            os.symlink(os.path.join(elsewhere, "shared.d"), os.path.join(directory, "source", "shared_.d"))
+            with open(os.path.join(directory, "source", "useshared.d"), "w") as f:
+                f.write("module useshared;\nimport shared_;\nSharedThing x;\n")
         server = Server(program, "--mcp", directory)
         initialize(server)
 
@@ -754,6 +772,22 @@ def test_symbols(program):
         assert found["count"] == 1 and found["symbols"][0]["kind"] == "variable" and found["symbols"][0]["detail"] == " : int", found
         found = good("find_symbol", name="writeln", kind="function")  # the standard library
         assert "std.stdio" in [s["container"] for s in found["symbols"]], found
+        selections_file = os.path.join(directory, "dub.selections.json")
+        with open(selections_file) as f:
+            selections = f.read()
+        changed = json.loads(selections)
+        changed["versions"]["late"] = {"path": os.path.join(elsewhere, "late")}
+        with open(selections_file, "w") as f:  # as DUB does in the first build
+            json.dump(changed, f)
+        good("list_dependencies")
+        found = good("find_symbol", name="late.LateThing")
+        assert found["count"] == 1 and "skippedFolders" not in found, found
+        with open(selections_file, "w") as f:
+            f.write(selections)
+        good("list_dependencies")
+        if sys.platform != "win32":
+            found = good("find_definition", file="source/useshared.d", line=3, name="SharedThing")
+            assert found["text"] == "class SharedThing {}", found
         # derived classes and overriding methods, in files the IDE doesn't know yet
         with open(os.path.join(directory, "source", "derived.d"), "w") as f:
             f.write("module derived;\nimport mcplib;\n\nclass Child : LibraryThing {\n    void grow() {}\n}\nclass GrandChild : Child {\n"
@@ -781,7 +815,7 @@ def test_symbols(program):
         # but not one outside of the projects, also by a link: the agent could read any file
         outside = tempfile.mkdtemp()
         with open(os.path.join(outside, "secret.d"), "w") as f:
-            f.write("module secret;\nclass FreshSecret {}\n")
+            f.write("module secret;\nclass FreshSecret {}\n/// Hidden.\nvoid mixed(string s) {}\n")
         links = [] if sys.platform == "win32" else ["linked"]
         for link in links:
             os.symlink(outside, os.path.join(directory, link))
@@ -796,8 +830,64 @@ def test_symbols(program):
             f.write(package)
         for link in links:
             os.remove(os.path.join(directory, link))
-        os.remove(os.path.join(outside, "secret.d"))
-        os.rmdir(outside)
+        # also not by the source folder of a new dependency, one that is a dependency itself, or a link in place of a source folder (#886)
+        os.mkdir(os.path.join(directory, "extra"))
+        with open(os.path.join(directory, "extra", "dub.json"), "w") as f:
+            json.dump({"name": "extra", "sourcePaths": ["code", outside]}, f)
+        os.mkdir(os.path.join(directory, "extra", "code"))
+        with open(os.path.join(directory, "extra", "code", "allowed.d"), "w") as f:
+            f.write("module allowed;\nclass FreshAllowed {}\n")
+        with open(os.path.join(outside, "dub.json"), "w") as f:
+            json.dump({"name": "outside", "sourcePaths": ["."]}, f)
+        with open(selections_file, "w") as f:
+            changed = json.loads(selections)
+            changed["versions"].update({"extra": {"path": "extra"}, "outside": {"path": outside}})
+            json.dump(changed, f)
+        assert {"extra", "outside"} <= {d["name"] for d in good("list_dependencies")["dependencies"]}
+        assert good("find_symbol", name="allowed.FreshAllowed")["count"] == 1
+        # the results tell what wasn't searched
+        real_outside = os.path.realpath(outside)
+        for tool, arguments in ("find_symbol", {"name": "secret.FreshSecret"}), ("find_references", {"file": library, "line": 4, "name": "twice"}), \
+                ("find_derived", {"name": "LibraryThing"}), ("get_source", {"name": "twice"}):
+            found = good(tool, **arguments)
+            assert [os.path.realpath(f) for f in found["skippedFolders"]] == [real_outside], found
+            assert tool != "find_symbol" or found["count"] == 0, found
+        error = call("get_source", name="FreshSecret")
+        assert error["isError"] and "Not searched: " in error["content"][0]["text"], error
+        error = call("get_source", name="FreshSecret", file=os.path.join(outside, "secret.d"))
+        assert error["isError"] and "when the workspace was opened" in error["content"][0]["text"], error
+        with open(selections_file, "w") as f:
+            f.write(selections)
+        good("list_dependencies")
+        assert "skippedFolders" not in good("find_symbol", name="twice")
+        shutil.rmtree(os.path.join(directory, "extra"))
+        if links:
+            # an import that leads outside by a link in a source folder
+            link, use = os.path.join(directory, "source", "linked"), os.path.join(directory, "source", "useit.d")
+            os.symlink(outside, link)
+            with open(use, "w") as f:
+                f.write("module useit;\nimport linked.secret;\nFreshSecret x;\n")
+            for tool in "find_definition", "find_references", "get_documentation":
+                error = call(tool, file=use, line=3, name="FreshSecret")
+                assert error["isError"] and "can't be read" in error["content"][0]["text"] and "class" not in error["content"][0]["text"], error
+            # the comments of overloads that are declared in several modules
+            mine = os.path.join(directory, "source", "mine.d")
+            with open(mine, "w") as f:
+                f.write("module mine;\n/// Mine.\nvoid mixed(int n) {}\n")
+            for imports in "import mine; import linked.secret;", "import linked.secret; import mine;":
+                with open(use, "w") as f:
+                    f.write("module useit;\n" + imports + "\nvoid f() { mixed(1); }\n")
+                assert "Hidden" not in str(call("get_documentation", file=use, line=3, name="mixed")), imports
+            for file in link, use, mine:
+                os.remove(file)
+            source_folder = os.path.join(directory, "source")
+            os.rename(source_folder, source_folder + "-old")
+            os.symlink(outside, source_folder)
+            assert call("get_source", name="FreshSecret", file="source/secret.d")["isError"]
+            assert good("find_symbol", name="secret.FreshSecret")["count"] == 0
+            os.remove(source_folder)
+            os.rename(source_folder + "-old", source_folder)
+        shutil.rmtree(outside)
         os.remove(os.path.join(directory, "more", "fresh.d"))
         os.rmdir(os.path.join(directory, "more"))
         assert good("find_symbol", name="fresh.Fresh")["count"] == 0
