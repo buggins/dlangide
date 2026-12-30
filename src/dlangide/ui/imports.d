@@ -212,22 +212,13 @@ final class ImportCommands {
     /// one step for Undo, if there is no code between the changed imports; the caret and the selection stay at their text.
     /// `added`: with the new import, but not sorted
     private void apply(DSourceEdit editor, string added, string changed) {
-        import dlangui.core.editable : EditAction, EditOperation;
         import std.array : split;
         dstring[] lines;
         foreach (i; 0 .. editor.content.length)
             lines ~= editor.content.line(i);
         LineShift shift;
         LinesEdit[] edits = importEdits(lines, added.toUTF32.split('\n'), changed.toUTF32.split('\n'), shift);
-        TextPosition caret = shift.moved(editor.caretPos);
-        TextRange selection = editor.selectionRange;
-        selection = TextRange(shift.moved(selection.start), shift.moved(selection.end));
-        // as if another one than the editor changes it: the editor doesn't move the caret to the end of the change.
-        // The last one first: the lines above it keep their numbers
-        foreach_reverse (ref edit; edits)
-            editor.content.performOperation(new EditOperation(EditAction.Replace, rangeOf(edit, lines), textFor(edit, lines)), this);
-        editor.selectionRange = selection;
-        editor.setCaretPos(caret.line, caret.pos, false);
+        editor.performEdits(edits, p => shift.moved(p));
     }
 }
 
@@ -254,7 +245,7 @@ private MemberName memberName(dstring before, dstring after, dstring name) {
     return BUILT_IN.canFind(name) && !after.stripLeft.startsWith("("d) ? MemberName.builtIn : MemberName.any;
 }
 
-private string textOf(DSourceEdit editor) {
+string textOf(DSourceEdit editor) {
     import std.array : appender;
     auto res = appender!string;
     foreach (i; 0 .. editor.content.length) {
@@ -344,23 +335,6 @@ private LinesEdit[] importEdits(const(dstring)[] lines, dstring[] added, dstring
     return res;
 }
 
-/// the text that is replaced. Added lines begin at the start of a line, so that bookmarks and breakpoints below move with their lines
-private TextRange rangeOf(const ref LinesEdit edit, const(dstring)[] lines) {
-    if (edit.lastLine + 1 < lines.length)
-        return TextRange(TextPosition(edit.firstLine, 0), TextPosition(edit.lastLine + 1, 0));
-    if (edit.firstLine < lines.length)
-        return TextRange(TextPosition(edit.firstLine, 0), TextPosition(edit.lastLine, cast(int)lines[$ - 1].length));
-    auto end = TextPosition(cast(int)lines.length - 1, cast(int)lines[$ - 1].length);
-    return TextRange(end, end);
-}
-
-/// for `rangeOf`
-private dstring[] textFor(LinesEdit edit, const(dstring)[] lines) {
-    if (edit.lastLine + 1 < lines.length)
-        return edit.lines ~ ""d;
-    return edit.firstLine < lines.length ? edit.lines : ""d ~ edit.lines;
-}
-
 unittest {
     import std.algorithm : canFind;
     assert(ownFirst(["a", "b", "c", "d"], m => m == "b" || m == "d") == ["b", "d", "a", "c"]);
@@ -375,8 +349,8 @@ unittest {
         const(dstring)[] res = lines;
         foreach_reverse (i, edit; edits) {
             assert([edit.firstLine, edit.lastLine] == places[i]);
-            TextRange r = rangeOf(edit, lines);
-            dstring[] replaced = textFor(edit, lines).dup;
+            TextRange r = edit.range(lines);
+            dstring[] replaced = edit.text(lines).dup;
             replaced[0] = res[r.start.line][0 .. r.start.pos] ~ replaced[0];
             replaced[$ - 1] ~= res[r.end.line][r.end.pos .. $];
             res = res[0 .. r.start.line] ~ replaced ~ res[r.end.line + 1 .. $];

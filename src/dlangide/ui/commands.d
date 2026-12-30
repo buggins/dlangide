@@ -122,6 +122,9 @@ enum IDEActions : int {
     OrganizeImports,
     AddMissingImport,
     SortImports,
+    /// with dfmt (#126)
+    FormatDocument,
+    FormatSelection,
     /// File > Open recent: the submenu (no `stringParam`) and its workspaces (#119)
     FileOpenRecent,
     /// Window > Next tab / Previous tab, Ctrl+1..9 (#141)
@@ -337,6 +340,9 @@ const Action ACTION_RENAME_SYMBOL = (new Action(IDEActions.RenameSymbol, "RENAME
 const Action ACTION_ORGANIZE_IMPORTS = (new Action(IDEActions.OrganizeImports, "ORGANIZE_IMPORTS"c, ""c, KeyCode.KEY_O, KeyFlag.Control | KeyFlag.Shift)).disableByDefault();
 const Action ACTION_ADD_MISSING_IMPORT = (new Action(IDEActions.AddMissingImport, "ADD_MISSING_IMPORT"c)).disableByDefault();
 const Action ACTION_SORT_IMPORTS = (new Action(IDEActions.SortImports, "SORT_IMPORTS"c)).disableByDefault();
+/// with dfmt (#126); Ctrl+K Ctrl+D and Ctrl+K Ctrl+F as in Visual Studio
+const Action ACTION_FORMAT_DOCUMENT = withTwoSteps(new Action(IDEActions.FormatDocument, "FORMAT_DOCUMENT"c), KeyCode.KEY_K, KeyCode.KEY_D).disableByDefault();
+const Action ACTION_FORMAT_SELECTION = withTwoSteps(new Action(IDEActions.FormatSelection, "FORMAT_SELECTION"c), KeyCode.KEY_K, KeyCode.KEY_F).disableByDefault();
 const Action ACTION_GET_COMPLETIONS = (new Action(IDEActions.GetCompletionSuggestions,  "SHOW_COMPLETIONS"c, ""c, KeyCode.KEY_G, KeyFlag.Control|KeyFlag.Shift)).addAccelerator(KeyCode.SPACE, KeyFlag.Control).disableByDefault();
 const Action ACTION_GET_PAREN_COMPLETION = (new Action(IDEActions.GetParenCompletion,  "SHOW_PAREN_COMPLETION"c, ""c, KeyCode.SPACE, KeyFlag.Control|KeyFlag.Shift)).disableByDefault();
 const Action ACTION_GO_TO_LINE = (new Action(IDEActions.GotoLine,  "GO_TO_LINE"c, ""c, KeyCode.KEY_L,  KeyFlag.Control|KeyFlag.Option)).disableByDefault();
@@ -389,6 +395,8 @@ const Action[] STD_IDE_ACTIONS = [
     ACTION_ORGANIZE_IMPORTS,
     ACTION_ADD_MISSING_IMPORT,
     ACTION_SORT_IMPORTS,
+    ACTION_FORMAT_DOCUMENT,
+    ACTION_FORMAT_SELECTION,
     ACTION_OPEN_TYPE,
     ACTION_QUICK_OUTLINE,
     ACTION_GET_COMPLETIONS,

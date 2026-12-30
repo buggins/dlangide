@@ -34,6 +34,8 @@ import dlangide.ui.newproject;
 import dlangide.ui.dsourceedit;
 import dlangide.ui.messages;
 import dlangide.ui.homescreen;
+import dlangide.tools.d.formatcode : FormatDefaults;
+import dlangide.ui.format : formatText;
 import dlangide.ui.imports : ImportCommands, ImportSources;
 import dlangide.tools.executables : executableExists, toolPath;
 import dlangide.ui.settings;
@@ -2539,6 +2541,11 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 case IDEActions.SortImports:
                     if (DSourceEdit ed = currentEditor)
                         importCommands.sort(ed);
+                    return true;
+                case IDEActions.FormatDocument:
+                case IDEActions.FormatSelection:
+                    if (DSourceEdit ed = currentEditor)
+                        formatText(ed, a.id == IDEActions.FormatSelection, FormatDefaults(_settings.tabSize, _settings.useSpacesForTabs));
                     return true;
                 case IDEActions.QuickOutline:
                     showQuickOutline();
@@ -6186,7 +6193,7 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out 
     MenuItem editItemAdvanced = new MenuItem(new Action(221, "MENU_EDIT_ADVANCED"));
     editItemAdvanced.add(ACTION_EDIT_INDENT, ACTION_EDIT_UNINDENT, ACTION_EDIT_TOGGLE_LINE_COMMENT, ACTION_EDIT_TOGGLE_BLOCK_COMMENT);
     editItem.add(editItemAdvanced);
-    editItem.add(ACTION_ORGANIZE_IMPORTS, ACTION_ADD_MISSING_IMPORT, ACTION_SORT_IMPORTS);
+    editItem.add(ACTION_FORMAT_DOCUMENT, ACTION_FORMAT_SELECTION, ACTION_ORGANIZE_IMPORTS, ACTION_ADD_MISSING_IMPORT, ACTION_SORT_IMPORTS);
     editItem.addSeparator();
     editItem.add(ACTION_EDIT_PREFERENCES);
 

@@ -15,6 +15,8 @@
         "IDEActions.FindReferences": "Ctrl+Shift+G",
         "IDEActions.RenameSymbol": "Alt+Shift+R",
         "IDEActions.AddMissingImport": "Ctrl+Shift+M",
+        "IDEActions.FormatDocument": "Ctrl+Shift+F",
+        "IDEActions.FindInFiles": "Ctrl+H",
         "IDEActions.QuickOutline": "Ctrl+O",
         "IDEActions.GetCompletionSuggestions": "Ctrl+Space",
         "IDEActions.GotoLine": "Ctrl+L",
@@ -28,6 +30,7 @@
         "EditorActions.DeleteLine": "Ctrl+D",
         "EditorActions.AppendNewLine": "Shift+Enter",
         "EditorActions.ToggleLineComment": ["Ctrl+/", "Ctrl+Shift+C"],
+        "EditorActions.Replace": "Ctrl+Shift+H",
         "EditorActions.FindNext": "Ctrl+K",
         "EditorActions.FindPrev": "Ctrl+Shift+K"
     }

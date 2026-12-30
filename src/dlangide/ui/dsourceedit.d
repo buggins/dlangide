@@ -27,6 +27,7 @@ import dlangide.ui.commands;
 import dlangide.ui.settings;
 import dlangide.tools.d.dietsyntax;
 import dlangide.tools.d.dsyntax;
+import dlangide.tools.d.renamesymbol : LinesEdit;
 import dlangide.tools.editortool;
 import ddebug.common.debugger;
 
@@ -261,6 +262,11 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         return res;
     }
 
+    /// true for D code, but not for Ddoc files
+    @property bool canFormat() {
+        return !readOnly && (filename.endsWith(".d") || filename.endsWith(".di"));
+    }
+
     @property bool isDSourceFile() {
         return filename.endsWith(".d") || filename.endsWith(".dd") || filename.endsWith(".dd") ||
                filename.endsWith(".di") || filename.endsWith(".dh") || filename.endsWith(".ddoc");
@@ -332,7 +338,8 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         res.add(ACTION_EDIT_COPY, ACTION_EDIT_PASTE, ACTION_EDIT_CUT, ACTION_EDIT_UNDO,
                 ACTION_EDIT_REDO, ACTION_EDIT_INDENT, ACTION_EDIT_UNINDENT, ACTION_EDIT_TOGGLE_LINE_COMMENT,
                 ACTION_GET_COMPLETIONS, ACTION_GO_TO_DEFINITION, ACTION_FIND_REFERENCES, ACTION_CALL_TREE,
-                ACTION_RENAME_SYMBOL, ACTION_ORGANIZE_IMPORTS, ACTION_ADD_MISSING_IMPORT, ACTION_DEBUG_TOGGLE_BREAKPOINT, ACTION_DEBUG_RUN_TO_CURSOR,
+                ACTION_RENAME_SYMBOL, ACTION_ORGANIZE_IMPORTS, ACTION_ADD_MISSING_IMPORT, ACTION_FORMAT_DOCUMENT, ACTION_FORMAT_SELECTION,
+                ACTION_DEBUG_TOGGLE_BREAKPOINT, ACTION_DEBUG_RUN_TO_CURSOR,
                 ACTION_DEBUG_ADD_WATCH);
         return res;
     }
@@ -493,6 +500,9 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     override void onContentChange(EditableContent content, EditOperation operation, ref TextRange rangeBefore,
             ref TextRange rangeAfter, Object source) {
         _afterSaveQuestion = null;
+        _lastOperation = operation;
+        if (operation.action == EditAction.ReplaceContent)
+            _undoSteps = null;
         _autoClosed.textChanged(operation.action, rangeBefore, rangeAfter); // before super: a smart indent edits again
         super.onContentChange(content, operation, rangeBefore, rangeAfter, source);
         // loaded, saved or reloaded: the marks are where they are in the file (#708)
@@ -626,6 +636,11 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
                 case IDEActions.DebugDisableBreakpoint:
                     handleBreakpointAction(a);
                     return true;
+                case EditorActions.Undo:
+                case EditorActions.Redo:
+                    hideBriefMessage(); // it may be about the step
+                    undoOrRedo(a);
+                    return true;
                 case EditorActions.InsertNewLine:
                     if (insertNewLineInBraces())
                         return true;
@@ -644,6 +659,116 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             }
         }
         return super.handleAction(a);
+    }
+
+    /// several edits that are one step for Undo and Redo
+    private static struct UndoStep {
+        EditOperation[] operations;
+        TextPosition caretBefore, caretAfter;
+        Mark[] marksBefore, marksAfter;
+    }
+    /// a breakpoint or bookmark, for example, and where it is
+    private static struct Mark {
+        LineIcon icon;
+        int line;
+    }
+    private UndoStep[] _undoSteps;
+    private EditOperation _lastOperation;
+    /// the marks are reported after the last edit of a step
+    private bool _holdsMarkChanges;
+    private LineIcon[] _movedMarks, _removedMarks;
+
+    /// `edits` of the current text, from top to bottom, become one step for Undo. `moved`: where a position of the old text is then;
+    /// it is called after the edits
+    void performEdits(LinesEdit[] edits, scope TextPosition delegate(TextPosition) moved) {
+        const(dstring)[] lines = content.lines.dup;
+        auto step = UndoStep(null, caretPos);
+        TextRange selection = selectionRange;
+        step.marksBefore = currentMarks();
+        _holdsMarkChanges = true;
+        // as if another one than the editor changes it: the editor doesn't move the caret to the end of the change.
+        // The last one first: the lines above it keep their numbers
+        foreach_reverse (ref edit; edits) {
+            step.operations ~= new EditOperation(EditAction.Replace, edit.range(lines), edit.text(lines));
+            content.performOperation(step.operations[$ - 1], content);
+        }
+        _holdsMarkChanges = false;
+        foreach (mark; step.marksBefore)
+            // a saved breakpoint can be behind the end of a file that got shorter
+            step.marksAfter ~= Mark(mark.icon, mark.line < lines.length ? moved(TextPosition(mark.line, 0)).line : mark.line);
+        placeMarks(step.marksAfter, step.marksBefore);
+        step.caretAfter = moved(step.caretBefore);
+        if (selection.empty)
+            selectionRange = TextRange(step.caretAfter, step.caretAfter);
+        else
+            selectionRange = TextRange(moved(selection.start), moved(selection.end));
+        setCaretPos(step.caretAfter.line, step.caretAfter.pos, false);
+        _undoSteps ~= step;
+    }
+
+    private Mark[] currentMarks() {
+        Mark[] res;
+        foreach (i; 0 .. content.lineIcons.length)
+            res ~= Mark(content.lineIcons[i], content.lineIcons[i].line);
+        return res;
+    }
+
+    /// puts `marks` to their lines, but only those that are still in `present`: the user can have removed some
+    private void placeMarks(Mark[] marks, const Mark[] present) {
+        import std.algorithm : canFind;
+        LineIcon[] removed;
+        foreach (mark; marks) {
+            if (!present.canFind!(p => p.icon is mark.icon))
+                continue;
+            foreach (i; 0 .. content.lineIcons.length)
+                if (content.lineIcons[i] is mark.icon) {
+                    content.lineIcons.remove(i);
+                    break;
+                }
+        }
+        foreach (mark; marks) {
+            if (!present.canFind!(p => p.icon is mark.icon))
+                continue;
+            if (content.lineIcons.findByLineAndType(mark.line, mark.icon.type)) { // two lines became one
+                removed ~= mark.icon;
+                continue;
+            }
+            mark.icon.line = mark.line;
+            content.lineIcons.add(mark.icon);
+        }
+        LineIcon[] all;
+        foreach (mark; currentMarks())
+            all ~= mark.icon;
+        _movedMarks = _removedMarks = null;
+        onMarksChange(content, all, removed);
+    }
+
+    /// Undo or Redo of a step with all of its edits
+    private void undoOrRedo(const Action a) {
+        import std.algorithm : canFind;
+        immutable bool undoing = a.id == EditorActions.Undo;
+        const Mark[] present = currentMarks();
+        _lastOperation = null;
+        _holdsMarkChanges = true;
+        super.handleAction(a);
+        foreach (ref step; _undoSteps) {
+            if (!_lastOperation || !step.operations.canFind!(op => op is _lastOperation))
+                continue;
+            const last = undoing ? step.operations[0] : step.operations[$ - 1];
+            while (_lastOperation !is last && (undoing ? content.undo(content) : content.redo(content))) {
+            }
+            _holdsMarkChanges = false;
+            placeMarks(undoing ? step.marksBefore : step.marksAfter, present);
+            TextPosition caret = undoing ? step.caretBefore : step.caretAfter;
+            selectionRange = TextRange(caret, caret);
+            setCaretPos(caret.line, caret.pos);
+            return;
+        }
+        _holdsMarkChanges = false;
+        LineIcon[] moved = _movedMarks, removed = _removedMarks;
+        _movedMarks = _removedMarks = null;
+        if (moved.length || removed.length)
+            onMarksChange(content, moved, removed);
     }
 
     /// the closing brackets inserted automatically (#271)
@@ -1287,6 +1412,11 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     }
 
     protected void onMarksChange(EditableContent content, LineIcon[] movedMarks, LineIcon[] removedMarks) {
+        if (_holdsMarkChanges) {
+            _movedMarks ~= movedMarks;
+            _removedMarks ~= removedMarks;
+            return;
+        }
         bool changed = false;
         // bookmark icons have no object: the editor's list is made from the icons (#705)
         bool bookmarkChanged = hasBookmark(movedMarks) || hasBookmark(removedMarks);
@@ -1450,6 +1580,10 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
                     a.state = ACTION_STATE_ENABLED;
                 else
                     a.state = ACTION_STATE_DISABLE;
+                return true;
+            case IDEActions.FormatDocument:
+            case IDEActions.FormatSelection:
+                a.state = canFormat ? ACTION_STATE_ENABLED : ACTION_STATE_DISABLE;
                 return true;
             case IDEActions.FileSaveAs:
                 a.state = ACTION_STATE_ENABLED;
