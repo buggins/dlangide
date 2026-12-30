@@ -734,8 +734,24 @@ def test_symbols(program):
             json.dump({"name": "late"}, f)
         with open(os.path.join(elsewhere, "late", "source", "late.d"), "w") as f:
             f.write("module late;\nclass LateThing {}\n")
+        os.mkdir(os.path.join(directory, "lib2"))
+        with open(os.path.join(directory, "lib2", "dub.json"), "w") as f:
+            json.dump({"name": "onlyfiles", "targetType": "none",
+                       "subPackages": [{"name": n, "targetType": "library", "sourceFiles": [n + ".d"]} for n in ("one", "two")]}, f)
+        for file in "one", "two":
+            with open(os.path.join(directory, "lib2", file + ".d"), "w") as f:
+                f.write("module only.%s;\nvoid %sOfThem() {}\n" % (file, file))
+        with open(os.path.join(directory, "single.d"), "w") as f:
+            f.write("module single;\nvoid ofTheProject() {}\n")
+        with open(os.path.join(directory, "dub.selections.json")) as f:
+            selected = json.load(f)
+        selected["versions"]["onlyfiles"] = {"path": "lib2"}
+        with open(os.path.join(directory, "dub.selections.json"), "w") as f:
+            json.dump(selected, f)
         with open(os.path.join(directory, "dub.json")) as f:
             package = json.load(f)
+        package["dependencies"]["onlyfiles:one"] = {"path": "lib2"}
+        package["sourceFiles"] = ["single.d"]
         package["dependencies"]["late"] = {"path": os.path.join(elsewhere, "late")}
         with open(os.path.join(directory, "dub.json"), "w") as f:
             json.dump(package, f)
@@ -788,6 +804,34 @@ def test_symbols(program):
         if sys.platform != "win32":
             found = good("find_definition", file="source/useshared.d", line=3, name="SharedThing")
             assert found["text"] == "class SharedThing {}", found
+        # what a module, a package or a library offers
+        found = good("overview", module="mcplib")
+        assert found["content"] == "all" and found["count"] == 1 and "version" not in found, found
+        [module] = found["modules"]
+        assert os.path.samefile(module["file"], library) and module["count"] == 3, module
+        assert [(d["name"], d["line"], d.get("comment"), d.get("container")) for d in module["declarations"]] == \
+            [("twice", 4, "Doubles a number.", None), ("LibraryThing", 9, "A thing.", None), ("size", 10, None, "LibraryThing")], module
+        assert good("overview", library="mcplib")["modules"] == found["modules"]
+        assert [m["module"] for m in good("overview", library="mcptest:sub")["modules"]] == ["sub"]
+        assert {"app", "sub"} <= {m["module"] for m in good("overview", library="mcptest")["modules"]}
+        found = good("overview", module="std.algorithm")  # a package of the standard library
+        assert found["count"] > 5 and "std.algorithm.sorting" in [m["module"] for m in found["modules"]], found
+        [module] = [m for m in found["modules"] if m["module"] == "std.algorithm"]
+        assert "std.algorithm.sorting" in module["publicImports"], module
+        assert good("overview", module="std")["content"] in ("only names", "only modules")
+        found = good("overview", module="core")
+        assert found["count"] == len(found["modules"]) > 100 and "core.thread" in [m["module"] for m in found["modules"]], found["count"]
+        # a package that names only files, as arsd-official
+        for library_name, modules in ("onlyfiles", ["only.one", "only.two"]), ("onlyfiles:one", ["only.one"]):
+            found = good("overview", library=library_name)
+            assert [m["module"] for m in found["modules"]] == modules, found
+        assert good("file_outline", file="lib2/one.d")["module"] == "only.one"
+        assert good("overview", module="single")["count"] == 1 and good("find_symbol", name="ofTheProject")["count"] == 1
+        assert "single" in [m["module"] for m in good("overview", library="mcptest")["modules"]]
+        assert good("overview", module="only.one")["count"] == 1
+        assert good("get_source", name="oneOfThem")["count"] == 1 and good("find_symbol", name="only.one.oneOfThem")["count"] == 1
+        assert "There are: " in call("overview", library="nothing")["content"][0]["text"] and call("overview", module="mcpli")["isError"]
+        assert call("overview")["isError"] and call("overview", module="mcplib", library="mcplib")["isError"]
         # derived classes and overriding methods, in files the IDE doesn't know yet
         with open(os.path.join(directory, "source", "derived.d"), "w") as f:
             f.write("module derived;\nimport mcplib;\n\nclass Child : LibraryThing {\n    void grow() {}\n}\nclass GrandChild : Child {\n"
@@ -826,6 +870,14 @@ def test_symbols(program):
         for file in [os.path.join(outside, "secret.d")] + [link + "/secret.d" for link in links]:
             assert call("get_source", name="FreshSecret", file=file)["isError"], file
         assert good("find_symbol", name="secret.FreshSecret")["count"] == 0
+        assert call("overview", module="secret")["isError"]
+        found = good("overview", library="mcptest")  # also files the IDE doesn't know yet
+        assert {"app", "fresh"} <= {m["module"] for m in found["modules"]} and "secret" not in str(found["modules"]), found
+        # nor by its name
+        with open(project_file, "w") as f:
+            f.write(json.dumps(dict(json.loads(package), sourceFiles=[os.path.join(outside, "secret.d")])))
+        assert call("overview", module="secret")["isError"] and good("find_symbol", name="FreshSecret")["count"] == 0
+        assert call("file_outline", file=os.path.join(outside, "secret.d"))["isError"]
         with open(project_file, "w") as f:
             f.write(package)
         for link in links:
@@ -852,6 +904,9 @@ def test_symbols(program):
             found = good(tool, **arguments)
             assert [os.path.realpath(f) for f in found["skippedFolders"]] == [real_outside], found
             assert tool != "find_symbol" or found["count"] == 0, found
+        for arguments in {"module": "secret"}, {"library": "outside"}:
+            error = call("overview", **arguments)
+            assert error["isError"] and "Not searched: " in error["content"][0]["text"], error
         error = call("get_source", name="FreshSecret")
         assert error["isError"] and "Not searched: " in error["content"][0]["text"], error
         error = call("get_source", name="FreshSecret", file=os.path.join(outside, "secret.d"))

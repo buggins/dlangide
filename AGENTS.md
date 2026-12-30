@@ -350,6 +350,7 @@ window opens as usual. Not in the console version.
   `find_symbol` and `get_source` (#854) use `tools/d/symbolindex.d`: `DCDInterface.findSymbols` keeps the declarations of each file
   while its size and time stay, next to Open Type's cache. `OutlineSymbol` has attributes, comments and the source's place only in a
   `FileOutline`, not for the Outline panel.
+  `overview` (`tools/d/overview.d`): the public declarations of modules, shortened in steps (`OverviewContent`) until the answer isn't longer than `MAX_SOURCE`.
   `readChangedFiles` in `DCDInterface`: DCD itself doesn't notice changes of modules that are imported only indirectly.
 - `ui/mcpstatus.d`: the icon in the status line (#843), green while a call runs and for half a second after it. The tooltip has the
   client's name (`McpServer.onChange`) and the last tool.

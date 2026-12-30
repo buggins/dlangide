@@ -36,6 +36,9 @@ struct McpSources {
     string[] files;
     /// source folders, those of libraries and of the compilers
     string[] importPaths;
+    /// D files of libraries that aren't in `importPaths`. Their folders must not get there: DCD would take their modules' names from
+    /// their places, and offer them in the user's editor
+    string[] libraryFiles;
     /// `importPaths` and the folders of the projects and libraries
     string[] folders;
     /// folders of the projects and libraries that are left out, without those in others of them

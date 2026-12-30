@@ -4933,7 +4933,28 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 }
             }
         }
-        res.folders = res.importPaths ~ currentWorkspace.projects.map!(p => p.dir).filter!isKnown.array;
+        // files that dub.json names one by one aren't found by the source folders, e.g. those of arsd-official
+        string[] fileFolders;
+        void addNamedFiles(Project p, ref string[] list) {
+            string[] folders, files;
+            p.allSources(folders, files);
+            foreach (f; files) {
+                string name = normalizedFileName(f);
+                if (fileKey(name) in seen || !isKnown(f.dirName))
+                    continue;
+                seen[fileKey(name)] = true;
+                list ~= name;
+                if (!fileFolders.canFind(f.dirName))
+                    fileFolders ~= f.dirName;
+            }
+        }
+        foreach (project; currentWorkspace.projects)
+            if (!project.isDependency)
+                addNamedFiles(project, res.files);
+        foreach (project; currentWorkspace.projects)
+            foreach (dependency; project.dependencies)
+                addNamedFiles(dependency, res.libraryFiles);
+        res.folders = res.importPaths ~ currentWorkspace.projects.map!(p => p.dir).filter!isKnown.array ~ fileFolders;
         foreach (folder; skipped.sort) // one that holds others comes before them
             if (!res.skippedFolders.any!(other => isInFolder(folder, other)))
                 res.skippedFolders ~= folder;

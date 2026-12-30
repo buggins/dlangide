@@ -288,6 +288,7 @@ Other programs have a configuration file, often in this form:
 | `find_symbol` | types, functions, variables and enum members by name, also in libraries |
 | `find_derived` | the classes and interfaces derived from one, or the methods that override one, also in libraries |
 | `get_source` | the source of a declaration by its name, e.g. `Shape.area`, with its comments and overloads |
+| `overview` | what a module, a package or a library offers: its modules and their public declarations with the start of their comments, also of the standard library |
 | `list_dependencies` | a project's dependencies: the selected version, local folder or commit, the versions that the packages ask for, and the downloaded ones |
 | `set_dependency` | selects a version or a local folder for a dependency, or lets DUB select it, in `dub.selections.json`; has to be allowed first |
 | `file_outline` | the declarations and unit tests of a file, with types, attributes and, if asked for, the first line of each comment |
