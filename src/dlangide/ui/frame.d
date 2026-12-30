@@ -60,7 +60,7 @@ import dlangide.tools.d.dmdtrace;
 import std.datetime.systime : SysTime;
 import std.conv;
 import std.utf;
-import std.algorithm : equal, endsWith;
+import std.algorithm : among, equal, endsWith;
 import std.array : empty;
 import std.string : split;
 import std.path;
@@ -255,7 +255,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         goToBuildIssue(true);
     }
 
-    protected void buildAndDebugProject(Project project) {
+    /// `tests`: the unit tests instead of the program, also of a library (#200)
+    protected void buildAndDebugProject(Project project, bool tests = false) {
         if (!currentWorkspace)
             return;
         if (!project)
@@ -264,14 +265,21 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             window.showMessageBox(UIString.fromId("ERROR_CANNOT_DEBUG_PROJECT"c), UIString.fromId("ERROR_STARTUP_PROJECT_ABSENT"c));
             return;
         }
-        buildProject(BuildOperation.Build, project, delegate(int result) {
+        buildProject(tests ? BuildOperation.BuildTests : BuildOperation.Build, project, delegate(int result) {
                 if (!result) {
                     Log.i("Build completed successfully. Starting debug for project.");
-                    debugProject(project);
+                    debugProject(project, tests ? builtTests(project) : Project.TestProgram.init);
                 } else {
                     handleBuildError(result, project);
                 }
             });
+    }
+
+    /// the test program that the last build has written, from the log; without a file if it wasn't built
+    private Project.TestProgram builtTests(Project project) {
+        import dlangide.builders.testresults : builtTestProgram;
+        string file = builtTestProgram(to!string(_logPanel.compilerLogText));
+        return file ? project.findTestProgram(file) : Project.TestProgram.init;
     }
 
     void debugFinished(ProgramExecution process, ExecutionStatus status, int exitCode) {
@@ -327,11 +335,11 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             _restartProject = null;
             return false;
         }
-        string exe = project.executableFileName;
+        string exe = _debugTests.file ? _debugTests.file : project.executableFileName;
         if (exe.length && exe.exists && exe.isFile && !canWrite(exe) && _restartWaits++ < RESTART_MAX_WAITS)
             return true;
         _restartProject = null;
-        buildAndDebugProject(project);
+        buildAndDebugProject(project, _debugTests.file !is null);
         return false;
     }
 
@@ -399,6 +407,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     DebuggerUIHandler _debugHandler;
     /// the project of the current debug session (#728)
     private Project _debugProject;
+    /// its test program if it debugs the unit tests (#200)
+    private Project.TestProgram _debugTests;
     /// Restart (#728): the stopped session whose end starts the new one, null if none; the project to debug again
     private ProgramExecution _restartAfter;
     private Project _restartProject;
@@ -423,14 +433,15 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _restartProject = project;
     }
 
-    protected void debugProject(Project project) {
+    /// `tests`: the unit tests, debugged instead of the project's program if there is a file
+    protected void debugProject(Project project, Project.TestProgram tests = Project.TestProgram.init) {
         import std.file;
         stopExecution();
         if (!project) {
             window.showMessageBox(UIString.fromId("ERROR_CANNOT_DEBUG_PROJECT"c), UIString.fromId("ERROR_STARTUP_PROJECT_ABSENT"c));
             return;
         }
-        string executableFileName = project.executableFileName;
+        string executableFileName = tests.file ? tests.file : project.executableFileName;
         if (!executableFileName || !exists(executableFileName) || !isFile(executableFileName)) {
             window.showMessageBox(UIString.fromId("ERROR_CANNOT_DEBUG_PROJECT"c), UIString.fromId("ERROR_CANNOT_FIND_EXEC"c));
             return;
@@ -444,9 +455,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         GDBInterface program = new GDBInterface();
         DebuggerProxy debuggerProxy = new DebuggerProxy(program, &executeInUiThread);
         debuggerProxy.setDebuggerExecutable(debuggerExecutable);
-        setExecutableParameters(debuggerProxy, project, executableFileName);
+        setExecutableParameters(debuggerProxy, project, executableFileName, tests);
         _execution = debuggerProxy;
         _debugProject = project;
+        _debugTests = tests;
         _debugHandler = new DebuggerUIHandler(this, debuggerProxy);
         _debugHandler.onBreakpointListUpdated(currentWorkspace.getBreakpoints());
         _debugHandler.setWatchExpressions(currentWorkspace.watchExpressions);
@@ -492,10 +504,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         program.run();
     }
 
-    bool setExecutableParameters(ProgramExecution program, Project project, string executableFileName) {
-        string[] args = splitCommandLine(project.runArgs);
+    /// `tests`: a test program: started as by DUB, without the arguments and the working directory of the project's program
+    bool setExecutableParameters(ProgramExecution program, Project project, string executableFileName,
+            Project.TestProgram tests = Project.TestProgram.init) {
+        string[] args = tests.file ? null : splitCommandLine(project.runArgs);
         string externalConsoleExecutable = null;
-        string workingDirectory = project.workingDirectory;
+        string workingDirectory = tests.file ? tests.dir : project.workingDirectory;
         string tty = _logPanel.terminalDeviceName;
         _logPanel.resetTerminalMode();
         version(Windows) {
@@ -1970,6 +1984,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 goto case;
             case IDEActions.DebugStart:
             case IDEActions.DebugStartNoDebug:
+            case IDEActions.DebugUnittests:
                 if (!isExecutionActive && currentWorkspace && currentWorkspace.startupProject && buildActionsEnabled)
                     a.state = ACTION_STATE_ENABLED;
                 else
@@ -2238,6 +2253,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     goto case;
                 case IDEActions.DebugStart:
                     buildAndDebugProject(cast(Project)a.objectParam);
+                    return true;
+                case IDEActions.DebugUnittests:
+                    buildAndDebugProject(cast(Project)a.objectParam, true);
                     return true;
                 case IDEActions.DebugPause:
                 case IDEActions.DebugStepInto:
@@ -3791,7 +3809,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         }
         if (_afterAutoBuild)
             return; // another command waits already (its actions are disabled meanwhile)
-        if ((buildOp == BuildOperation.Build || buildOp == BuildOperation.Rebuild || buildOp == BuildOperation.Run)
+        if (buildOp.among(BuildOperation.Build, BuildOperation.Rebuild, BuildOperation.Run, BuildOperation.BuildTests)
                 && !savedBeforeBuild(delegate() { buildProject(buildOp, project, listener); }))
             return;
         _logPanel.activateLogTab();
@@ -4080,10 +4098,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         return null;
     }
 
-    /// true if the project's executable exists and can't be written: it runs (Windows)
-    private static bool executableInUse(Project project) {
+    /// true if the project's executable for the configuration exists and can't be written: it runs (Windows)
+    private static bool executableInUse(Project project, string configuration) {
         import std.file : exists, isFile;
-        string exeFile = project.executableFileName;
+        string exeFile = project.executableFileNameOf(configuration);
         return exeFile && exeFile.exists && exeFile.isFile && !canWrite(exeFile);
     }
 
@@ -4114,7 +4132,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         string[] dubAdditionalParams = projectSettings.getDubAdditionalParams(_settings, choice.toolchain);
 
         if ((buildOp == BuildOperation.Build || buildOp == BuildOperation.Rebuild || buildOp == BuildOperation.Clean || buildOp == BuildOperation.Run)
-                && executableInUse(project)) {
+                && executableInUse(project, choice.configuration.name)) {
             if (automatic) { // locked since autoBuildWaits() looked: try again
                 _autoBuildTimer = setTimer(AUTO_BUILD_DELAY);
                 return false;
@@ -4130,14 +4148,14 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         bool resultShown;
         void delegate() restoreIssues; // if the build was cancelled or didn't start: the messages of the last one
         // build errors / warnings marks in the Workspace Explorer: cleared when a build starts, set from the log when it ends
-        if (buildOp == BuildOperation.Build || buildOp == BuildOperation.Rebuild || buildOp == BuildOperation.Run
-                || buildOp == BuildOperation.Clean) {
+        if (buildOp.among(BuildOperation.Build, BuildOperation.Rebuild, BuildOperation.Run, BuildOperation.Clean,
+                BuildOperation.BuildTests)) {
             // messages of packages that aren't compiled again stay (#810), if they are built in the same way
             import std.array : join;
             import std.conv : to;
             import std.datetime.systime : Clock;
             immutable string params = [project.filename, choice.configuration.name,
-                choice.type.to!string, toolchain, arch, dubAdditionalParams.join("\n"),
+                buildOp == BuildOperation.BuildTests ? "tests" : choice.type.to!string, toolchain, arch, dubAdditionalParams.join("\n"),
                 textOfFile(project.filename)].join("\n"); // (its versions etc. also apply to its dependencies)
             // with the dependencies' versions and folders, which dub can write
             string buildSettings() { return params ~ "\n" ~ selectedVersions(project); }
@@ -4195,6 +4213,22 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                         _buildSucceeded = succeeded;
                     _lastBuiltProject = lastProject;
                 }
+            };
+        }
+
+        if (buildOp == BuildOperation.BuildTests) {
+            // DUB fails, as the test program ends at once: it's built if DUB has started it. The outermost listener: the others
+            // get the result of the build
+            import dlangide.builders.testresults : dubTookOption, testsRan;
+            BuildResultListener testsListener = listener;
+            listener = delegate(int result) {
+                string file = builtTests(project).file;
+                string log = to!string(_logPanel.compilerLogText);
+                if (file)
+                    _logPanel.logLine(testsRan(log, result) ? trMsg("MSG_TESTS_RAN") : trMsg("MSG_TESTS_BUILT", "file", file));
+                else if (dubTookOption(log))
+                    _logPanel.logLine(trMsg("MSG_TESTS_NEED_NEWER_DUB"));
+                testsListener(file ? 0 : result ? result : 1);
             };
         }
 
@@ -4266,7 +4300,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         if (_autoBuilder || _currentBackgroundOperation || isExecutionActive || _restartAfter || _restartProject)
             return true;
         Project project = currentWorkspace ? currentWorkspace.startupProject : null;
-        return project && executableInUse(project);
+        return project && executableInUse(project, project.projectConfiguration.name);
     }
 
     private void startAutoBuild() {
@@ -5709,7 +5743,7 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out 
         ACTION_RUN_WITH_RDMD);
 
     MenuItem debugItem = new MenuItem(new Action(23, "MENU_DEBUG"));
-    debugItem.add(ACTION_DEBUG_START, ACTION_DEBUG_START_NO_DEBUG,
+    debugItem.add(ACTION_DEBUG_START, ACTION_DEBUG_START_NO_DEBUG, ACTION_DEBUG_UNITTESTS,
         ACTION_DEBUG_CONTINUE, ACTION_DEBUG_STOP, ACTION_DEBUG_PAUSE,
         ACTION_DEBUG_RESTART,
         ACTION_DEBUG_STEP_INTO,

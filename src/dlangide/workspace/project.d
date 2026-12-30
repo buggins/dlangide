@@ -765,24 +765,125 @@ class Project : WorkspaceItem {
 
     /// return executable file name, or null if it's library project or executable is not found
     @property string executableFileName() {
+        return executableFileNameOf(projectConfiguration.name);
+    }
+
+    /// ditto, for a configuration that needn't be the selected one
+    string executableFileNameOf(string configuration) {
         if (!isExecutable)
             return null;
-        string exename = toUTF8(name);
-        exename = _projectFile.setting.getString("targetName", exename);
-        // TODO: use targetName
+        string exename = targetFile(_projectFile.setting, configuration, toUTF8(packageName));
         version (Windows) {
             exename = exename ~ ".exe";
         }
-        string targetPath = _projectFile.setting.getString("targetPath", null);
-        string exePath;
-        if (targetPath.length)
-            exePath = buildNormalizedPath(_filename.dirName, targetPath, exename); // int $targetPath directory
-        else
-            exePath = buildNormalizedPath(_filename.dirName, exename); // in project directory
-        return exePath;
+        return buildNormalizedPath(_filename.dirName, exename);
     }
 
-    /// working directory for running and debugging project
+    /// the program that DUB builds for a configuration, without extension: relative to the package's folder, or absolute.
+    /// The configuration's `targetName` and `targetPath` come before those of the package
+    private static string targetFile(Setting settings, string configuration, string packageName) {
+        import std.array : replace;
+        import std.path : buildPath;
+        string targetName = settings.getString("targetName", null);
+        string targetPath = settings.getString("targetPath", null);
+        Setting configs = settings.objectByPath("configurations");
+        if (configs && configs.isArray)
+            foreach (i; 0 .. cast(int)configs.length)
+                if (configs[i] && configs[i].isObject && configs[i].getString("name") == configuration) {
+                    targetName = configs[i].getString("targetName", targetName);
+                    targetPath = configs[i].getString("targetPath", targetPath);
+                    break;
+                }
+        if (!targetName.length)
+            targetName = packageName.replace(":", "_"); // a subpackage
+        return buildPath(targetPath, targetName);
+    }
+
+    unittest {
+        import std.path : buildPath;
+        auto settings = new Setting();
+        settings.parseJSON(`{"name": "a", "targetName": "main name", "targetPath": "out", "configurations": [{"name": "x",
+            "targetName": "other", "targetPath": "bin"}, {"name": "y"}, {"name": "z", "targetName": "last"}]}`);
+        assert(targetFile(settings, "x", "a") == buildPath("bin", "other"));
+        assert(targetFile(settings, "y", "a") == buildPath("out", "main name"));
+        assert(targetFile(settings, "z", "a") == buildPath("out", "last"));
+        assert(targetFile(settings, "default", "a") == buildPath("out", "main name"));
+        settings = new Setting();
+        settings.parseJSON(`{"name": "sub"}`);
+        assert(targetFile(settings, "default", "a:sub") == "a_sub");
+    }
+
+    /// a program with unit tests, and the folder DUB starts it in
+    static struct TestProgram {
+        string file; /// null: none
+        string dir;
+    }
+
+    /// the program that `dub test` has started; `printed`: its path as printed by DUB, relative to the `workingDirectory` of the
+    /// configuration it has used. That one isn't printed: it's the first one where the program exists
+    TestProgram findTestProgram(string printed) {
+        import std.path : absolutePath;
+        string base = dir.absolutePath;
+        string[] folders = testFolders(_projectFile.setting, base);
+        foreach (folder; folders) {
+            string file = buildNormalizedPath(folder, printed);
+            // the file can be found from a folder that doesn't exist, too: "missing/../a-test"
+            if (folder.exists && file.exists && file.isFile)
+                return TestProgram(file, folder);
+        }
+        return TestProgram(buildNormalizedPath(base, printed), base);
+    }
+
+    /// the folders `dub test` can start the tests in, in its order: a configuration "unittest" comes first
+    private static string[] testFolders(Setting settings, string packageDir) {
+        import std.algorithm : all, canFind;
+        import std.array : replace;
+        string[] res;
+        void add(string workingDirectory) {
+            string folder = buildNormalizedPath(packageDir, workingDirectory.replace("$PACKAGE_DIR", packageDir));
+            if (!res.canFind(folder))
+                res ~= folder;
+        }
+        // DUB doesn't use a configuration whose `platforms` are all other ones
+        static bool isUsed(Setting config) {
+            Setting platforms = config.objectByPath("platforms");
+            return !platforms || !platforms.isArray || !platforms.length || !platforms.strArray.all!(p => isForOtherSystem(p));
+        }
+        string common = settings.getString("workingDirectory", null);
+        Setting configs = settings.objectByPath("configurations");
+        if (configs && configs.isArray)
+            foreach (unittests; [true, false])
+                foreach (i; 0 .. cast(int)configs.length)
+                    if (configs[i] && configs[i].isObject && (configs[i].getString("name") == "unittest") == unittests
+                            && isUsed(configs[i]))
+                        add(configs[i].getString("workingDirectory", common));
+        add(common);
+        add(null);
+        return res;
+    }
+
+    unittest {
+        import std.path : absolutePath;
+        string base = "pkg".absolutePath;
+        string[] folders(string json) {
+            auto settings = new Setting();
+            settings.parseJSON(json);
+            return testFolders(settings, base);
+        }
+        assert(folders(`{"name": "a"}`) == [base]);
+        assert(folders(`{"name": "a", "workingDirectory": "run"}`) == [buildNormalizedPath(base, "run"), base]);
+        assert(folders(`{"workingDirectory": "$PACKAGE_DIR/run", "configurations": [{"name": "x", "workingDirectory": "x"},
+            {"name": "unittest"}]}`) == [buildNormalizedPath(base, "run"), buildNormalizedPath(base, "x"), base]);
+        // of another system
+        version (Windows)
+            enum OTHER = "linux", OWN = "windows-x86_64";
+        else
+            enum OTHER = "windows", OWN = "posix";
+        assert(folders(`{"configurations": [{"name": "o", "platforms": ["` ~ OTHER ~ `"], "workingDirectory": "o"},
+            {"name": "x", "platforms": ["` ~ OTHER ~ `", "` ~ OWN ~ `"], "workingDirectory": "x"}]}`)
+            == [buildNormalizedPath(base, "x"), base]);
+    }
+
     /// working directory for running and debugging project: from project settings if set
     /// (absolute, or relative to project directory), otherwise project directory
     @property string workingDirectory() {
