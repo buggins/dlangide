@@ -11,7 +11,7 @@ import std.uni : toLower;
 
 import dparse.ast;
 import dparse.lexer;
-import dparse.parser : parseModule;
+import dlangide.tools.d.parsecode : codeTokens, parseCode;
 import dparse.rollback_allocator : RollbackAllocator;
 
 import dlangide.tools.d.dcdreferences : LineIndex;
@@ -60,13 +60,10 @@ struct TypeDeclaration {
     parser recovers are listed.
 */
 TypeDeclaration[] collectTypes(string fileName, string text) {
-    LexerConfig config;
-    config.fileName = fileName;
     auto stringCache = StringCache(StringCache.defaultBucketCount);
-    const(Token)[] tokens = getTokensForParser(cast(ubyte[])text, config, &stringCache);
+    const(Token)[] tokens = codeTokens(text, stringCache, fileName);
     RollbackAllocator rba;
-    uint errors;
-    Module mod = parseModule(tokens, fileName, &rba, &ignoreParserMessage, &errors);
+    Module mod = parseCode(tokens, fileName, &rba);
     auto collector = new TypeCollector(fileName, text);
     if (mod.moduleDeclaration && mod.moduleDeclaration.moduleName) {
         string[] parts;
@@ -78,9 +75,6 @@ TypeDeclaration[] collectTypes(string fileName, string text) {
     }
     collector.visit(mod);
     return collector.types;
-}
-
-private void ignoreParserMessage(string fileName, size_t line, size_t column, string message, bool isError) {
 }
 
 private final class TypeCollector : ASTVisitor {

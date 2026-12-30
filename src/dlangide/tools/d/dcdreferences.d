@@ -16,7 +16,7 @@ import std.string : join;
 
 import dparse.ast;
 import dparse.lexer;
-import dparse.parser : parseModule;
+import dlangide.tools.d.parsecode : codeTokens, parseCode;
 import dparse.rollback_allocator : RollbackAllocator;
 import dsymbol.conversion : generateAutocompleteTrees, ScopeSymbolPair;
 import dsymbol.modulecache : ModuleCache;
@@ -94,9 +94,7 @@ string fileKey(string fileName) {
 
 /// the tokens of a D source text, for the parser
 const(Token)[] lexSource(string content, ref StringCache stringCache) {
-    LexerConfig config;
-    config.fileName = "";
-    return getTokensForParser(cast(ubyte[])content, config, &stringCache);
+    return codeTokens(content, stringCache);
 }
 
 /// the index in `tokens` of the identifier at `cursor` (a byte offset in it, or just after its end); -1 if none
@@ -253,13 +251,14 @@ struct LineIndex {
                 _starts ~= i + 1;
     }
 
-    /// line (0-based) and column (0-based, in code points) of a byte offset
+    /// line (0-based) and column (0-based, in code points) of a byte offset; of the end of the text if it is behind it, as the end
+    /// of half-typed code can be (see `parseCode`)
     void position(size_t offset, out int line, out int column) {
         auto upper = assumeSorted(_starts).upperBound(offset);
         size_t index = _starts.length - upper.length - 1;
         line = cast(int)index;
         column = 0;
-        for (size_t pos = _starts[index]; pos < offset; pos += codePointLength(_text, pos))
+        for (size_t pos = _starts[index]; pos < offset && pos < _text.length; pos += codePointLength(_text, pos))
             column++;
     }
 
@@ -331,8 +330,7 @@ struct FunctionRanges {
     /// parses the tokens (syntax errors are ignored: their functions are left out)
     static FunctionRanges collect(const(Token)[] tokens, string fileName) {
         RollbackAllocator rba;
-        uint errors;
-        Module mod = parseModule(tokens, fileName, &rba, &ignoreParserMessage, &errors);
+        Module mod = parseCode(tokens, fileName, &rba);
         auto collector = new FunctionCollector;
         collector.visit(mod);
         FunctionRanges res;
@@ -389,10 +387,6 @@ struct FunctionRanges {
             if (r.nameOffset == nameOffset && r.followable)
                 return r.name;
         return null;
-    }
-
-    private static void ignoreParserMessage(string fileName, size_t line, size_t column, string message,
-            bool isError) {
     }
 
     private static class FunctionCollector : ASTVisitor {
