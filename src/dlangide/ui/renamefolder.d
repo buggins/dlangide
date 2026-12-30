@@ -20,7 +20,7 @@ import dlangide.tools.d.dcdreferences : normalizedFileName, sameFile, withoutByt
 import dlangide.tools.d.renamemodule;
 import dlangide.ui.dsourceedit : DSourceEdit;
 import dlangide.ui.messages : trMsg;
-import dlangide.ui.renamefile : FileRename, isDModuleExtension, mentionsFile;
+import dlangide.ui.renamefile : FileRename, isDModuleExtension, mentionsFile, savingDamages;
 
 /// true if `path` is the folder `dir` or in it, at any depth (normalized paths; case-insensitive where the file
 /// system usually is)
@@ -379,12 +379,14 @@ class FolderRename : FileRename {
                 showError(trMsg("RENAME_FILE_CHANGED", "file", name));
                 return;
             }
-        }
-        foreach (c; _changes)
-            if (!unchanged(c)) {
-                showError(trMsg("RENAME_FILE_CHANGED", "file", toUTF32(c.fileName.baseName)));
+            if (savingDamages(ed.filename)) {
+                showError(trMsg("RENAME_DAMAGES", "file", name));
                 return;
             }
+        }
+        foreach (c; _changes)
+            if (!canChange(c))
+                return;
         if (moving && !createFolders(_newPath.dirName))
             return;
         try {
