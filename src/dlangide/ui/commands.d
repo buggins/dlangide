@@ -118,6 +118,10 @@ enum IDEActions : int {
     OpenType,
     CallTree,
     RenameSymbol,
+    /// the imports of the D file in the editor (#902)
+    OrganizeImports,
+    AddMissingImport,
+    SortImports,
     /// File > Open recent: the submenu (no `stringParam`) and its workspaces (#119)
     FileOpenRecent,
     /// Window > Next tab / Previous tab, Ctrl+1..9 (#141)
@@ -177,7 +181,8 @@ const Action ACTION_FILE_NEW_SOURCE_FILE = new Action(IDEActions.FileNew, "MENU_
 const Action ACTION_FILE_NEW_PROJECT = new Action(IDEActions.FileNewProject, "MENU_FILE_NEW_PROJECT"c);
 const Action ACTION_FILE_NEW_WORKSPACE = new Action(IDEActions.FileNewWorkspace, "MENU_FILE_NEW_WORKSPACE"c);
 const Action ACTION_FILE_OPEN = new Action(IDEActions.FileOpen, "MENU_FILE_OPEN"c, "document-open", KeyCode.KEY_O, KeyFlag.Control);
-const Action ACTION_FILE_OPEN_WORKSPACE = new Action(IDEActions.FileOpenWorkspace, "MENU_FILE_OPEN_WORKSPACE"c, null, KeyCode.KEY_O, KeyFlag.Control | KeyFlag.Shift);
+const Action ACTION_FILE_OPEN_WORKSPACE = withTwoSteps(new Action(IDEActions.FileOpenWorkspace, "MENU_FILE_OPEN_WORKSPACE"c, null),
+    KeyCode.KEY_K, KeyCode.KEY_O); // as VS Code's Open Folder
 /// File > Open recent; its items are clones with the workspace file in `stringParam` (#119)
 const Action ACTION_FILE_OPEN_RECENT = new Action(IDEActions.FileOpenRecent, "MENU_FILE_OPEN_RECENT"c);
 /// File > Recently closed files; its items are clones with the file in `stringParam` (#331)
@@ -328,6 +333,10 @@ const Action ACTION_QUICK_OUTLINE = (new Action(IDEActions.QuickOutline, "QUICK_
 const Action ACTION_CALL_TREE = (new Action(IDEActions.CallTree, "CALL_TREE"c, ""c, KeyCode.KEY_H, KeyFlag.Control | KeyFlag.Alt)).disableByDefault();
 /// rename the symbol at the cursor and its references in the workspace (#759); F2 as in VS Code
 const Action ACTION_RENAME_SYMBOL = (new Action(IDEActions.RenameSymbol, "RENAME_SYMBOL"c, ""c, KeyCode.F2, 0)).disableByDefault();
+/// adds a missing import and sorts them (#902); Ctrl+Shift+O as in Eclipse
+const Action ACTION_ORGANIZE_IMPORTS = (new Action(IDEActions.OrganizeImports, "ORGANIZE_IMPORTS"c, ""c, KeyCode.KEY_O, KeyFlag.Control | KeyFlag.Shift)).disableByDefault();
+const Action ACTION_ADD_MISSING_IMPORT = (new Action(IDEActions.AddMissingImport, "ADD_MISSING_IMPORT"c)).disableByDefault();
+const Action ACTION_SORT_IMPORTS = (new Action(IDEActions.SortImports, "SORT_IMPORTS"c)).disableByDefault();
 const Action ACTION_GET_COMPLETIONS = (new Action(IDEActions.GetCompletionSuggestions,  "SHOW_COMPLETIONS"c, ""c, KeyCode.KEY_G, KeyFlag.Control|KeyFlag.Shift)).addAccelerator(KeyCode.SPACE, KeyFlag.Control).disableByDefault();
 const Action ACTION_GET_PAREN_COMPLETION = (new Action(IDEActions.GetParenCompletion,  "SHOW_PAREN_COMPLETION"c, ""c, KeyCode.SPACE, KeyFlag.Control|KeyFlag.Shift)).disableByDefault();
 const Action ACTION_GO_TO_LINE = (new Action(IDEActions.GotoLine,  "GO_TO_LINE"c, ""c, KeyCode.KEY_L,  KeyFlag.Control|KeyFlag.Option)).disableByDefault();
@@ -377,6 +386,9 @@ const Action[] STD_IDE_ACTIONS = [
     ACTION_FIND_REFERENCES,
     ACTION_CALL_TREE,
     ACTION_RENAME_SYMBOL,
+    ACTION_ORGANIZE_IMPORTS,
+    ACTION_ADD_MISSING_IMPORT,
+    ACTION_SORT_IMPORTS,
     ACTION_OPEN_TYPE,
     ACTION_QUICK_OUTLINE,
     ACTION_GET_COMPLETIONS,
@@ -388,6 +400,13 @@ const Action[] STD_IDE_ACTIONS = [
     ACTION_GO_TO_PREV_ERROR,
     ACTION_FIND_TEXT,
 ] ~ ACTION_WINDOW_SELECT_TABS;
+
+/// with the default shortcut Ctrl+`first` Ctrl+`second`; on macOS also with Cmd, as `Action` does it for those with one step
+private Action withTwoSteps(Action action, uint first, uint second) {
+    version (OSX)
+        action.addAccelerator(Accelerator(first, KeyFlag.Command, second, KeyFlag.Command));
+    return action.addAccelerator(Accelerator(first, KeyFlag.Control, second, KeyFlag.Control));
+}
 
 /// a default shortcut that was changed (#731): `shortcuts.json` saved with it still has it
 private struct RetiredShortcut {
@@ -402,6 +421,7 @@ private immutable RetiredShortcut[] RETIRED_SHORTCUTS = [
     RetiredShortcut("IDEActions.DebugStart", "F5"), // until 2015: Ctrl+Shift+F5 since
     RetiredShortcut("IDEActions.GetCompletionSuggestions", "Shift+G"), // until 2015: typing G opened completion
     RetiredShortcut("IDEActions.GetCompletionSuggestions", "Ctrl+Shift+G"), // Ctrl+Space added later
+    RetiredShortcut("IDEActions.FileOpenWorkspace", "Ctrl+Shift+O"), // Organize imports has it since #902
     RetiredShortcut("IDEActions.GoToDefinition", "Ctrl+G"), // F12 added later
 ];
 
@@ -417,7 +437,7 @@ bool updateShortcutSettings(Setting settings, const(Action)[] actions) {
     bool changed;
     foreach (r; RETIRED_SHORTCUTS) {
         Setting s = settings[r.action];
-        if (s && !s.isArray && s.str == r.value) {
+        if (s && (s.isArray ? s.length > 0 && textsOf(s) == macDefault(r.value) : s.str == r.value)) {
             settings.remove(r.action);
             changed = true;
         }
@@ -440,36 +460,52 @@ bool updateShortcutSettings(Setting settings, const(Action)[] actions) {
     return changed;
 }
 
-/// whether a saved action has the shortcut `key` that isn't one of its defaults: the user, or a preset, chose it.
+private string[] textsOf(Setting array) {
+    string[] res;
+    foreach (i; 0 .. array.length)
+        res ~= array[cast(int)i].str;
+    return res;
+}
+
+/// how a default with Ctrl was saved on macOS, where the action has one with Cmd, too (#902); null for others
+private string[] macDefault(string value) {
+    Accelerator key;
+    if (!key.parse(value) || !(key.keyFlags & KeyFlag.Control))
+        return null;
+    return [Accelerator(key.keyCode, (key.keyFlags & ~KeyFlag.Control) | KeyFlag.Command).toString, value];
+}
+
+/// whether a saved action has the shortcut `key`, or one that hides it (#902), that isn't one of its defaults: the user, or a preset, chose it.
 /// Actions with the same default, for different widgets, don't take it from each other
 private bool isChosenShortcut(Setting settings, const(Action)[] actions, const Accelerator key) {
+    import dlangide.ui.shortcutmodel : hidesShortcut;
     import std.algorithm.searching : canFind;
 
-    bool has(Setting value) {
-        Accelerator saved;
-        return !value.isArray && saved.parse(value.str) && saved == key;
-    }
-    foreach (name, value; settings.map) {
-        bool found = has(value);
-        if (value.isArray)
-            foreach (i; 0 .. value.length)
-                found = found || has(value[cast(int)i]);
-        if (found && !actions.canFind!(a => actionIdToName(a.id) == name && a.accelerators.canFind(key)))
-            return true;
-    }
+    foreach (name, value; settings.map)
+        foreach (text; value.isArray ? textsOf(value) : [value.str]) {
+            Accelerator saved;
+            if (saved.parse(text) && (saved == key || hidesShortcut(saved, key))
+                    && !actions.canFind!(a => actionIdToName(a.id) == name && a.accelerators.canFind(saved)))
+                return true;
+        }
     return false;
 }
 
 /// Writes the shortcuts of an action, at least one, as `shortcuts.json` has them: one as a text, several as an array.
 /// One that is also an old default is written as an array: `updateShortcutSettings()` takes only a text for the default
-/// of that time, and would drop what the user has chosen (#817)
+/// of that time, and would drop what the user has chosen (#817). A pair as `macDefault` has it is written the other way round
 void writeShortcuts(Setting settings, string name, const(Accelerator)[] shortcuts) {
     string[] values;
     foreach (key; shortcuts)
         values ~= key.toString;
     bool retired;
-    foreach (r; RETIRED_SHORTCUTS)
-        retired = retired || (r.action == name && values == [r.value]);
+    foreach (r; RETIRED_SHORTCUTS) {
+        if (r.action != name)
+            continue;
+        retired = retired || values == [r.value];
+        if (values.length == 2 && values == macDefault(r.value))
+            values = [values[1], values[0]];
+    }
     if (values.length == 1 && !retired)
         settings[name] = values[0];
     else
@@ -534,6 +570,48 @@ unittest {
     added["IDEActions.DebugStart"] = "Ctrl+Shift+F5";
     assert(updateShortcutSettings(added, [ACTION_DEBUG_START, ACTION_DEBUG_CONTINUE]));
     assert(added["IDEActions.DebugContinue"].str == "F5");
+}
+
+// "Open workspace" gave its shortcut to Organize imports (#902)
+unittest {
+    const(Action)[] actions = [ACTION_FILE_OPEN_WORKSPACE, ACTION_ORGANIZE_IMPORTS];
+    enum string open = "IDEActions.FileOpenWorkspace", organize = "IDEActions.OrganizeImports";
+    static string last(Setting s) {
+        return s.isArray ? textsOf(s)[$ - 1] : s.str; // on macOS after the one with Cmd
+    }
+    foreach (saved; [["Ctrl+Shift+O"], macDefault("Ctrl+Shift+O")]) {
+        auto old = new Setting();
+        if (saved.length == 1)
+            old[open] = saved[0];
+        else
+            old[open] = saved;
+        assert(updateShortcutSettings(old, actions) && last(old[open]) == "Ctrl+K Ctrl+O" && last(old[organize]) == "Ctrl+Shift+O");
+        assert(!updateShortcutSettings(old, actions));
+        // chosen by the user later
+        Accelerator[] keys;
+        foreach (text; saved) {
+            Accelerator key;
+            assert(key.parse(text));
+            keys ~= key;
+        }
+        auto chosen = new Setting();
+        writeShortcuts(chosen, open, keys);
+        updateShortcutSettings(chosen, actions);
+        assert(textsOf(chosen[open]).length == saved.length && last(chosen[open]).length);
+    }
+    // removed by the user
+    auto removed = new Setting();
+    string[] none;
+    removed["IDEActions.DebugStart"] = none;
+    updateShortcutSettings(removed, [ACTION_DEBUG_START]);
+    assert(removed["IDEActions.DebugStart"].isArray && !removed["IDEActions.DebugStart"].length);
+    // Ctrl+K alone would not work any more
+    auto eclipse = new Setting();
+    eclipse["EditorActions.FindNext"] = "Ctrl+K";
+    eclipse[open] = "Ctrl+Shift+O";
+    assert(updateShortcutSettings(eclipse, actions) && last(eclipse[organize]) == "Ctrl+Shift+O");
+    version (OSX) {} else
+        assert(eclipse[open].str == NO_SHORTCUT);
 }
 
 // an added action doesn't take a shortcut that the user gave to another one (#326)

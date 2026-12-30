@@ -10,6 +10,8 @@
         "IDEActions.DebugRunToCursor": "Ctrl+F10",
         "IDEActions.GoToDefinition": "F12",
         "IDEActions.RenameSymbol": "Ctrl+R Ctrl+R",
+        "IDEActions.OrganizeImports": "Ctrl+R Ctrl+G",
+        "IDEActions.FileOpenWorkspace": "Ctrl+Shift+O",
         "IDEActions.OpenType": ["Ctrl+T", "Ctrl+,"],
         "IDEActions.CallTree": "Ctrl+K Ctrl+T",
         "IDEActions.GetDocComments": "Ctrl+K Ctrl+I",

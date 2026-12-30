@@ -34,6 +34,7 @@ import dlangide.ui.newproject;
 import dlangide.ui.dsourceedit;
 import dlangide.ui.messages;
 import dlangide.ui.homescreen;
+import dlangide.ui.imports : ImportCommands, ImportSources;
 import dlangide.tools.executables : executableExists, toolPath;
 import dlangide.ui.settings;
 import dlangide.ui.shortcutmodel : checkShortcut, createShortcutModel, ShortcutCheck, ShortcutModel;
@@ -2527,6 +2528,18 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 case IDEActions.RenameSymbol:
                     renameSymbol();
                     return true;
+                case IDEActions.OrganizeImports:
+                    if (DSourceEdit ed = currentEditor)
+                        importCommands.organize(ed);
+                    return true;
+                case IDEActions.AddMissingImport:
+                    if (DSourceEdit ed = currentEditor)
+                        importCommands.addMissing(ed);
+                    return true;
+                case IDEActions.SortImports:
+                    if (DSourceEdit ed = currentEditor)
+                        importCommands.sort(ed);
+                    return true;
                 case IDEActions.QuickOutline:
                     showQuickOutline();
                     return true;
@@ -4997,6 +5010,43 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         return res;
     }
 
+    private ImportCommands _importCommands;
+
+    /// Organize imports, Add missing import, Sort imports (#902)
+    protected ImportCommands importCommands() {
+        if (!_importCommands)
+            _importCommands = new ImportCommands((string tabId) {
+                DSourceEdit ed = cast(DSourceEdit)_tabs.tabBody(tabId);
+                return ed is currentEditor ? ed : null;
+            }, &importSources, () => dcdInterface);
+        return _importCommands;
+    }
+
+    /// where the module for a name in `ed` is searched
+    private ImportSources importSources(DSourceEdit ed) {
+        import dlangide.tools.d.dcdreferences : fileKey, normalizedFileName, sameFile;
+        import std.algorithm : canFind;
+        ImportSources res;
+        string file = normalizedFileName(ed.filename);
+        KnownFolders all = {isUnlimited: true}; // the limits are for AI agents
+        if (Project[] projects = currentWorkspace ? projectsToEdit(file, mcpEditableProjects(), all) : null) {
+            McpSources sources = mcpSourcesOf(projects, all);
+            res = ImportSources(sources.files, sources.importPaths, sources.libraryFiles);
+        } else {
+            res.importPaths = ed.importPaths(_settings);
+            if (!res.importPaths.length && currentWorkspace && currentWorkspace.startupProject)
+                res.importPaths = currentWorkspace.startupProject.builderSourcePaths(_settings);
+            if (!res.importPaths.length)
+                res.importPaths = compilerImportPathsCache.getImportPathsFor("default");
+        }
+        if (!res.files.canFind!(f => sameFile(f, file)))
+            res.files ~= file;
+        foreach (other; allOpenedEditors())
+            if (other.isDSourceFile && (other is ed || other.content.modified))
+                res.texts[fileKey(normalizedFileName(other.filename))] = std.utf.toUTF8(other.text);
+        return res;
+    }
+
     McpSources mcpSources() {
         return mcpSourcesOf(currentWorkspace.projects);
     }
@@ -6136,6 +6186,8 @@ package MenuItem createMainMenuItems(out MenuItem projectConfigurationItem, out 
     MenuItem editItemAdvanced = new MenuItem(new Action(221, "MENU_EDIT_ADVANCED"));
     editItemAdvanced.add(ACTION_EDIT_INDENT, ACTION_EDIT_UNINDENT, ACTION_EDIT_TOGGLE_LINE_COMMENT, ACTION_EDIT_TOGGLE_BLOCK_COMMENT);
     editItem.add(editItemAdvanced);
+    editItem.add(ACTION_ORGANIZE_IMPORTS, ACTION_ADD_MISSING_IMPORT, ACTION_SORT_IMPORTS);
+    editItem.addSeparator();
     editItem.add(ACTION_EDIT_PREFERENCES);
 
     MenuItem viewItem = new MenuItem(new Action(3, "MENU_VIEW"));

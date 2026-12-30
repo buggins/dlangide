@@ -332,7 +332,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         res.add(ACTION_EDIT_COPY, ACTION_EDIT_PASTE, ACTION_EDIT_CUT, ACTION_EDIT_UNDO,
                 ACTION_EDIT_REDO, ACTION_EDIT_INDENT, ACTION_EDIT_UNINDENT, ACTION_EDIT_TOGGLE_LINE_COMMENT,
                 ACTION_GET_COMPLETIONS, ACTION_GO_TO_DEFINITION, ACTION_FIND_REFERENCES, ACTION_CALL_TREE,
-                ACTION_RENAME_SYMBOL, ACTION_DEBUG_TOGGLE_BREAKPOINT, ACTION_DEBUG_RUN_TO_CURSOR,
+                ACTION_RENAME_SYMBOL, ACTION_ORGANIZE_IMPORTS, ACTION_ADD_MISSING_IMPORT, ACTION_DEBUG_TOGGLE_BREAKPOINT, ACTION_DEBUG_RUN_TO_CURSOR,
                 ACTION_DEBUG_ADD_WATCH);
         return res;
     }
@@ -546,6 +546,48 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         while (end < lineText.length && isIdentMiddleChar(lineText[end]))
             end++;
         return lineText[start .. end];
+    }
+
+    /// true if the name at `position` is in a comment, string or character literal
+    bool isInCommentOrString(TextPosition position) {
+        dstring line = content.line(position.line);
+        if (position.pos >= line.length || !isIdentMiddleChar(line[position.pos]))
+            position.pos--; // right after the name
+        return position.pos >= 0 && isNoCompletionToken(content.tokenProp(position));
+    }
+
+    private ulong _briefMessageTimer;
+    private string _briefMessage;
+    /// shown by the timer; empty: it hides the message
+    private dstring _laterMessage;
+
+    /// a message below the text that goes away after some seconds
+    void showBriefMessage(string id, dstring message) {
+        enum int DURATION = 6000;
+        hideBriefMessage();
+        showMessage(id, message, EditorMessageKind.Info, null, EditorPanelPosition.Bottom, true).dismissOnEscape = true;
+        _briefMessage = id;
+        _briefMessageTimer = setTimer(DURATION);
+    }
+
+    /// a message below the text, if `hideBriefMessage` isn't called soon; it stays until then
+    void showMessageLater(string id, dstring message) {
+        enum int DELAY = 500;
+        hideBriefMessage();
+        _briefMessage = id;
+        _laterMessage = message;
+        _briefMessageTimer = setTimer(DELAY);
+    }
+
+    /// also the message that `showMessageLater` hasn't shown yet
+    void hideBriefMessage() {
+        if (_briefMessageTimer)
+            cancelTimer(_briefMessageTimer);
+        _briefMessageTimer = 0;
+        _laterMessage = null;
+        if (_briefMessage.length)
+            hideMessage(_briefMessage);
+        _briefMessage = null;
     }
 
     void insertCompletion(dstring completionText) {
@@ -1394,6 +1436,9 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             case IDEActions.FindReferences:
             case IDEActions.CallTree:
             case IDEActions.RenameSymbol:
+            case IDEActions.OrganizeImports:
+            case IDEActions.AddMissingImport:
+            case IDEActions.SortImports:
             case IDEActions.GetCompletionSuggestions:
             case IDEActions.GetDocComments:
             case IDEActions.GetParenCompletion:
@@ -1540,7 +1585,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         window.update();
     }
 
-    protected CompletionPopupMenu _completionPopupMenu;
+    protected CaretPopupMenu _completionPopupMenu;
     protected PopupWidget _completionPopup;
 
     dstring identPrefixUnderCursor() {
@@ -1563,6 +1608,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
     /// closes the doc comments / call tips popup and the completion popup, and drops a pending completion request:
     /// the editor is hidden (another tab selected, #141); neither popup would follow it
     void closePopups() {
+        hideBriefMessage();
         cancelIssueTooltip();
         cancelDefinitionPreview();
         closeDocsPopup();
@@ -1571,7 +1617,7 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             closeCompletionPopup(_completionPopupMenu);
     }
 
-    void closeCompletionPopup(CompletionPopupMenu completion) {
+    void closeCompletionPopup(CaretPopupMenu completion) {
         if (!_completionPopup || _completionPopupMenu !is completion)
             return;
         _completionPopup.close();
@@ -1606,9 +1652,17 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             return;
         }
 
-        dstring prefix = identPrefixUnderCursor();
-        _completionPopupMenu = new CompletionPopupMenu(this, suggestions, icons, prefix);
+        showCaretPopup(new CompletionPopupMenu(this, suggestions, icons, identPrefixUnderCursor()));
+    }
 
+    /// a list at the caret; `chosen` gets the index of the selected item, after the list is closed
+    void showChoicePopup(dstring[] items, void delegate(size_t index) chosen) {
+        closePopups();
+        showCaretPopup(new ChoicePopupMenu(this, items, chosen));
+    }
+
+    private void showCaretPopup(CaretPopupMenu menu) {
+        _completionPopupMenu = menu;
         int yOffset = font.height;
         int popupPositionX = textPosToClient(_caretPos).left + left + _leftPaneWidth;
         int popupPositionY = textPosToClient(_caretPos).top + top + margins.top;
@@ -1675,6 +1729,14 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
             _completionTimerId = 0;
             if (!_completionPopup)
                 window.dispatchAction(ACTION_GET_COMPLETIONS, this);
+        }
+        if (id == _briefMessageTimer) {
+            _briefMessageTimer = 0;
+            if (_laterMessage.length)
+                showMessage(_briefMessage, _laterMessage, EditorMessageKind.Info, null, EditorPanelPosition.Bottom);
+            else
+                hideBriefMessage();
+            return false;
         }
         if (id == _previewTimer) {
             _previewTimer = 0;
@@ -2077,24 +2139,13 @@ unittest {
     assert(!isNoCompletionToken(0)); // no syntax highlight
 }
 
-class CompletionPopupMenu : PopupMenu {
-    protected dstring _initialPrefix;
-    protected dstring _prefix;
-    protected dstring[] _suggestions;
-    protected string[] _icons;
-    protected MenuItem _items;
+/// a menu that `DSourceEdit` shows at the caret
+class CaretPopupMenu : PopupMenu {
     protected DSourceEdit _editor;
-    this(DSourceEdit editor, dstring[] suggestions, string[] icons, dstring initialPrefix) {
-        _initialPrefix = initialPrefix;
-        _prefix = initialPrefix.dup;
+
+    this(DSourceEdit editor, MenuItem items) {
+        super(items);
         _editor = editor;
-        _suggestions = suggestions;
-        _icons = icons;
-        _items = updateItems();
-        super(_items);
-        menuItemAction = _editor;
-        //maxHeight(400);
-        selectItem(0);
     }
 
     Point fullContentSizeWithBorders() {
@@ -2106,6 +2157,54 @@ class CompletionPopupMenu : PopupMenu {
     /// width of the vertical scrollbar shown when the items don't fit the height, after fullContentSizeWithBorders (#579)
     @property int scrollbarWidth() {
         return _scrollbar ? _scrollbar.measuredWidth : 0;
+    }
+}
+
+/// see `DSourceEdit.showChoicePopup`
+private class ChoicePopupMenu : CaretPopupMenu {
+    this(DSourceEdit editor, dstring[] items, void delegate(size_t index) chosen) {
+        MenuItem menu = new MenuItem();
+        foreach (i, item; items) {
+            auto action = new Action(IDEActions.InsertCompletion, item);
+            action.longParam = i;
+            menu.add(action);
+        }
+        menu.updateActionState(editor);
+        super(editor, menu);
+        menuItemAction = delegate(const Action a) {
+            immutable size_t index = cast(size_t)a.longParam;
+            editor.window.executeInUiThread(() => chosen(index));
+            return true;
+        };
+        selectItem(0);
+    }
+
+    override bool onKeyEvent(KeyEvent event) {
+        if (event.keyCode == KeyCode.ESCAPE) {
+            _editor.closeCompletionPopup(this);
+            return true;
+        }
+        return super.onKeyEvent(event);
+    }
+}
+
+class CompletionPopupMenu : CaretPopupMenu {
+    protected dstring _initialPrefix;
+    protected dstring _prefix;
+    protected dstring[] _suggestions;
+    protected string[] _icons;
+    protected MenuItem _items;
+    this(DSourceEdit editor, dstring[] suggestions, string[] icons, dstring initialPrefix) {
+        _initialPrefix = initialPrefix;
+        _prefix = initialPrefix.dup;
+        _editor = editor;
+        _suggestions = suggestions;
+        _icons = icons;
+        _items = updateItems();
+        super(editor, _items);
+        menuItemAction = _editor;
+        //maxHeight(400);
+        selectItem(0);
     }
 
     MenuItem updateItems() {
@@ -2260,6 +2359,7 @@ unittest {
     auto on = new Breakpoint(), off = new Breakpoint();
     off.enabled = false;
     foreach (id; [IDEActions.GoToDefinition, IDEActions.FindReferences, IDEActions.CallTree, IDEActions.RenameSymbol,
+            IDEActions.OrganizeImports, IDEActions.AddMissingImport, IDEActions.SortImports,
             IDEActions.GetCompletionSuggestions, IDEActions.GetDocComments,
             IDEActions.GetParenCompletion, IDEActions.DebugToggleBreakpoint, IDEActions.DebugAddWatch]) {
         assert(enabled(id, true, null) && enabled(id, true, on) && enabled(id, true, off));

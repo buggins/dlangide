@@ -8,6 +8,8 @@ import dlangide.tools.realpath : realPath;
 struct KnownFolders {
     /// without symbolic links
     private string[] _folders;
+    /// for the user's own commands: all folders that exist
+    bool isUnlimited;
 
     /// those that don't exist are left out
     void add(const(string)[] folders) {
@@ -20,7 +22,7 @@ struct KnownFolders {
     /// `folder` exists and is one of these or in one, after following links
     bool contains(string folder) const {
         string real_ = folder.length ? realPath(folder) : null;
-        return real_ && isKnown(real_);
+        return real_ && (isUnlimited || isKnown(real_));
     }
 
     private bool isKnown(string real_) const {

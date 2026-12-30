@@ -284,6 +284,157 @@ ImportEdit addImport(string text, string moduleName, string symbol, bool selecti
     return insertion(text, startOfCode(text, imports.scriptLineEnd), line ~ nl ~ nl);
 }
 
+/// true if the name at `offset`, or right before it, can't need an import: it is in an import or in the module declaration, a label,
+/// the name of an argument, or a word that only D itself knows there: `scope(exit)`, `version(Posix)`, `@safe`
+bool needsNoImport(string text, size_t offset) {
+    import dparse.lexer : IdType, tok;
+    import std.algorithm : among;
+    const tokens = tokensOf(text);
+    bool isInImport;
+    foreach (n, ref t; tokens) {
+        if (t.type == tok!"identifier" && offset >= t.index && offset <= t.index + t.text.length) {
+            IdType before(size_t count) {
+                return n >= count ? tokens[n - count].type : tok!";";
+            }
+            immutable IdType previous = before(1);
+            if (isInImport)
+                return true;
+            if (previous == tok!"(" && before(2).among(tok!"scope", tok!"version", tok!"debug", tok!"pragma", tok!"extern", tok!"__traits"))
+                return true;
+            if ((previous == tok!"=" && before(2).among(tok!"version", tok!"debug"))
+                    || previous.among(tok!"goto", tok!"break", tok!"continue"))
+                return true;
+            if (previous == tok!"@" && t.text.among("safe", "trusted", "system", "nogc", "property", "disable", "live"))
+                return true;
+            return n + 1 < tokens.length && tokens[n + 1].type == tok!":"
+                && previous.among(tok!";", tok!"{", tok!"}", tok!"(", tok!",");
+        }
+        if (t.index >= offset)
+            break;
+        if (t.type.among(tok!";", tok!"{", tok!"}"))
+            isInImport = false;
+        else if (t.type == tok!"module" || (t.type == tok!"import" && (n + 1 == tokens.length || tokens[n + 1].type != tok!"("))) // not a file's text
+            isInImport = true;
+    }
+    return false;
+}
+
+private auto tokensOf(string text) {
+    import dparse.lexer : getTokensForParser, LexerConfig, StringCache;
+    LexerConfig config;
+    auto stringCache = StringCache(StringCache.defaultBucketCount);
+    auto tokens = getTokensForParser(cast(ubyte[])text.dup, config, &stringCache);
+    foreach (ref t; tokens)
+        t.text = t.text.idup; // the cache is gone after this
+    return tokens;
+}
+
+/// true if an import makes `name` known at `offset`: one at module level, or one before it in the blocks around it, also if it is only
+/// for a `version` or `static if`. `offers`: whether a module has the name
+bool isImportedAt(string text, size_t offset, string name, scope bool delegate(string moduleName) offers) {
+    import dparse.lexer : tok;
+    static struct Block {
+        bool opensScope;
+        bool hasImport;
+    }
+    const tokens = tokensOf(text);
+    Block[] blocks = [Block(true)];
+    size_t scopes = 1;
+    bool res;
+    bool isAfter;
+    foreach (n, ref t; tokens) {
+        if (!isAfter && t.index >= offset) {
+            isAfter = true;
+            res = blocks[$ - 1].hasImport;
+        }
+        if (t.type == tok!"{") {
+            immutable bool opensScope = !isConditional(tokens[0 .. n]);
+            blocks ~= Block(opensScope, blocks[$ - 1].hasImport);
+            scopes += opensScope;
+        } else if (t.type == tok!"}" && blocks.length > 1) {
+            immutable Block closed = blocks[$ - 1];
+            blocks.length--;
+            scopes -= closed.opensScope;
+            if (!closed.opensScope)
+                blocks[$ - 1].hasImport |= closed.hasImport;
+        } else if (t.type == tok!"import" && !isStatic(tokens[0 .. n]) && importHas(tokens[n + 1 .. $], name, offers)) {
+            if (scopes == 1) // for the whole file
+                return true;
+            blocks[$ - 1].hasImport = true;
+        }
+    }
+    return isAfter ? res : blocks[$ - 1].hasImport;
+}
+
+/// `before`: the tokens before a `{`: those of `version`, `debug`, `static if` and `else` open no scope
+private bool isConditional(Token)(const(Token)[] before) {
+    import dparse.lexer : tok;
+    if (!before.length)
+        return false;
+    if (before[$ - 1].type == tok!"else" || before[$ - 1].type == tok!"debug")
+        return true;
+    if (before[$ - 1].type != tok!")")
+        return false;
+    size_t open;
+    foreach_reverse (i, ref t; before) {
+        if (t.type == tok!")")
+            open++;
+        else if (t.type == tok!"(" && --open == 0) {
+            if (i > 0 && (before[i - 1].type == tok!"version" || before[i - 1].type == tok!"debug"))
+                return true;
+            return i > 1 && before[i - 1].type == tok!"if" && before[i - 2].type == tok!"static";
+        }
+    }
+    return false;
+}
+
+/// `before`: the tokens before an `import`
+private bool isStatic(Token)(const(Token)[] before) {
+    import dparse.lexer : tok;
+    foreach_reverse (ref t; before) {
+        if (t.type == tok!"static")
+            return true;
+        if (!isProtection(t.type))
+            break;
+    }
+    return false;
+}
+
+/// `tokens`: after `import`
+private bool importHas(Token)(const(Token)[] tokens, string name, scope bool delegate(string moduleName) offers) {
+    import dparse.lexer : tok;
+    string moduleName;
+    bool isRenamed;
+    foreach (i, ref part; tokens) {
+        if (part.type == tok!"identifier")
+            moduleName ~= part.text;
+        else if (part.type == tok!".")
+            moduleName ~= ".";
+        else if (part.type == tok!"=") { // f = std.file
+            isRenamed = true;
+            moduleName = null;
+        } else if (part.type == tok!":") {
+            foreach (k, ref symbol; tokens[i + 1 .. $]) {
+                if (symbol.type == tok!";")
+                    break;
+                // `name = original`: the original isn't known
+                if (symbol.type == tok!"identifier" && symbol.text == name && tokens[i + k].type != tok!"=")
+                    return true;
+            }
+            return false;
+        } else if (part.type == tok!"," || part.type == tok!";") {
+            if (!isRenamed && moduleName.length && offers(moduleName))
+                return true;
+            if (part.type == tok!";")
+                return false;
+            moduleName = null;
+            isRenamed = false;
+        } else
+            return false; // import("file")
+    }
+    return false;
+}
+
 /// how many of the first names are the same: 2 for "std.algorithm.sorting" and "std.algorithm"
 private size_t commonNames(string a, string b) {
     import std.algorithm : splitter;
@@ -451,4 +602,34 @@ unittest {
         assert(addImport(broken, "m", "x", false).error && sortImports(broken).error && !add(broken), broken);
     assert(add("enum b = is(x == module);\n") == "import m;\n\nenum b = is(x == module);\n");
     assert(!addImport("deprecated(\"x\") module foo /* c */ ;\n", "m", "x", false).error);
+}
+
+unittest {
+    // `|`: the offset
+    static bool noImport(string marked) {
+        import std.string : indexOf;
+        immutable size_t at = marked.indexOf('|');
+        return needsNoImport(marked[0 .. at] ~ marked[at + 1 .. $], at);
+    }
+    foreach (text; ["module m.|n;", "import |a.b;", "import a, b|;", "import a : na|me;", "void f() { import |d; }", "@safe import e|;",
+            "scope(|exit) x();", "version(Po|six) {}", "debug (|a) {}", "pragma(|msg, a);", "extern(|C) int i;", "enum e = __traits(|compiles, a);",
+            "version = |X;", "@sa|fe void f() {}", "void f() { |again: g(); }", "void f() { goto |again; }", "auto x = f(|name: 1);", "auto x = f(1, name|: 1);"])
+        assert(noImport(text), text);
+    foreach (text; ["int |x;", "void |f() {}", "auto s = import(\"file\") ~ |y;", "@|mine int i;", "auto x = a ? |b : c;", "auto x = f(|a, b);", "auto x = [|a: 1];",
+            "auto x = __traits(compiles, |a);", "import a; |b c;", "|"])
+        assert(!noImport(text), text);
+
+    static bool imports(string marked) {
+        import std.string : indexOf;
+        immutable size_t at = marked.indexOf('|');
+        return isImportedAt(marked[0 .. at] ~ marked[at + 1 .. $], at, "f", m => m == "a.b");
+    }
+    foreach (text; ["void g() { import a.b; |", "import x, a.b; |", "import a.b, x : y; |", "import q : e, f; |", "|import a.b;", "|version (x) { import a.b; }",
+            "struct S { import q : f = g; void h() {} int i() { |", "void g() { version (x) { import a.b; } |", "void g() { debug { import a.b; } |",
+            "void g() { static if (a(1)) { } else { import a.b; } |", "version (x) { void g() { import a.b; | } }"])
+        assert(imports(text), text);
+    foreach (text; ["import a; |", "import a.b.c; |", "import n = a.b; |", "import a.b : e; |", "auto s = import(\"a.b\"); |", "import a.b|", "import|", "|",
+            "void g() { import a.b; } void h() { |", "void g() { if (a) { import a.b; } |", "void g() { | import a.b; }", "static import a.b; |",
+            "private static import a.b; |", "import q : g = f; |", "} } |"])
+        assert(!imports(text), text);
 }
