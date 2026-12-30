@@ -2545,7 +2545,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 case IDEActions.FormatDocument:
                 case IDEActions.FormatSelection:
                     if (DSourceEdit ed = currentEditor)
-                        formatText(ed, a.id == IDEActions.FormatSelection, FormatDefaults(_settings.tabSize, _settings.useSpacesForTabs));
+                        formatText(ed, a.id == IDEActions.FormatSelection, mcpFormatDefaults);
                     return true;
                 case IDEActions.QuickOutline:
                     showQuickOutline();
@@ -5272,6 +5272,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         return res;
     }
 
+    @property FormatDefaults mcpFormatDefaults() {
+        return FormatDefaults(_settings.tabSize, _settings.useSpacesForTabs);
+    }
+
     string mcpUnsavedSource() {
         DSourceEdit editor = unsavedDSourceEditor();
         return editor ? editor.filename : null;
@@ -5369,7 +5373,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         }
         foreach (ref c; changes)
             foreach (ed; c.editors) { // one step for Undo
-                ed.content.reload();
+                ed.reloadChangedFile();
                 ed.checkExternalChange(); // removes a message about an older change
             }
         return error;

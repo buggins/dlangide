@@ -7,11 +7,13 @@ import dlangide.mcp.dependencies;
 import dlangide.mcp.lint;
 import dlangide.mcp.server;
 import dlangide.mcp.stdio;
+import dlangide.mcp.format : McpFormatTool;
 import dlangide.mcp.imports : McpImportTools;
 import dlangide.mcp.rename : McpRenameTool, ModuleRename;
 import dlangide.mcp.symbols : McpSymbolTools;
 import dlangide.mcp.tools;
 import dlangide.tools.d.dcdinterface : DCDInterface;
+import dlangide.tools.d.formatcode : FormatDefaults;
 import dlangide.workspace.workspace;
 import dlangui.core.events : CustomEventTarget;
 import std.json;
@@ -50,6 +52,8 @@ interface McpHost {
     /// changes the text of a file, also in its editor; `change` returns the new one, or null to leave the file as it is. Returns why it
     /// failed, null if it didn't
     string mcpChangeFile(string file, scope string delegate(string text) change);
+    /// the style for D code that the project's `.editorconfig` doesn't set
+    @property FormatDefaults mcpFormatDefaults();
     /// a D file with unsaved changes in the IDE; null if there is none
     string mcpUnsavedSource();
     /// those of the D files that the agent may change
@@ -257,7 +261,8 @@ final class McpSession {
         _server.addTool(dependency);
 
         auto symbols = new McpSymbolTools(_host, _uiThread);
-        foreach (tool; symbols.tools ~ new McpImportTools(_host, _uiThread).tools ~ new McpRenameTool(_host, _uiThread, symbols).tools)
+        foreach (tool; symbols.tools ~ new McpImportTools(_host, _uiThread).tools ~ new McpFormatTool(_host).tools
+                ~ new McpRenameTool(_host, _uiThread, symbols).tools)
             _server.addTool(tool);
     }
 

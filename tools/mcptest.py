@@ -1129,6 +1129,63 @@ def test_imports(program):
         server.close()
 
 
+def test_format(program):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        directory = os.path.realpath(directory)
+        home = os.path.join(directory, "home")
+        os.makedirs(os.path.join(home, ".dlangide"))
+        with open(os.path.join(home, ".dlangide", "settings.json"), "w") as f:
+            f.write('{"mcp": {"allow": "edit"}, "editors": {"textEditor": {"tabSize": 2, "useSpacesForTabs": true}}}')
+        project = os.path.join(directory, "app")
+        os.makedirs(os.path.join(project, "source", "tabs"))
+
+        def write(name, text):
+            path = os.path.join(directory, *name.split("/"))
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                f.write(text)
+            return path
+
+        def content(path):
+            with open(path, newline="", encoding="utf-8") as f:
+                return f.read()
+
+        write("app/dub.json", '{"name": "app"}')
+        write("elsewhere.d", "int  a;\n")
+        main = write("app/source/app.d", "\ufeffmodule app;\r\nvoid main( ) { int  a; }\r\n")
+        server = Server(program, "--mcp", project, home=home)
+        initialize(server)
+
+        def call(**arguments):
+            result = server.request("tools/call", {"name": "format", "arguments": arguments})["result"]
+            return result["content"][0]["text"] if result["isError"] else result["structuredContent"]
+
+        # the byte order mark and the line ends stay; the indent is the one of the preferences
+        result = call(file="source/app.d")
+        assert result["changed"] and os.path.samefile(result["file"], main) and (result["firstLine"], result["lastLine"]) == (2, 5), result
+        formatted = "\ufeffmodule app;\r\nvoid main()\r\n{\r\n  int a;\r\n}\r\n"
+        assert content(main) == formatted, content(main)
+        result = call(file=main)
+        assert not result["changed"] and "firstLine" not in result, result
+        # .editorconfig
+        write("app/.editorconfig", "root = true\n[*.d]\nindent_style = tab\n")
+        file = write("app/source/tabs/x.d", "module tabs.x;\nint  a;\nvoid f() { a  = 1; }\nint  b;\n")
+        result = call(file=file, firstLine=3, lastLine=3)
+        assert result["changed"] and content(file) == "module tabs.x;\nint  a;\nvoid f()\n{\n\ta = 1;\n}\n\nint  b;\n", (result, content(file))
+        # nothing is changed
+        for text, arguments, message in (("int  a;\nauto s = \"x;\n", {}, "line 2"), ("int  a;\nvoid f() {\n", {}, "line 2"),
+                                         ("int  a;\n", {"firstLine": 0}, "line numbers"), ("int  a;\n", {"firstLine": 100}, "only 1 lines"), ("int  a;\n", {"firstLine": 3, "lastLine": 2}, "greater")):
+            file = write("app/source/tabs/y.d", text)
+            result = call(file=file, **arguments)
+            assert isinstance(result, str) and message in result and content(file) == text, (text, result)
+        for name in "../elsewhere.d", "dub.json", "source/none.d":
+            assert isinstance(call(file=name), str), name
+        # formatted, but not all of it could be read
+        file = write("app/source/tabs/z.d", "int  a;\nvoid f(int) if {\n}\n")
+        result = call(file=file)
+        assert result["changed"] and result["syntaxError"]["line"] >= 2 and result["syntaxError"]["message"], result
+        server.close()
+
+
 def test_rename(program):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         directory = os.path.realpath(directory)
@@ -1450,7 +1507,7 @@ def test_allowed(program):
             if allow in ("read", "later") or option == "read":
                 assert not changing and "doesn't allow build" in text, (changing, text)
             else:
-                edit = {"set_dependency", "add_import", "sort_imports", "rename_symbol", "rename_module"} if allow == "edit" and option is None else set()
+                edit = {"set_dependency", "add_import", "sort_imports", "format", "rename_symbol", "rename_module"} if allow == "edit" and option is None else set()
                 assert changing == {"build", "check", "lint", "run_tests", "set_build_options"} | edit and "No workspace" in text, (changing, text)
                 result = server.request("tools/call", {"name": "set_dependency", "arguments": {"name": "a", "reset": True}})["result"]
                 assert result["isError"] and ("No workspace" if edit else "that change no files") in result["content"][0]["text"], result
@@ -1685,7 +1742,7 @@ def test_same_workspace(program):
 def main():
     program = os.path.abspath(sys.argv[1])
     for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_additional_parameters, \
-            test_check, test_lint, test_dependencies, test_imports, test_rename, test_rename_module, test_rename_open_files, test_symbols, test_run_tests, test_command_line, \
+            test_check, test_lint, test_dependencies, test_imports, test_format, test_rename, test_rename_module, test_rename_open_files, test_symbols, test_run_tests, test_command_line, \
             test_shared_settings, test_same_workspace:
         test(program)
         print(test.__name__, "ok", flush=True)
