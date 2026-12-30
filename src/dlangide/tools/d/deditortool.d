@@ -2,6 +2,8 @@ module dlangide.tools.d.deditortool;
 
 import dlangide.tools.editortool;
 import dlangide.tools.d.dcdinterface;
+import dlangide.tools.d.definitionpreview : previewText;
+import dlangide.workspace.workspace : currentWorkspace;
 import dlangide.ui.dsourceedit;
 import dlangui.widgets.editors;
 import dlangide.ui.frame;
@@ -25,6 +27,7 @@ class DEditorTool : EditorTool
         cancelGoToDefinition();
         cancelGetDocComments();
         cancelGetCompletions();
+        cancelGetDefinitionPreview();
     }
 
     static bool isIdentChar(char ch) {
@@ -66,6 +69,27 @@ class DEditorTool : EditorTool
             Log.d("Cancelling getDocComments()");
             _getDocCommentsTask.cancel();
             _getDocCommentsTask = null;
+        }
+    }
+
+    DCDTask _definitionPreviewTask;
+    override void getDefinitionPreview(DSourceEdit editor, TextPosition position, size_t columns,
+            void delegate(string text) callback) {
+        cancelGetDefinitionPreview();
+        string content = toUTF8(editor.text);
+        _definitionPreviewTask = _frame.dcdInterface.getDefinitionPreview(editor.window,
+            editor.importPaths(_frame.settings), editor.filename, content, caretPositionToByteOffset(content, position),
+            delegate(DefinitionPreview preview) {
+                _definitionPreviewTask = null;
+                if (preview.lines.length)
+                    callback(previewText(preview, currentWorkspace ? currentWorkspace.dir : null, columns));
+            });
+    }
+
+    override void cancelGetDefinitionPreview() {
+        if (_definitionPreviewTask) {
+            _definitionPreviewTask.cancel();
+            _definitionPreviewTask = null;
         }
     }
 

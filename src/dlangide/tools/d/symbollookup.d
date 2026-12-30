@@ -114,7 +114,7 @@ private bool fitsName(string asked, string text, string declaredIn) {
 }
 
 /// true if a name can start at `offset` of `text`: a position from before a change of the file is hardly ever one. 0 is a module
-private bool isNameAt(string text, size_t offset) {
+package bool isNameAt(string text, size_t offset) {
     static bool isNameChar(char c) {
         import std.ascii : isAlphaNum;
         return isAlphaNum(c) || c == '_' || c >= 0x80;
