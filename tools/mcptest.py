@@ -509,6 +509,120 @@ def test_check(program):
         server.close()
 
 
+# instead of D-Scanner, which isn't installed everywhere: a warning for each file, or as the files want it
+FAKE_DSCANNER = r"""/+ dub.sdl: name "fakescanner" +/
+import core.thread, std.algorithm, std.file, std.json, std.stdio;
+void main(string[] args) {
+    assert(args[1] == "--report");
+    JSONValue[] issues;
+    foreach (file; args[2 .. $]) {
+        string text = readText(file);
+        if (text.canFind("SLEEP")) {
+            std.file.write("sleeping", "");
+            Thread.sleep(60.seconds);
+        }
+        if (text.canFind("BROKEN")) {
+            stderr.writeln("out of order");
+            return;
+        }
+        issues ~= JSONValue(["type": JSONValue("warn"), "name": JSONValue("fake_check"), "message": JSONValue(getcwd),
+            "fileName": JSONValue(file), "line": JSONValue(2), "column": JSONValue(3)]);
+    }
+    writeln(JSONValue(["issues": issues]));
+}
+"""
+
+
+def test_lint(program):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        directory = os.path.realpath(directory)
+        fake = os.path.join(directory, "fake")
+        project = os.path.join(directory, "my project")
+        home = os.path.join(directory, "home")
+        for folder in fake, project, os.path.join(home, ".dlangide"):
+            os.makedirs(folder)
+        make_project(project)
+        with open(os.path.join(fake, "fakescanner.d"), "w") as f:
+            f.write(FAKE_DSCANNER)
+        subprocess.run(["dub", "build", "--single", "fakescanner.d"], cwd=fake, check=True, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL)
+        scanner = os.path.join(fake, "fakescanner" + (".exe" if os.name == "nt" else ""))
+
+        def write(name, text):
+            with open(os.path.join(project, "source", name), "w") as f:
+                f.write(text)
+
+        def start(executable):
+            with open(os.path.join(home, ".dlangide", "settings.json"), "w") as f:
+                json.dump({"dlang": {"dscanner": {"executable": executable}}}, f)
+            server = Server(program, "--mcp", project, home=home)
+            initialize(server)
+            return server
+
+        def lint(server, **arguments):
+            return server.request("tools/call", {"name": "lint", "arguments": arguments})["result"]
+
+        def refused(server, **arguments):
+            result = lint(server, **arguments)
+            assert result["isError"], result
+            return result["content"][0]["text"]
+
+        server = start("dlangide-no-such-scanner")
+        assert "Ask the user to install it" in refused(server)
+        server.close()
+
+        server = start(scanner)
+        write("used.d", "module used;\n")
+        with open(os.path.join(project, "dscanner.ini"), "w"):
+            pass
+        result = lint(server)["structuredContent"]
+        sources = [os.path.join(project, "source", name) for name in ("app.d", "used.d")]
+        assert result["files"] == result["count"] == 2 and result["checks"] == [{"check": "fake_check", "count": 2}], result
+        assert sorted(os.path.normcase(m["file"]) for m in result["messages"]) == [os.path.normcase(s) for s in sources], result
+        message = result["messages"][0]
+        assert (message["kind"], message["line"], message["column"]) == ("warning", 2, 3), result
+        assert os.path.samefile(message["message"], project), result  # it ran there
+        assert os.path.samefile(result["config"], os.path.join(project, "dscanner.ini")), result
+        result = lint(server, files=["source/used.d", sources[1]])["structuredContent"]
+        assert result["files"] == 1 and result["count"] == 1, result
+        assert "there is no file" in refused(server, files=["source/other.d"])
+        assert "isn't a D file" in refused(server, files=["dub.json"])
+        assert "files must be" in refused(server, files=[])
+        assert "There is no project x" in refused(server, project="x")
+        write("used.d", "// BROKEN\n")
+        result = lint(server)["structuredContent"]
+        assert result["files"] == result["count"] == 1 and result["unreadable"][0]["reason"] == "out of order", result
+        assert os.path.samefile(result["unreadable"][0]["file"], sources[1]), result
+        assert "no report: out of order" in refused(server, files=["source/used.d"])
+
+        # the project file changes while it is open: a new folder, and a file that is only text
+        write("used.d", "module used;\n")
+        os.mkdir(os.path.join(project, "more"))
+        os.mkdir(os.path.join(project, "source", "data"))
+        for name in os.path.join("more", "new.d"), os.path.join("source", "data", "text.d"):
+            with open(os.path.join(project, name), "w"):
+                pass
+        with open(os.path.join(project, "dub.json")) as f:
+            settings = json.load(f)
+        settings.update(sourcePaths=["source", "more"], stringImportPaths=["source/data"], excludedSourceFiles=["source/data/*"])
+        with open(os.path.join(project, "dub.json"), "w") as f:
+            json.dump(settings, f)
+        result = lint(server)["structuredContent"]
+        assert sorted(os.path.basename(m["file"]) for m in result["messages"]) == ["app.d", "new.d", "used.d"], result
+
+        # the program is stopped when the agent goes
+        write("used.d", "// SLEEP\n")
+        server.start("tools/call", {"name": "lint", "arguments": {}})
+        sleeping = os.path.join(project, "sleeping")
+        end = time.monotonic() + TIMEOUT
+        while not os.path.exists(sleeping):
+            assert time.monotonic() < end, "it wasn't started"
+            time.sleep(0.05)
+        begin = time.monotonic()
+        server.close()
+        assert time.monotonic() - begin < 30
+
+
 def test_dependencies(program):
     package = "dlangide-mcptest-package"
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
@@ -763,7 +877,7 @@ def test_allowed(program):
                 assert not changing and "doesn't allow build" in text, (changing, text)
             else:
                 edit = {"set_dependency"} if allow == "edit" and option is None else set()
-                assert changing == {"build", "check", "run_tests", "set_build_options"} | edit and "No workspace" in text, (changing, text)
+                assert changing == {"build", "check", "lint", "run_tests", "set_build_options"} | edit and "No workspace" in text, (changing, text)
                 result = server.request("tools/call", {"name": "set_dependency", "arguments": {"name": "a", "reset": True}})["result"]
                 assert result["isError"] and ("No workspace" if edit else "that change no files") in result["content"][0]["text"], result
             server.close()
@@ -997,7 +1111,7 @@ def test_same_workspace(program):
 def main():
     program = os.path.abspath(sys.argv[1])
     for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_additional_parameters, \
-            test_check, test_dependencies, test_symbols, test_run_tests, test_command_line, \
+            test_check, test_lint, test_dependencies, test_symbols, test_run_tests, test_command_line, \
             test_shared_settings, test_same_workspace:
         test(program)
         print(test.__name__, "ok", flush=True)

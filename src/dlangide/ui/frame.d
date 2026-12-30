@@ -46,6 +46,7 @@ import dlangide.workspace.workspace;
 import dlangide.workspace.settingsmerge : lockOpenWorkspace;
 import dlangide.workspace.project;
 import dlangide.builders.builder;
+import dlangide.mcp.lint : LintRequest;
 import dlangide.builders.check : CheckRequest, describeParameters, ProjectCheck;
 import dlangide.tools.editortool;
 
@@ -5160,6 +5161,42 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 files ~= file;
             known[fileKey(file)] = true;
         }
+        return true;
+    }
+
+    bool mcpLint(string projectName, string[] names, out LintRequest request, out string error) {
+        import dlangide.tools.d.dcdinterface : sourceFilesUnder;
+        import dlangide.tools.d.dcdreferences : fileKey, normalizedFileName;
+        Project project = mcpProject(projectName, error);
+        if (!project)
+            return false;
+        request.program = findExecutablePath(_settings.dscannerExecutable);
+        if (!request.program) {
+            error = "D-Scanner (" ~ _settings.dscannerExecutable ~ ") wasn't found. Ask the user to install it from"
+                ~ " https://github.com/dlang-community/D-Scanner/releases or with a package manager, and to put it into a folder of PATH or"
+                ~ " set its path in DlangIDE: Edit > Preferences > D > D-Scanner";
+            return false;
+        }
+        if (!checkedFiles(project, names, request.files, error))
+            return false;
+        if (!names.length) {
+            bool[string] seen;
+            bool delegate(string) isFragment;
+            foreach (dir; project.currentSourcePaths(isFragment))
+                foreach (file; sourceFilesUnder(dir)) {
+                    string name = normalizedFileName(file);
+                    if (fileKey(name) in seen || isFragment(name))
+                        continue;
+                    seen[fileKey(name)] = true;
+                    request.files ~= name;
+                }
+            if (!request.files.length) {
+                error = "There are no D files in the source folders of " ~ project.name8;
+                return false;
+            }
+        }
+        request.projectName = project.name8;
+        request.dir = project.dir;
         return true;
     }
 

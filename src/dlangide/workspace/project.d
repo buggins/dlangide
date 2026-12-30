@@ -902,13 +902,13 @@ class Project : WorkspaceItem {
     }
 
     /// find source paths for project
-    protected string[] findSourcePaths() {
+    protected string[] findSourcePaths(Setting package_) {
         string[] res;
         res.assumeSafeAppend;
-        string[] srcPaths = _projectFile.setting.getStringArray("sourcePaths");
+        string[] srcPaths = package_.getStringArray("sourcePaths");
         foreach(s; srcPaths)
             addRelativePathIfExists(res, s);
-        Setting configs = _projectFile.setting.objectByPath("configurations");
+        Setting configs = package_.objectByPath("configurations");
         if (configs) {
             for (int i = 0; i < configs.length; i++) {
                 Setting s = configs[i];
@@ -933,8 +933,17 @@ class Project : WorkspaceItem {
     /// another string import folder: the tree shows each file once
     protected string[] findStringImportPaths(Setting package_, const(string)[] sourcePaths) {
         import dlangide.ui.renamefolder : isInFolder;
-        import std.algorithm : any, filter, startsWith;
+        import std.algorithm : any, filter;
         import std.array : array;
+        string[] found = _allStringImportPaths = findAllStringImportPaths(package_);
+        found = found.filter!(path => !isInFolder(_dir, path)
+                && !sourcePaths.any!(p => isInFolder(path, p) || isInFolder(p, path))).array;
+        return found.filter!(path => !found.any!(p => p != path && isInFolder(path, p))).array;
+    }
+
+    /// ditto, all of them
+    private string[] findAllStringImportPaths(Setting package_) {
+        import std.algorithm : startsWith;
         string[] found;
         void addPaths(Setting settings) {
             foreach (string key, Setting value; settings)
@@ -949,10 +958,34 @@ class Project : WorkspaceItem {
             foreach (i; 0 .. configs.length)
                 if (configs[i] && configs[i].isObject)
                     addPaths(configs[i]);
-        _allStringImportPaths = found;
-        found = found.filter!(path => !isInFolder(_dir, path)
-                && !sourcePaths.any!(p => isInFolder(path, p) || isInFolder(p, path))).array;
-        return found.filter!(path => !found.any!(p => p != path && isInFolder(path, p))).array;
+        return found;
+    }
+
+    /// the source folders as the project file names them now: it can have changed since it was loaded.
+    /// `isFragment`: true for the (normalized) name of a D file that is only read by `import("...")`
+    string[] currentSourcePaths(out bool delegate(string file) isFragment) {
+        import dlangide.ui.renamefolder : isInFolder;
+        import std.algorithm : any, filter, startsWith;
+        import std.array : array;
+        Setting package_ = currentSetting;
+        string[] sources = findSourcePaths(package_);
+        string[] views = findAllStringImportPaths(package_).filter!(v => !sources.any!(s => isInFolder(s, v))).array;
+        string[] excluded;
+        void addExcluded(Setting settings) {
+            foreach (string key, Setting value; settings)
+                if ((key == "excludedSourceFiles" || key.startsWith("excludedSourceFiles-")) && value.isArray)
+                    foreach (pattern; value.strArray)
+                        excluded ~= buildNormalizedPath(pattern);
+        }
+        addExcluded(package_);
+        if (Setting configs = package_.objectByPath("configurations"))
+            foreach (i; 0 .. configs.length)
+                if (configs[i] && configs[i].isObject)
+                    addExcluded(configs[i]);
+        // DUB compiles the files in string import folders, too, if they are in a source folder and not excluded
+        isFragment = (string file) => views.any!(v => isInFolder(file, v))
+            && excluded.any!(pattern => globMatch(isAbsolute(pattern) ? file : relativePath(file, _dir), pattern));
+        return sources;
     }
 
     void processSubpackages() {
@@ -1025,7 +1058,7 @@ class Project : WorkspaceItem {
 
             processSubpackages();
 
-            string[] srcPaths = findSourcePaths();
+            string[] srcPaths = findSourcePaths(_projectFile.setting);
             _sourcePaths = null;
             _items = findItems(srcPaths, findStringImportPaths(_projectFile.setting, srcPaths));
             findMainSourceFile();
@@ -1841,6 +1874,23 @@ unittest {
     // in a folder already shown, a source folder, the project's folder
     assert(shown(`{"name": "t", "stringImportPaths": ["views/mail", "views", "source/data", "source", "."]}`)
             == ["views"]);
+    // the project file is read again; files that are only read by import("...") (#854)
+    {
+        std.file.write(p("dub.json"), `{"name": "t"}`);
+        auto project = new Project(null, p("dub.json"));
+        scope(exit) destroy(project);
+        assert(project.load());
+        bool delegate(string) isFragment;
+        assert(project.currentSourcePaths(isFragment) == [p("source")] && !isFragment(p("source/data/a.d")));
+        std.file.write(p("dub.json"), `{"name": "t", "sourcePaths": ["source", "res"], "stringImportPaths": ["source/data", "."],
+            "excludedSourceFiles": ["source/data/a*", "source/app.d"], "configurations": [{"name": "c", "excludedSourceFiles-posix": ["source/data/b.d"]}]}`);
+        assert(project.currentSourcePaths(isFragment) == [p("source"), p("res")] && project.sourcePaths == [p("source")]);
+        assert(isFragment(p("source/data/a.d")) && isFragment(p("source/data/b.d")));
+        // DUB compiles the first one, and the other one is no text for import(): "." holds the source folders
+        assert(!isFragment(p("source/data/c.d")) && !isFragment(p("source/app.d")));
+        std.file.write(p("dub.json"), `{"name": "t", "sourcePaths": [`); // while it is written
+        assert(project.currentSourcePaths(isFragment) == [p("source")]);
+    }
     // absolute, not normalized
     import std.array : replace;
     assert(shown(`{"name": "t", "stringImportPaths": ["` ~ p("res").replace(`\`, `\\`) ~ `/"]}`) == ["res"]);
