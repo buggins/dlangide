@@ -25,6 +25,7 @@ import dlangide.tools.d.dcdreferences;
 public import dlangide.tools.d.typeindex : TypeDeclaration;
 import dlangide.tools.d.typeindex;
 import dlangide.tools.d.outline : collectFileOutline, collectFileOutlineSafely, collectOutlineSafely, FileOutline, OutlineSymbol;
+import dlangide.tools.d.classhierarchy;
 import dlangide.tools.d.symbolindex;
 
 enum DCDResult : int {
@@ -182,7 +183,7 @@ class DCDInterface : Thread {
     /// only, #750)
     private CachedFile!(TypeDeclaration[])[string] _typeCache;
     /// the same with all declarations, for the tools of an AI agent (#854)
-    private CachedFile!(IndexedSymbol[])[string] _symbolCache;
+    private CachedFile!IndexedFile[string] _symbolCache;
     /// when the module cache was still empty, and the times of the files `readChangedFiles` has seen since, by `fileKey`
     private SysTime _started;
     private SysTime[string] _fileTimes;
@@ -711,6 +712,13 @@ class DCDInterface : Thread {
             }
         }
 
+        /// the declarations of a file, from the cache if possible
+        protected IndexedFile indexOf(string fileName) {
+            import dlangide.mcp.server : validText;
+            return cachedFor!IndexedFile(_symbolCache, fileName,
+                (string text) => indexedFile(fileName, collectFileOutline(fileName, validText(text))));
+        }
+
         override void performRequest() {
             import std.datetime : MonoTime, msecs;
             string[] files = _files.dup;
@@ -793,8 +801,7 @@ class DCDInterface : Thread {
             import std.file : read;
             if (_callbacks.isAllowed && !_callbacks.isAllowed(fileName))
                 return;
-            const(IndexedSymbol)[] symbols = cachedFor!(IndexedSymbol[])(_symbolCache, fileName,
-                (string text) => indexedSymbols(fileName, collectFileOutline(fileName, validText(text))));
+            const(IndexedSymbol)[] symbols = indexOf(fileName).symbols;
             if (_callbacks.onFound) {
                 foreach (ref s; symbols)
                     _best.add(s, _query.rank(s), _callbacks.limit);
@@ -829,6 +836,49 @@ class DCDInterface : Thread {
     DCDTask findSymbols(CustomEventTarget guiExecutor, string[] importPaths, string[] files, SymbolQuery query,
             FindSymbolsCallbacks callbacks) {
         auto task = new FindSymbolsTask(guiExecutor, importPaths, files, query, callbacks);
+        _queue.put(task);
+        return task;
+    }
+
+    /// finds derived classes or overriding methods (#854)
+    class FindDerivedTask : ReadFilesTask {
+        protected FindDerivedCallbacks _callbacks;
+        private ClassHierarchy _hierarchy;
+        private DerivedSymbols _found;
+
+        this(CustomEventTarget guiExecutor, string[] importPaths, string[] files, SymbolQuery query, string file,
+                FindDerivedCallbacks callbacks) {
+            super(guiExecutor, importPaths, files);
+            _hierarchy = ClassHierarchy(query, file);
+            _callbacks = callbacks;
+        }
+
+        protected override void readFile(string fileName) {
+            if (!_callbacks.isAllowed || _callbacks.isAllowed(fileName))
+                _hierarchy.add(indexOf(fileName));
+        }
+
+        protected override void postProgress(size_t done, size_t total) {
+            if (_callbacks.onProgress)
+                postToUiThread(() => _callbacks.onProgress(done, total));
+        }
+
+        override void performRequest() {
+            super.performRequest();
+            if (!cancelled)
+                _found = _hierarchy.find();
+        }
+
+        override void postResults() {
+            _callbacks.onFound(_found);
+        }
+    }
+
+    /// finds the classes derived from the one `query` names, or the methods that override it, in `files` and the D files under
+    /// `importPaths`; `file`: the one it is declared in, or null
+    DCDTask findDerived(CustomEventTarget guiExecutor, string[] importPaths, string[] files, SymbolQuery query, string file,
+            FindDerivedCallbacks callbacks) {
+        auto task = new FindDerivedTask(guiExecutor, importPaths, files, query, file, callbacks);
         _queue.put(task);
         return task;
     }
@@ -960,6 +1010,14 @@ struct FindSymbolsCallbacks {
     void delegate(IndexedSymbol[] symbols, size_t count) onFound;
     /// the declarations with exactly this name, with their source
     void delegate(SymbolSource[] sources, size_t count) onSources;
+}
+
+/// the callbacks of `DCDInterface.findDerived`, called in the UI thread
+struct FindDerivedCallbacks {
+    /// false for a file that must not be read; called in the DCD thread
+    bool delegate(string fileName) isAllowed;
+    void delegate(size_t done, size_t total) onProgress;
+    void delegate(DerivedSymbols found) onFound;
 }
 
 /// the callbacks of `DCDInterface.findReferences`, called in the UI thread in this order

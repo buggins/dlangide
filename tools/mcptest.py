@@ -754,6 +754,23 @@ def test_symbols(program):
         assert found["count"] == 1 and found["symbols"][0]["kind"] == "variable" and found["symbols"][0]["detail"] == " : int", found
         found = good("find_symbol", name="writeln", kind="function")  # the standard library
         assert "std.stdio" in [s["container"] for s in found["symbols"]], found
+        # derived classes and overriding methods, in files the IDE doesn't know yet
+        with open(os.path.join(directory, "source", "derived.d"), "w") as f:
+            f.write("module derived;\nimport mcplib;\n\nclass Child : LibraryThing {\n    void grow() {}\n}\nclass GrandChild : Child {\n"
+                    "    override void grow() {}\n}\nclass MyError : Exception {}\n")
+        found = good("find_derived", name="LibraryThing")
+        assert found["symbol"]["container"] == "mcplib" and found["count"] == 2, found
+        assert [(d["name"], d["base"], d["direct"], d["line"]) for d in found["derived"]] == \
+            [("Child", "mcplib.LibraryThing", True, 4), ("GrandChild", "derived.Child", False, 7)], found
+        [found] = good("find_derived", name="Child.grow")["derived"]
+        assert (found["container"], found["line"]) == ("derived.GrandChild", 8) and "uncertain" not in found, found
+        assert "derived.MyError" in [d["container"] + "." + d["name"] for d in good("find_derived", name="object.Exception")["derived"]]
+        assert good("find_derived", name="LibraryThing", file=library)["count"] == 2
+        assert call("find_derived", name="LibraryThing", file="source/derived.d")["isError"] and call("find_derived", name="Child", file="/none.d")["isError"]
+        found = good("find_derived", name="object.Object")
+        assert found["count"] > 100 and "object.Throwable" in [d["container"] + "." + d["name"] for d in found["derived"]], found["count"]
+        assert "derived.Child.grow, derived.GrandChild.grow" in call("find_derived", name="grow")["content"][0]["text"] and call("find_derived")["isError"]
+        os.remove(os.path.join(directory, "source", "derived.d"))
         assert call("find_symbol", name="twice", kind="class")["isError"] and call("find_symbol", name="mcplib.")["isError"]
         for arguments in {}, {"file": library}:
             [found] = good("get_source", name="twice", **arguments)["declarations"]
