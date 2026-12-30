@@ -49,6 +49,7 @@ import dlangide.workspace.settingsmerge : lockOpenWorkspace;
 import dlangide.workspace.project;
 import dlangide.builders.builder;
 import dlangide.mcp.folders : KnownFolders, McpSources;
+import dlangide.mcp.rename : ModulePlace, ModuleRename;
 import dlangide.mcp.lint : LintRequest;
 import dlangide.builders.check : CheckRequest, describeParameters, ProjectCheck;
 import dlangide.tools.editortool;
@@ -2923,24 +2924,28 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             });
     }
 
+    /// an editor with unsaved changes of the file `oldPath`, of a file in the folder `oldPath`, or of a project file (the projects'
+    /// links are read from them, #778); or null
+    private DSourceEdit unsavedForRename(string oldPath) {
+        import dlangide.tools.d.dcdreferences : normalizedFileName;
+        import dlangide.ui.renamefolder : isInFolder;
+        import std.algorithm : among;
+        foreach (ed; allOpenedEditors())
+            if (ed.content.modified && ed.filename.length
+                    && (ed.filename.baseName.among("dub.json", "dub.sdl", "package.json", "dub.selections.json")
+                    || isInFolder(normalizedFileName(ed.filename), normalizedFileName(oldPath))))
+                return ed;
+        return null;
+    }
+
     /**
         Runs `start` (a rename or move of the file or folder `oldPath`, which reads and writes the files on disk) at
         once, or, if D files, project files or the item's files have unsaved changes, after asking to save them all and saving
         them; `title` is the question's title.
     */
     protected void afterSavingForRename(string title, string oldPath, void delegate() start) {
-        import dlangide.tools.d.dcdreferences : normalizedFileName;
-        import dlangide.ui.renamefolder : isInFolder;
-        // an editor with unsaved changes of the file, of a file in the folder, or of a project file (the projects'
-        // links are read from them, #778)
         bool ownUnsaved() {
-            import std.algorithm : among;
-            foreach (ed; allOpenedEditors())
-                if (ed.content.modified && ed.filename.length
-                        && (ed.filename.baseName.among("dub.json", "dub.sdl", "package.json", "dub.selections.json")
-                        || isInFolder(normalizedFileName(ed.filename), normalizedFileName(oldPath))))
-                    return true;
-            return false;
+            return unsavedForRename(oldPath) !is null;
         }
         if (!unsavedDSourceEditor() && !ownUnsaved()) {
             start();
@@ -2964,12 +2969,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     imports follow, as for a rename.
     */
     void moveProjectItem(const Object obj) {
-        import std.file : exists;
         import std.string : strip;
         import dlangide.tools.d.dcdreferences : normalizedFileName;
-        import dlangide.tools.d.renamemodule : isModuleName;
-        import dlangide.tools.d.dcdreferences : sameFile;
-        import dlangide.ui.renamefolder : caseMismatch, innermostSourcePath, isInFolder, modulePath;
+        import dlangide.ui.renamefolder : innermostSourcePath;
         auto srcfile = cast(ProjectSourceFile)obj;
         auto folder = cast(ProjectFolder)obj;
         ProjectItem item = srcfile ? srcfile : folder;
@@ -2990,33 +2992,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 string newName = std.utf.toUTF8(text.strip);
                 if (newName == oldName)
                     return;
-                if (!isModuleName(newName)) {
-                    error(trMsg("MOVE_INVALID_NAME", "name", newName));
-                    return;
-                }
-                string newPath = modulePath(sourcePath, newName, folder !is null, oldPath.extension);
-                // a folder on the way exists with other letters' case (a file system that ignores case): the
-                // module would declare a name whose case isn't its path's
-                string existing = caseMismatch(sourcePath, newPath);
-                if (existing.length) {
-                    error(trMsg("MOVE_CASE_MISMATCH", "name", newName, "existing",
-                            toUTF32(relativePath(existing, sourcePath))));
-                    return;
-                }
-                // in a source folder nested in this one (of any project): the name wouldn't be the path's under it
-                string newSource = innermostSourcePath(newPath, allWorkspaceSourcePaths());
-                if (!sameFile(newSource, sourcePath)) {
-                    error(trMsg("MOVE_OTHER_SOURCE_FOLDER", "name", newName, "folder",
-                            toUTF32(relativePath(newSource, sourcePath))));
-                    return;
-                }
-                if (folder && isInFolder(newPath, oldPath)) {
-                    error(trMsg("MOVE_INTO_ITSELF", "name", oldName, "newName", newName));
-                    return;
-                }
-                // a name differing only in letter case is the same file where the file system ignores case
-                if (exists(newPath)) {
-                    error(trMsg("MOVE_EXISTS", "name", toUTF32(relativePath(newPath, sourcePath))));
+                string newPath;
+                dstring message = cannotMove(oldName, oldPath, sourcePath, allWorkspaceSourcePaths(), folder !is null, newName, newPath);
+                if (message.length) {
+                    error(message);
                     return;
                 }
                 afterSavingForRename(title, oldPath, delegate() {
@@ -3026,6 +3005,34 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                         startFileRename(srcfile, newPath, newName, sourcePath);
                 });
             });
+    }
+
+    /// why the module or package `oldName` at `oldPath` in the source folder `sourcePath` can't be moved to `newName`; null, and its new
+    /// path, if it can
+    private dstring cannotMove(string oldName, string oldPath, string sourcePath, const(string)[] allSourcePaths, bool folder,
+            string newName, out string newPath) {
+        import dlangide.tools.d.dcdreferences : sameFile;
+        import dlangide.tools.d.renamemodule : isModuleName;
+        import dlangide.ui.renamefolder : caseMismatch, innermostSourcePath, isInFolder, modulePath;
+        import std.file : exists;
+        if (!isModuleName(newName))
+            return trMsg("MOVE_INVALID_NAME", "name", newName);
+        newPath = modulePath(sourcePath, newName, folder, oldPath.extension);
+        // a folder on the way exists with other letters' case (a file system that ignores case): the module would declare a name whose
+        // case isn't its path's
+        string existing = caseMismatch(sourcePath, newPath);
+        if (existing.length)
+            return trMsg("MOVE_CASE_MISMATCH", "name", newName, "existing", toUTF32(relativePath(existing, sourcePath)));
+        // in a source folder nested in this one (of any project): the name wouldn't be the path's under it
+        string newSource = innermostSourcePath(newPath, allSourcePaths);
+        if (!sameFile(newSource, sourcePath))
+            return trMsg("MOVE_OTHER_SOURCE_FOLDER", "name", newName, "folder", toUTF32(relativePath(newSource, sourcePath)));
+        if (folder && isInFolder(newPath, oldPath))
+            return trMsg("MOVE_INTO_ITSELF", "name", oldName, "newName", newName);
+        // a name differing only in letter case is the same file where the file system ignores case
+        if (exists(newPath))
+            return trMsg("MOVE_EXISTS", "name", toUTF32(relativePath(newPath, sourcePath)));
+        return null;
     }
 
     /// for a rename in `project` (#778): the D files of the workspace's projects that can be compiled together with it,
@@ -3049,16 +3056,22 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     /// for the imports of its module; with `movedName`, moves the module (see moveProjectItem, #328)
     protected void startFileRename(ProjectSourceFile srcfile, string newPath, string movedName = null,
             string sourcePath = null) {
-        import dlangide.ui.renamefile : FileRename;
         Project project = srcfile.project;
         string[] files;
         string[] otherFiles;
         renameSourceFiles(project, files, otherFiles);
-        auto rename = new FileRename(window, srcfile.filename, newPath);
+        auto rename = newFileRename(project, srcfile.filename, newPath);
         rename.otherFiles = otherFiles;
         if (movedName.length)
             rename.moveAs(movedName, sourcePath, allWorkspaceSourcePaths());
         rename.editorOf = delegate(string fileName) { return editorOfFile(fileName); };
+        rename.start(project.sourcePaths, project.filename, files);
+    }
+
+    /// a rename of a file of `project`; the IDE follows it
+    private auto newFileRename(Project project, string oldFile, string newPath) {
+        import dlangide.ui.renamefile : FileRename;
+        auto rename = new FileRename(window, oldFile, newPath);
         rename.fileRenamed = delegate(string oldPath, string renamedPath, DSourceEdit ed) {
             // marks of the old file, before its project item is gone
             ProjectSourceFile oldItem = _wsPanel.findSourceFileItem(oldPath, false);
@@ -3079,7 +3092,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             if (newItem)
                 _wsPanel.selectItem(newItem);
         };
-        rename.start(project.sourcePaths, project.filename, files);
+        return rename;
     }
 
     /// renames the folder `folder` to `newPath` (see renameProjectItem, #289): a package's modules follow; open
@@ -3087,40 +3100,53 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     /// paths; with `movedName`, moves the package (see moveProjectItem, #328)
     protected void startFolderRename(ProjectFolder folder, string newPath, string movedName = null,
             string sourcePath = null) {
-        import std.algorithm : canFind, map;
+        import std.algorithm : map;
         import std.array : array;
-        import dlangide.tools.d.dcdreferences : normalizedFileName, sameFile;
-        import dlangide.ui.renamefolder : FolderRename, isInFolder, movedPath;
         Project project = folder.project;
         string[] files;
         string[] otherFiles;
         renameSourceFiles(project, files, otherFiles);
-        string[] allSourcePaths;
-        string[] projectFiles;
-        // a string import folder can't follow either: dub.json or DUB's default name it (#348)
-        foreach (p; currentWorkspace.projects)
-            if (p.allStringImportPaths.canFind!(sp => isInFolder(normalizedFileName(sp),
-                    normalizedFileName(folder.filename)))) {
-                window.showMessageBox(UIString.fromId("RENAME_FOLDER_TITLE"c),
-                        UIString.fromRaw(trMsg("RENAME_FOLDER_STRING_IMPORTS", "name", folder.name)));
-                return;
-            }
-        foreach (p; currentWorkspace.projects) {
-            allSourcePaths ~= p.sourcePaths;
-            projectFiles ~= p.filename;
+        if (hasStringImports(folder.filename)) {
+            window.showMessageBox(UIString.fromId("RENAME_FOLDER_TITLE"c),
+                    UIString.fromRaw(trMsg("RENAME_FOLDER_STRING_IMPORTS", "name", folder.name)));
+            return;
         }
-        auto rename = new FolderRename(window, folder.filename, newPath);
+        auto rename = newFolderRename(project, folder.filename, newPath);
         rename.otherFiles = otherFiles;
         if (movedName.length)
-            rename.moveAs(movedName, sourcePath, allSourcePaths);
+            rename.moveAs(movedName, sourcePath, allWorkspaceSourcePaths());
         rename.editorOf = delegate(string fileName) { return editorOfFile(fileName); };
-        rename.editorsIn = delegate(string dir) {
-            DSourceEdit[] res;
-            foreach (ed; allOpenedEditors())
-                if (ed.filename.length && isInFolder(normalizedFileName(ed.filename), dir))
-                    res ~= ed;
-            return res;
-        };
+        rename.editorsIn = delegate(string dir) { return editorsIn(dir); };
+        rename.startFolder(project.sourcePaths, allWorkspaceSourcePaths(), currentWorkspace.projects.map!(p => p.filename).array, files);
+    }
+
+    /// a string import folder can't follow a rename of `folder`: dub.json or DUB's default name it (#348)
+    private bool hasStringImports(string folder) {
+        import dlangide.tools.d.dcdreferences : normalizedFileName;
+        import dlangide.ui.renamefolder : isInFolder;
+        import std.algorithm : any;
+        return currentWorkspace.projects.any!(p => p.allStringImportPaths.any!(path => isInFolder(normalizedFileName(path),
+            normalizedFileName(folder))));
+    }
+
+    /// the editors of `dir`, a file, or of the files in the folder `dir`
+    private DSourceEdit[] editorsIn(string dir) {
+        import dlangide.tools.d.dcdreferences : normalizedFileName;
+        import dlangide.ui.renamefolder : isInFolder;
+        DSourceEdit[] res;
+        foreach (ed; allOpenedEditors())
+            if (ed.filename.length && isInFolder(normalizedFileName(ed.filename), dir))
+                res ~= ed;
+        return res;
+    }
+
+    /// a rename of a folder of `project`; the IDE follows it
+    private auto newFolderRename(Project project, string oldFolder, string newPath) {
+        import std.algorithm : canFind, map;
+        import std.array : array;
+        import dlangide.tools.d.dcdreferences : normalizedFileName, sameFile;
+        import dlangide.ui.renamefolder : FolderRename, isInFolder, movedPath;
+        auto rename = new FolderRename(window, oldFolder, newPath);
         rename.folderRenamed = delegate(string oldDir, string newDir, DSourceEdit[] editors) {
             // the marks of the files in the folder, before their project items are gone
             string[] marked;
@@ -3162,7 +3188,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             setClosedFiles(_closedFiles.map!(f => movedPath(normalizedFileName(f), oldDir, newDir)).array);
             _wsPanel.selectPath(newDir);
         };
-        rename.startFolder(project.sourcePaths, allSourcePaths, projectFiles, files);
+        return rename;
     }
 
     /// the source folders of all the workspace's projects
@@ -5061,6 +5087,134 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         return res;
     }
 
+    ModuleRename mcpRenameModule(string path, string newName) {
+        import dlangide.tools.d.dcdreferences : fileKey, LineIndex, normalizedFileName, sameFile, withoutByteOrderMark;
+        import dlangide.tools.realpath : realPath;
+        import dlangide.ui.renamefile : FileRename;
+        import dlangide.ui.renamefolder : caseMismatch, FolderRename, innermostSourcePath, isInFolder, movableName, movedPath;
+        import dlangide.ui.renamescope : projectsRelatedTo;
+        import std.algorithm : any, filter, map;
+        import std.array : array, join;
+        import std.file : exists, isDir;
+        import std.path : absolutePath, buildPath, dirName, relativePath;
+        import std.utf : toUTF8;
+        ModuleRename res;
+        ModuleRename failed(string error) {
+            res.error = error;
+            return res;
+        }
+        if (!currentWorkspace)
+            return failed("No workspace is open");
+        path = normalizedFileName(absolutePath(path, normalizedFileName(currentWorkspace.dir)));
+        if (!exists(path))
+            return failed("There is no file or folder " ~ path);
+        if (isLink(path))
+            return failed("Not changed: this is a symbolic link: " ~ path);
+        immutable bool folder = isDir(path);
+        // as dub.json names them now: the agent can have added one
+        string[] sourcePaths;
+        bool delegate(string) isFragment;
+        foreach (p; currentWorkspace.projects)
+            sourcePaths ~= p.currentSourcePaths(isFragment);
+        string sourcePath = innermostSourcePath(path, sourcePaths);
+        // as the names are on disk: modules are compared with upper and lower case, also where the file system ignores it
+        if (sourcePath) {
+            path = buildPath(sourcePath, relativePath(path, sourcePath));
+            for (string other; (other = caseMismatch(sourcePath, path)).length && other.length <= path.length;)
+                path = other ~ path[other.length .. $];
+        }
+        res.oldName = movableName(path, folder, sourcePaths);
+        if (!res.oldName)
+            return failed("Not changed: not a module or package in a source folder of a project of the workspace: " ~ path
+                ~ ". For a package.d give its folder");
+        EditableProject[] projects = mcpEditableProjects();
+        KnownFolders known = allKnownFolders();
+        // the project with this place: `inside` has no symbolic links and is in a folder that exists
+        // in a project in another one: the one with the innermost source folder
+        string realSource = sourcePath ? realPath(sourcePath) : null;
+        Project projectOf(string inside) {
+            Project found;
+            if (inside)
+                foreach (ref p; projects)
+                    if (known.contains(folder ? inside : inside.dirName) && p.sourceFolders.any!(s => isInFolder(inside, s))
+                            && isInFolder(inside, p.dir) && !isInFolder(inside, buildPath(p.dir, ".dub")) && !isInFolder(inside, buildPath(p.dir, ".git")))
+                        if (!found || p.sourceFolders.any!(s => sameFile(s, realSource)))
+                            found = p.project;
+            return found;
+        }
+        Project project = projectOf(realPath(path));
+        if (!project || (!folder && !projectsToEdit(path, projects, known).length))
+            return failed("Not changed: not in the folder of a project of the workspace: " ~ path);
+        if (res.oldName == newName)
+            return failed("It has this name already");
+        if (dstring message = cannotMove(res.oldName, path, sourcePath, sourcePaths, folder, newName, res.newPath))
+            return failed(toUTF8(message));
+        string parent = res.newPath.dirName;
+        while (!exists(parent) && parent.dirName != parent)
+            parent = parent.dirName;
+        string realParent = realPath(parent);
+        if (!realParent || !projectOf(folder ? realParent : buildPath(realParent, "x")))
+            return failed("Not changed: the new place isn't in the folder of a project of the workspace: " ~ res.newPath);
+        if (folder && hasStringImports(path))
+            return failed(toUTF8(trMsg("RENAME_FOLDER_STRING_IMPORTS", "name", toUTF32(path.baseName))));
+        if (string unsaved = mcpUnsavedSource())
+            return failed("Not changed: a D file has unsaved changes in DlangIDE. The user has to save it first: " ~ unsaved);
+        if (DSourceEdit unsaved = unsavedForRename(path))
+            return failed("Not changed: a file has unsaved changes in DlangIDE. The user has to save it first: " ~ unsaved.filename);
+
+        Project[] relatedProjects = projectsRelatedTo(project, currentWorkspace.projects);
+        McpSources sources = mcpSourcesOf(relatedProjects, known);
+        // a link to a moved file would lead nowhere, and its text would be changed twice
+        string real_ = realPath(path);
+        foreach (f; sources.files) {
+            string target = realPath(f);
+            if (target && (isInFolder(f, path) ? !sameFile(target, movedPath(f, path, real_)) : isInFolder(target, real_)))
+                return failed("Not changed: there is a symbolic link in the sources. Remove it first: " ~ f);
+        }
+        bool[string] related;
+        foreach (f; sources.files)
+            related[fileKey(f)] = true;
+        FileRename rename = folder ? newFolderRename(project, path, res.newPath) : newFileRename(project, path, res.newPath);
+        if (relatedProjects.length < currentWorkspace.projects.length)
+            rename.otherFiles = mcpSourcesOf(currentWorkspace.projects, known).files.filter!(f => fileKey(f) !in related).array;
+        string[] ownSourcePaths = project.currentSourcePaths(isFragment);
+        rename.moveAs(newName, sourcePath, sourcePaths);
+        rename.editorOf = delegate(string fileName) { return cast(DSourceEdit)null; }; // nothing is unsaved: the files as they are
+        rename.onError = (dstring message) { res.error = toUTF8(message); };
+        rename.onQuestion = (dstring[] notes) { res.problems = notes.map!(n => toUTF8(n)).array; };
+        if (auto folderRename = cast(FolderRename)rename)
+            folderRename.startFolder(ownSourcePaths, sourcePaths, currentWorkspace.projects.map!(p => p.filename).array,
+                sources.files);
+        else
+            rename.start(ownSourcePaths, project.filename, sources.files);
+        if (res.error)
+            return res;
+        if (sources.skippedFolders.length)
+            res.problems ~= "These folders weren't searched, since they were added after the workspace was opened. The user has to open it again"
+                ~ " first: " ~ sources.skippedFolders.join(", ");
+        string[] files;
+        foreach (c; rename.changes) {
+            files ~= c.fileName;
+            auto lines = LineIndex(withoutByteOrderMark(c.text));
+            foreach (e; c.edits) {
+                ModulePlace place = {file: c.fileName};
+                lines.position(e.offset, place.line, place.column);
+                place.text = lines.lineText(place.line);
+                res.places ~= place;
+            }
+        }
+        string[] others = files.filter!(f => !projectsToEdit(f, projects, known).length).array;
+        if (others.length)
+            return failed("Not changed: " ~ res.oldName ~ " is also used in files that can't be changed: " ~ others.join(", "));
+        res.oldPath = path;
+        res.apply = () {
+            if (string error = mcpCannotChange())
+                return error;
+            return rename.renameAtOnce(editorsIn(path), (names, change) => changeAllFiles(names, change));
+        };
+        return res;
+    }
+
     string mcpUnsavedSource() {
         DSourceEdit editor = unsavedDSourceEditor();
         return editor ? editor.filename : null;
@@ -5081,6 +5235,13 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     string mcpChangeFiles(string[] files, scope string delegate(string file, string text, out string error) change) {
+        if (string error = mcpCannotChange())
+            return error;
+        return changeAllFiles(files, change);
+    }
+
+    /// ditto, without checking if the IDE is busy
+    private string changeAllFiles(string[] files, scope string delegate(string file, string text, out string error) change) {
         import dlangide.tools.d.dcdreferences : sameFile, withoutByteOrderMark;
         import dlangide.tools.realpath : realPath;
         import dlangui.core.files : writeFileSafely;
@@ -5106,8 +5267,6 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 return false; // it is written again then
             }
         }
-        if (string error = mcpCannotChange())
-            return error;
         Change[] changes;
         foreach (file; files) {
             Change c = {file: file};
@@ -5161,6 +5320,11 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /// what `mcpSources` says, only for some projects
     private McpSources mcpSourcesOf(Project[] projects) {
+        return mcpSourcesOf(projects, allKnownFolders());
+    }
+
+    /// ditto; `known`: from `allKnownFolders`, which reads many folders
+    private McpSources mcpSourcesOf(Project[] projects, KnownFolders known) {
         import dlangide.tools.d.dcdinterface : sourceFilesUnder;
         import dlangide.tools.d.dcdreferences : fileKey, normalizedFileName;
         import dlangide.ui.renamefolder : isInFolder;
@@ -5170,7 +5334,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         import std.path : dirName;
         McpSources res;
         workspaceSourceFiles(null, res.files, res.importPaths, projects);
-        res.known = allKnownFolders();
+        res.known = known;
         bool[string] checked; // the folders of the files
         string[] skipped;
         bool isKnown(string folder) {

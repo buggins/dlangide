@@ -8,7 +8,7 @@ import dlangide.mcp.lint;
 import dlangide.mcp.server;
 import dlangide.mcp.stdio;
 import dlangide.mcp.imports : McpImportTools;
-import dlangide.mcp.rename : McpRenameTool;
+import dlangide.mcp.rename : McpRenameTool, ModuleRename;
 import dlangide.mcp.symbols : McpSymbolTools;
 import dlangide.mcp.tools;
 import dlangide.tools.d.dcdinterface : DCDInterface;
@@ -56,6 +56,8 @@ interface McpHost {
     string[] mcpEditableFiles(string[] files);
     /// changes all these files or none, as `mcpChangeFile`; `change` can set `error` instead
     string mcpChangeFiles(string[] files, scope string delegate(string file, string text, out string error) change);
+    /// checks the rename or move of a module (`path`: its file) or package (its folder) to the full name `newName`; changes nothing yet
+    ModuleRename mcpRenameModule(string path, string newName);
     /// what the status line shows of the agent changed: its name, the last tool (null if it isn't known), if a call is running
     void mcpStateChanged(string client, string tool, bool busy);
     /// the client closed the connection
@@ -255,7 +257,7 @@ final class McpSession {
         _server.addTool(dependency);
 
         auto symbols = new McpSymbolTools(_host, _uiThread);
-        foreach (tool; symbols.tools ~ new McpImportTools(_host, _uiThread).tools ~ new McpRenameTool(_host, _uiThread, symbols).tool)
+        foreach (tool; symbols.tools ~ new McpImportTools(_host, _uiThread).tools ~ new McpRenameTool(_host, _uiThread, symbols).tools)
             _server.addTool(tool);
     }
 

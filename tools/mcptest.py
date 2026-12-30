@@ -1222,6 +1222,191 @@ def test_rename(program):
         server.close()
 
 
+def test_rename_module(program):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        directory = os.path.realpath(directory)
+        home = os.path.join(directory, "home")
+        os.makedirs(os.path.join(home, ".dlangide"))
+        with open(os.path.join(home, ".dlangide", "settings.json"), "w") as f:
+            f.write('{"mcp": {"allow": "edit"}}')
+        project = os.path.join(directory, "app")
+        sources = {
+            "dub.json": '{"name": "app", "targetType": "library", "dependencies": {"lib": {"path": "../lib"}}}',
+            "dub.selections.json": '{"fileVersion": 1, "versions": {"lib": {"path": "../lib"}}}',
+            "../lib/dub.json": '{"name": "lib", "targetType": "library"}',
+            "../lib/source/lib/names.d": "module lib.names;\n",
+            "source/app/shapes.d": "\ufeffmodule app.shapes;\r\nint area;\r\n",
+            "source/app/ui/frame.d": "module app.ui.frame;\nimport app.shapes : area;\nimport app.ui.panel;\nint f() { return app.shapes.area; }\n",
+            "source/app/ui/panel.d": "module app.ui.panel;\n",
+            "source/app/main.d": "module app.main;\nimport app.ui.frame, app.shapes;\n",
+            "source/single.d": "module single;\n",
+            "source/user.d": "module user;\nimport single;\n",
+        }
+
+        def path(file):
+            return os.path.normpath(os.path.join(project, file))
+
+        def check(expected):
+            for file, content in expected.items():
+                with open(path(file), "rb") as f:
+                    text = f.read().decode()
+                assert text == content, (file, text)
+            count = sum(len(files) for _, _, files in os.walk(os.path.join(project, "source")))
+            assert count == sum(file.startswith("source") for file in expected), count
+
+        for file, content in sources.items():
+            os.makedirs(os.path.dirname(path(file)), exist_ok=True)
+            with open(path(file), "wb") as f:
+                f.write(content.encode())
+        server = Server(program, "--mcp", project, home=home)
+        initialize(server)
+
+        def call(file, name, **arguments):
+            return server.request("tools/call", {"name": "rename_module", "arguments": {"path": file, "newName": name, **arguments}})["result"]
+
+        def rename(file, name, **arguments):
+            result = call(file, name, **arguments)
+            assert not result["isError"], result
+            return result["structuredContent"]
+
+        # refused: nothing is changed. Some messages are in the language of the user
+        for file, name, text in (("source/app/shapes.d", "app.a b", ""), ("source/app/shapes.d", "app.shapes", "already"),
+                                 ("source/app/shapes.d", "app.main", ""), ("source/app/shapes.d", "app.main.shapes", "app.main"),
+                                 ("source/app/ui", "app.ui.inner", ""), ("source/app/missing.d", "app.x", "There is no file"),
+                                 ("source", "app.x", "not a module or package"), ("dub.json", "app.x", "not a module or package"),
+                                 ("../lib/source/lib/names.d", "lib.x", "Not changed"), ("../lib/source/lib", "x", "Not changed")):
+            result = call(file, name, apply=True, ignoreProblems=True)
+            assert result["isError"] and text in result["content"][0]["text"], (file, name, result)
+        check(sources)
+        if os.name == "posix":
+            # through a link out of the project
+            os.symlink(os.path.join(directory, "home"), path("source/link"))
+            result = call("source/app/shapes.d", "link.shapes", apply=True)
+            assert result["isError"] and "the new place" in result["content"][0]["text"], result
+            os.remove(path("source/link"))
+
+        if os.name == "posix":
+            # another name of the module, and one in a package
+            for link, file, name in (("source/alias.d", "source/app/shapes.d", "app.x"), ("source/app/ui/alias.d", "source/app/ui", "app.x")):
+                os.symlink(path("source/app/shapes.d"), path(link))
+                result = call(file, name, apply=True, ignoreProblems=True)
+                assert result["isError"] and "symbolic link" in result["content"][0]["text"] and "alias.d" in result["content"][0]["text"], result
+                os.remove(path(link))
+        elif os.name == "nt":
+            # the name as it is on disk
+            seen = rename("Source/App/Shapes.d", "app.geometry.forms")
+            assert seen["oldName"] == "app.shapes" and seen["count"] == 4, seen
+        seen = rename("source/app/shapes.d", "app.geometry.forms")
+        assert not seen["renamed"] and seen["oldName"] == "app.shapes" and seen["count"] == 4 and not seen["problems"], seen
+        assert [(os.path.basename(p["file"]), p["line"], p["column"]) for p in sorted(seen["places"], key=lambda p: (os.path.basename(p["file"]), p["line"]))] \
+            == [("frame.d", 2, 8), ("frame.d", 4, 18), ("main.d", 2, 22), ("shapes.d", 1, 8)], seen
+        check(sources)
+        if os.name == "posix" and os.geteuid():
+            # the new folder can't be made: the names in the files are changed back
+            os.chmod(path("source/app"), 0o555)
+            result = call("source/app/shapes.d", "app.geometry.forms", apply=True)
+            os.chmod(path("source/app"), 0o755)
+            assert result["isError"] and "Not changed" in result["content"][0]["text"], result
+            check(sources)
+        seen = rename("source/app/shapes.d", "app.geometry.forms", apply=True)
+        assert seen["renamed"] and os.path.samefile(seen["newPath"], path("source/app/geometry/forms.d")), seen
+        expected = {file: text.replace("app.shapes", "app.geometry.forms") for file, text in sources.items()}
+        expected["source/app/geometry/forms.d"] = expected.pop("source/app/shapes.d")
+        check(expected)
+
+        # a package
+        seen = rename("source/app/ui", "app.gui", apply=True)
+        assert seen["renamed"] and seen["oldName"] == "app.ui" and seen["count"] == 4, seen
+        expected = {file.replace("app/ui/", "app/gui/"): text.replace("app.ui", "app.gui") for file, text in expected.items()}
+        check(expected)
+
+        # names without a package could be variables: only with ignoreProblems
+        seen = rename("source/single.d", "app.single", apply=True)
+        assert not seen["renamed"] and len(seen["problems"]) == 1, seen
+        check(expected)
+        seen = rename("source/single.d", "app.single", apply=True, ignoreProblems=True)
+        expected["source/app/single.d"] = "module app.single;\n"
+        del expected["source/single.d"]
+        expected["source/user.d"] = "module user;\nimport app.single;\n"
+        assert seen["renamed"], seen
+        check(expected)
+        server.close()
+
+
+def test_rename_open_files(program):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        directory = os.path.realpath(directory)
+        home = os.path.join(directory, "home")
+        os.makedirs(os.path.join(home, ".dlangide"))
+        with open(os.path.join(home, ".dlangide", "settings.json"), "w") as f:
+            f.write('{"mcp": {"allow": "edit"}}')
+        # a project in another one
+        os.makedirs(os.path.join(directory, "sub", "source", "app", "ui"))
+
+        def path(file):
+            return os.path.join(directory, *file.split("/"))
+
+        for file, content in (("dub.json", b'{"name": "outer", "targetType": "library", "sourcePaths": ["."], "importPaths": ["."]}'),
+                              ("sub/dub.json", b'{"name": "inner", "mainSourceFile": "source/start.d"}'),
+                              ("sub/source/start.d", b"module start;\nimport app.ui.panel;\nvoid main() {}\n"),
+                              ("sub/source/app/ui/panel.d", b"module app.ui.panel;\n"), ("sub/source/app/ui/old.d", b"module app.ui.old;\n"),
+                              ("sub/source/app/ui/notes.txt", b"f\xfcr\n"),
+                              ("w.dlangidews", b'{"name": "w", "projects": {"outer": "dub.json", "inner": "sub/dub.json"}}')):
+            with open(path(file), "wb") as f:
+                f.write(content)
+
+        def start(*files):
+            with open(path("w.dlangidews.wssettings"), "w") as f:
+                json.dump({"startupProject": "inner", "files": [{"file": path(file), "column": 0, "row": 0} for file in files]}, f)
+            server = Server(program, "--mcp", path("w.dlangidews"), home=home)
+            initialize(server)
+            return server
+
+        def rename(server, file, name):
+            return server.request("tools/call", {"name": "rename_module", "arguments": {"path": file, "newName": name, "apply": True}})["result"]
+
+        server = start("sub/source/app/ui/notes.txt")
+        result = rename(server, "sub/source/start.d", "begin")
+        assert not result["isError"] and not result["structuredContent"]["renamed"] and len(result["structuredContent"]["problems"]) == 1, result
+        result = rename(server, "sub/source/app/ui", "app.gui")
+        assert result["isError"] and "isn't valid UTF-8" in result["content"][0]["text"], result
+        server.close()
+        # saving would make the line ends the same
+        with open(path("sub/source/app/ui/mixed.d"), "wb") as f:
+            f.write(b"module app.ui.mixed;\r\nint x;\n")
+        server = start("sub/source/app/ui/mixed.d")
+        result = rename(server, "sub/source/app/ui", "app.gui")
+        assert result["isError"] and "mixed line endings" in result["content"][0]["text"], result
+        server.close()
+        os.remove(path("sub/source/app/ui/mixed.d"))
+        server = start("sub/source/app/ui/panel.d", "sub/source/app/ui/old.d")
+        os.remove(path("sub/source/app/ui/old.d"))
+        result = rename(server, "sub/source/app/ui", "app.gui")
+        assert result["isError"] and "deleted" in result["content"][0]["text"], result
+        with open(path("sub/source/app/ui/panel.d")) as f:
+            assert f.read() == "module app.ui.panel;\n"
+        with open(path("sub/source/app/ui/old.d"), "w") as f:
+            f.write("module app.ui.old;\n")
+        result = rename(server, "sub/source/app/ui", "app.gui")
+        assert not result["isError"] and result["structuredContent"]["renamed"], result
+        assert sorted(os.listdir(path("sub/source/app/gui"))) == ["notes.txt", "old.d", "panel.d"] and not os.path.exists(path("sub/source/app/ui"))
+        with open(path("sub/source/app/gui/notes.txt"), "rb") as f:
+            assert f.read() == b"f\xfcr\n"
+        with open(path("sub/source/app/gui/panel.d")) as f:
+            assert f.read() == "module app.gui.panel;\n"
+        # a source folder that was just added; an import in a string, though nothing else has the name
+        for file, content in (("sub/gen/proto/ids.d", "int id;\n"), ("sub/source/mixed_in.d", 'module mixed_in;\nmixin("import proto.ids;");\n'),
+                              ("sub/dub.json", '{"name": "inner", "sourcePaths": ["source", "gen"]}')):
+            os.makedirs(os.path.dirname(path(file)), exist_ok=True)
+            with open(path(file), "w") as f:
+                f.write(content)
+        result = rename(server, "sub/gen/proto", "names")
+        assert not result["isError"], result
+        result = result["structuredContent"]
+        assert not result["renamed"] and result["oldName"] == "proto" and result["count"] == 0 and len(result["problems"]) == 1, result
+        server.close()
+
+
 def test_modern(program):
     server = Server(program, "--mcp=stdio")
     result = server.modern_request("server/discover")["result"]
@@ -1259,7 +1444,7 @@ def test_allowed(program):
             if allow in ("read", "later") or option == "read":
                 assert not changing and "doesn't allow build" in text, (changing, text)
             else:
-                edit = {"set_dependency", "add_import", "sort_imports", "rename_symbol"} if allow == "edit" and option is None else set()
+                edit = {"set_dependency", "add_import", "sort_imports", "rename_symbol", "rename_module"} if allow == "edit" and option is None else set()
                 assert changing == {"build", "check", "lint", "run_tests", "set_build_options"} | edit and "No workspace" in text, (changing, text)
                 result = server.request("tools/call", {"name": "set_dependency", "arguments": {"name": "a", "reset": True}})["result"]
                 assert result["isError"] and ("No workspace" if edit else "that change no files") in result["content"][0]["text"], result
@@ -1494,7 +1679,7 @@ def test_same_workspace(program):
 def main():
     program = os.path.abspath(sys.argv[1])
     for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_additional_parameters, \
-            test_check, test_lint, test_dependencies, test_imports, test_rename, test_symbols, test_run_tests, test_command_line, \
+            test_check, test_lint, test_dependencies, test_imports, test_rename, test_rename_module, test_rename_open_files, test_symbols, test_run_tests, test_command_line, \
             test_shared_settings, test_same_workspace:
         test(program)
         print(test.__name__, "ok", flush=True)
