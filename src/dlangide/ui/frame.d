@@ -46,6 +46,7 @@ import dlangide.workspace.workspace;
 import dlangide.workspace.settingsmerge : lockOpenWorkspace;
 import dlangide.workspace.project;
 import dlangide.builders.builder;
+import dlangide.mcp.folders : KnownFolders, McpSources;
 import dlangide.mcp.lint : LintRequest;
 import dlangide.builders.check : CheckRequest, describeParameters, ProjectCheck;
 import dlangide.tools.editortool;
@@ -3227,6 +3228,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     } else {
                         // project added to current workspace
                         loadProject(res.project);
+                        addKnownFolders(res.project);
                         updateTreeGraph();
                         hideHomeScreen();
                     }
@@ -3560,6 +3562,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                             // add to current
                             currentWorkspace.addProject(project);
                             loadProject(project);
+                            addKnownFolders(project);
                             currentWorkspace.save();
                             updateTreeGraph();
                             hideHomeScreen();
@@ -3714,6 +3717,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         cancelRestart(); // its project is the old workspace's (#728)
         cancelAutoBuild(); // (#784)
         currentWorkspace = ws;
+        _knownFolders = KnownFolders.init;
+        addKnownFolders(null);
         _wsPanel.workspace = ws;
         _closedFiles = ws ? ws.closedFiles : null; // File > Recently closed files of this workspace (#331)
         updateClosedFilesMenu();
@@ -4793,42 +4798,112 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     @property DCDInterface mcpDcd() { return dcdInterface; }
 
-    void mcpSourceFiles(out string[] files, out string[] importPaths) {
+    /// the folders of the projects and libraries that the user opened (#886)
+    private KnownFolders _knownFolders;
+
+    /// `project`: one that the user has added; null: all of the workspace
+    private void addKnownFolders(Project project) {
+        import std.algorithm : canFind, map;
+        import std.array : array;
+        import std.path : dirName;
+        if (!startedByAgent || !currentWorkspace)
+            return;
+        Project[] projects;
+        void addProject(Project p) {
+            if (projects.canFind!(other => other is p))
+                return;
+            projects ~= p;
+            foreach (other; p.dependencies ~ p.subPackages)
+                addProject(other);
+        }
+        if (project)
+            addProject(project);
+        else
+            projects = currentWorkspace.projects;
+        string[] files, importPaths;
+        workspaceSourceFiles(null, files, importPaths, projects);
+        _knownFolders.add(projects.map!(p => p.dir).array ~ importPaths);
+        foreach (p; projects)
+            _knownFolders.add(pathDependencyFolders(p.packageFile));
+        // links in the source folders can lead to other folders and files
+        bool[string] seen;
+        foreach (file; files) {
+            seen[file.dirName] = true;
+            if (isLink(file))
+                _knownFolders.add([file]);
+        }
+        _knownFolders.add(seen.keys);
+    }
+
+    private static bool isLink(string file) {
+        import std.file : FileException, isSymlink;
+        try {
+            return isSymlink(file);
+        } catch (FileException e) {
+            return false; // it was deleted just now
+        }
+    }
+
+    /// also with the folders of DUB's packages and of the compilers: the user can have installed others since then
+    private KnownFolders allKnownFolders() {
+        KnownFolders res = _knownFolders;
+        auto finder = new DubPackageFinder;
+        scope(exit) destroy(finder);
+        res.add(finder.packageDirs);
+        foreach (project; currentWorkspace.projects)
+            res.add(project.builderSourcePaths(_settings));
+        return res;
+    }
+
+    McpSources mcpSources() {
         import dlangide.tools.d.dcdinterface : sourceFilesUnder;
         import dlangide.tools.d.dcdreferences : fileKey, normalizedFileName;
-        import dlangide.tools.realpath : realPath;
         import dlangide.ui.renamefolder : isInFolder;
-        import std.algorithm : any, canFind, filter, map;
+        import std.algorithm : any, canFind, filter, map, sort;
         import std.array : array;
         import std.file : exists;
-        workspaceSourceFiles(null, files, importPaths);
-        files = files.filter!(f => exists(f)).array;
+        import std.path : dirName;
+        McpSources res;
+        workspaceSourceFiles(null, res.files, res.importPaths);
+        res.known = allKnownFolders();
+        bool[string] checked; // the folders of the files
+        string[] skipped;
+        bool isKnown(string folder) {
+            if (auto found = folder in checked)
+                return *found;
+            immutable bool known = res.known.contains(folder);
+            if (!known && exists(folder))
+                skipped ~= normalizedFileName(folder);
+            return checked[folder] = known;
+        }
+        res.files = res.files.filter!(f => exists(f) && isKnown(f.dirName)).array;
+        res.importPaths = res.importPaths.filter!isKnown.array;
         // the projects' trees don't have the files just written by the agent yet, those of libraries not at all
         bool[string] seen;
-        foreach (f; files)
+        foreach (f; res.files)
             seen[fileKey(f)] = true;
-        string[] projectFolders = currentWorkspace.projects.map!(p => realPath(p.dir)).filter!(d => d.length > 0).array;
         foreach (project; currentWorkspace.projects) {
             bool delegate(string) isFragment;
-            // as dub.json names them now: the agent can have added one (#884). A folder outside of the projects only if it was
-            // loaded with them: the agent can read the files of all these folders
+            // as dub.json names them now: the agent can have added one (#884)
             foreach (dir; project.currentSourcePaths(isFragment)) {
-                if (!project.sourcePaths.canFind(dir)) {
-                    string real_ = realPath(dir);
-                    if (!real_ || !projectFolders.any!(p => isInFolder(real_, p)))
-                        continue;
-                }
-                if (!importPaths.canFind(dir))
-                    importPaths ~= dir;
+                if (!isKnown(dir))
+                    continue;
+                if (!res.importPaths.canFind(dir))
+                    res.importPaths ~= dir;
                 foreach (f; sourceFilesUnder(dir)) {
                     string name = normalizedFileName(f);
                     if (fileKey(name) in seen || isFragment(name))
                         continue;
                     seen[fileKey(name)] = true;
-                    files ~= name;
+                    res.files ~= name;
                 }
             }
         }
+        res.folders = res.importPaths ~ currentWorkspace.projects.map!(p => p.dir).filter!isKnown.array;
+        foreach (folder; skipped.sort) // one that holds others comes before them
+            if (!res.skippedFolders.any!(other => isInFolder(folder, other)))
+                res.skippedFolders ~= folder;
+        return res;
     }
 
     /// a build requested by the agent

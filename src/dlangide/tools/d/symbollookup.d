@@ -17,6 +17,8 @@ struct SymbolLookup {
     string lineText;
     /// its documentation comments, without decoration: several for overloads
     string[] documentation;
+    /// the file of each of them: overloads can be declared in several modules
+    string[] documentationFiles;
 }
 
 /// the symbol `name` ("size", or "bar.size" to tell it from "foo.size") in the line `line` (0-based) of `content`, the text of
@@ -84,8 +86,11 @@ SymbolLookup lookupSymbol(ref ModuleCache cache, string[] importPaths, string fi
     request.kind = RequestKind.doc;
     foreach (c; getDoc(request, cache).completions) {
         string doc = cleanDocComment(c.documentation);
-        if (doc.length)
+        if (doc.length) {
             res.documentation ~= doc;
+            // those of `content` are in the file "stdin"
+            res.documentationFiles ~= normalizedFileName(c.symbolFilePath == "stdin" ? fileName : c.symbolFilePath);
+        }
     }
     return res;
 }
@@ -235,7 +240,7 @@ unittest {
     string read(string name) { assert(0, name); }
     SymbolLookup r = lookupSymbol(cache, null, "/m.d", text, 3, "twice", true, &read);
     assert(!r.error && r.line == 2 && r.column == 4, r.error);
-    assert(r.lineText == "int twice(int n) { return n * 2; }" && r.documentation == ["Twice of it."]);
+    assert(r.lineText == "int twice(int n) { return n * 2; }" && r.documentation == ["Twice of it."] && r.documentationFiles.length == 1);
     assert(r.target.fileName == normalizedFileName("/m.d") && r.target.name == "twice");
     r = lookupSymbol(cache, null, "/m.d", text, 2, "n", true, &read); // the parameter
     assert(!r.error && r.line == 2 && r.column == 14 && !r.documentation.length);

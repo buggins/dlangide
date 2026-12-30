@@ -1229,6 +1229,61 @@ class Project : WorkspaceItem {
     }
 }
 
+/// the folders of the path dependencies that a package file names, and of those that these packages name: also before DUB has
+/// written dub.selections.json. `packageFile` can be missing
+string[] pathDependencyFolders(string packageFile) {
+    import std.algorithm : canFind;
+    string[] res;
+    void addPackage(string fileName) {
+        auto file = new SettingsFile();
+        if (!fileName || !file.load(fileName))
+            return;
+        void addDependencies(Setting settings) {
+            Setting dependencies = settings.objectByPath("dependencies");
+            if (dependencies && dependencies.isObject)
+                foreach (string name, Setting value; dependencies) {
+                    string path = value.isObject ? value.getString("path") : null;
+                    if (!path.length)
+                        continue;
+                    path = buildNormalizedPath(fileName.absolutePath.dirName, path);
+                    if (res.canFind(path))
+                        continue;
+                    res ~= path;
+                    addPackage(DubPackageFinder.findPackageFile(path));
+                }
+            foreach (key; ["configurations", "subPackages"]) {
+                Setting list = settings.objectByPath(key);
+                if (list && list.isArray)
+                    foreach (i; 0 .. cast(int)list.length)
+                        if (list[i] && list[i].isObject)
+                            addDependencies(list[i]);
+            }
+        }
+        addDependencies(file.setting);
+    }
+    addPackage(packageFile);
+    return res;
+}
+
+unittest {
+    import std.conv : to;
+    import std.path : buildPath;
+    string root = buildNormalizedPath(tempDir, "dlangide-path-dependencies-" ~ to!string(thisProcessID));
+    scope(exit) if (root.exists) rmdirRecurse(root);
+    foreach (name, json; ["app": `{"name": "app", "dependencies": {"a": {"path": "../a"}, "b": "~>1.0", "c": {"version": "1.0"}},
+            "configurations": [{"name": "x", "dependencies": {"d": {"path": "../missing"}}}],
+            "subPackages": ["./sub", {"name": "s", "dependencies": {"e": {"path": "e"}}}]}`,
+            "a": `{"name": "a", "dependencies": {"app": {"path": "../app"}, "f": {"path": "../f/"}}}`, "f": `{"name": "f"}`]) {
+        mkdirRecurse(buildPath(root, name));
+        std.file.write(buildPath(root, name, "dub.json"), json);
+    }
+    import std.algorithm : sort;
+    import std.array : array;
+    assert(pathDependencyFolders(buildPath(root, "app", "dub.json")).sort.array
+        == [buildPath(root, "a"), buildPath(root, "app"), buildPath(root, "app", "e"), buildPath(root, "f"), buildPath(root, "missing")]);
+    assert(!pathDependencyFolders(buildPath(root, "none.json")).length && !pathDependencyFolders(null).length);
+}
+
 /**
     Package file of an entry of the "versions" object of dub.selections.json (#559), null if not found:
     $(UL
