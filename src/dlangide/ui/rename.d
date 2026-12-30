@@ -17,6 +17,7 @@ import dlangide.tools.d.dcdinterface : FindReferencesCallbacks;
 import dlangide.tools.d.dcdreferences : ReferenceTarget, SymbolReference, fileKey, sameFile;
 import dlangide.ui.dsourceedit : DSourceEdit;
 import dlangide.ui.messages : trMsg;
+import dlangide.ui.renamefile : savingDamages;
 
 /// the Rename button of the question
 const Action ACTION_RENAME_SYMBOL_OK = new Action(StandardAction.Yes, "RENAME_BUTTON"c);
@@ -239,6 +240,10 @@ class SymbolRename {
                 if (ed.checkExternalChange() != FileChangeKind.unchanged
                         || ed.content.checkExternalChange() != FileChangeKind.unchanged) {
                     showError(trMsg("RENAME_FILE_CHANGED", "file", file));
+                    return;
+                }
+                if (savingDamages(f.fileName)) {
+                    showError(trMsg("RENAME_DAMAGES", "file", file));
                     return;
                 }
                 dstring[] lines;
