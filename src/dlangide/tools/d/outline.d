@@ -5,13 +5,14 @@
 */
 module dlangide.tools.d.outline;
 
+import std.algorithm : min;
 import std.array : appender;
 import std.typecons : Rebindable;
 import std.uni : toLower;
 
 import dparse.ast;
 import dparse.lexer;
-import dparse.parser : parseModule;
+import dlangide.tools.d.parsecode : codeEnd, codeTokens, parseCode;
 import dparse.rollback_allocator : RollbackAllocator;
 
 import dlangide.tools.d.dcdreferences : LineIndex;
@@ -154,14 +155,11 @@ private FileOutline collect(string fileName, string text, bool details) {
     import std.algorithm : map;
     import std.array : join;
     import std.path : baseName, stripExtension;
-    LexerConfig config;
-    config.fileName = fileName;
     auto stringCache = StringCache(StringCache.defaultBucketCount);
-    const(Token)[] tokens = getTokensForParser(cast(ubyte[])text, config, &stringCache);
+    const(Token)[] tokens = codeTokens(text, stringCache, fileName);
     RollbackAllocator rba;
-    uint errors;
-    Module mod = parseModule(tokens, fileName, &rba, &ignoreParserMessage, &errors);
-    auto collector = new OutlineCollector(text, details);
+    Module mod = parseCode(tokens, fileName, &rba);
+    auto collector = new OutlineCollector(text, codeEnd(tokens), details);
     collector.visit(mod);
     FileOutline res;
     if (details) {
@@ -250,9 +248,6 @@ unittest {
     assert(nameOfType(".Base") == "Base" && nameOfType("typeof(a)") is null && nameOfType("A!(") == "A" && nameOfType("") is null);
 }
 
-private void ignoreParserMessage(string fileName, size_t line, size_t column, string message, bool isError) {
-}
-
 private final class OutlineCollector : ASTVisitor {
     alias visit = ASTVisitor.visit;
     /// the symbols of the open declarations, the innermost last; `levels[0]` the file's
@@ -265,6 +260,8 @@ private final class OutlineCollector : ASTVisitor {
     private int _conditions;
     private string _text;
     private LineIndex _lines;
+    /// `codeEnd`: tokens from here on aren't in the text
+    private size_t _codeEnd;
     /// for a FileOutline
     private bool _details;
     /// the declaration that is visited
@@ -285,7 +282,8 @@ private final class OutlineCollector : ASTVisitor {
     }
     private Attributes _attributes;
 
-    this(string text, bool details) {
+    this(string text, size_t codeEnd, bool details) {
+        _codeEnd = codeEnd;
         _details = details;
         // here, not as the field's initializer: that array would be shared by all collectors
         levels = [null];
@@ -304,7 +302,7 @@ private final class OutlineCollector : ASTVisitor {
         s.lastLine = s.line;
         if (node && node.tokens.length) {
             int column;
-            _lines.position(tokenEnd(node.tokens[$ - 1]), s.lastLine, column);
+            _lines.position(min(tokenEnd(node.tokens[$ - 1]), _codeEnd), s.lastLine, column);
         }
         if (_details)
             addDetails(s, node);
@@ -320,7 +318,7 @@ private final class OutlineCollector : ASTVisitor {
         if (tokens.length) {
             const Token last = tokens[$ - 1];
             s.begin = beginWithComments(tokens[0]);
-            s.end = tokenEnd(last);
+            s.end = min(tokenEnd(last), _codeEnd);
             string comment = tokens[0].comment;
             foreach (ref t; last.trailingTrivia) { // `int a; /// its comment`
                 if (t.type == tok!"comment" && _text[s.end .. t.index].isBlankInLine)
@@ -333,6 +331,11 @@ private final class OutlineCollector : ASTVisitor {
                 if (comment.length)
                     s.end = endOfLineComment(s.end);
             }
+            // half-typed code: a comment without an end, with the line break of `codeTokens`
+            if (s.end > _text.length)
+                s.end = _text.length;
+            if (s.begin > s.end)
+                s.begin = s.end;
             s.documentation = cleanDocComment(comment.idup);
         }
         Attributes all = _attributes;
@@ -493,6 +496,8 @@ private final class OutlineCollector : ASTVisitor {
         auto res = appender!string;
         size_t previousEnd = node.tokens[0].index;
         foreach (ref t; node.tokens) {
+            if (t.index >= _codeEnd)
+                break;
             size_t end = tokenEnd(t);
             if (t.index < previousEnd || end > _text.length)
                 return null;
@@ -927,4 +932,26 @@ int z;
     // half-typed code
     foreach (i; 0 .. text.length)
         collectFileOutline("mod.d", text[0 .. i]);
+}
+
+unittest {
+    // half-typed code that libdparse reads behind the end of (#907)
+    foreach (end; ["alias f = delegate", "@A(1)", "auto s = q\"", "auto s = 'ю", "enum e = is(int == ", "auto b = function auto", "auto b = function auto(;", "auto b = function auto(}"]) {
+        OutlineSymbol[] o = collectOutline("m.d", "void main() {}\n" ~ end);
+        assert(o.length && o[0].name == "main", end);
+    }
+    // complete code keeps its symbols, also after a label
+    assert(collectOutline("m.d", "version (A):\nint a;\nvoid f() {}\n").length == 2);
+    // the ends stay in the text
+    foreach (text; ["class C {\n    int x;", "class C {\n    int f() { return 1", "int a; /* todo", "int a; // b"]) {
+        foreach (length; 1 .. text.length + 1) {
+            void check(const OutlineSymbol[] list) {
+                foreach (ref s; list) {
+                    assert(s.begin <= s.end && s.end <= length, text[0 .. length]);
+                    check(s.children);
+                }
+            }
+            check(collectFileOutline("m.d", text[0 .. length]).symbols);
+        }
+    }
 }

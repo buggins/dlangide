@@ -62,29 +62,29 @@ private struct Imports {
 
 /// `text` without a byte order mark
 private Imports findImports(string text) {
-    import dparse.lexer : getTokensForParser, LexerConfig, StringCache, Token, tok;
-    import dparse.parser : parseModule;
+    import dlangide.tools.d.parsecode : codeEnd, codeTokens, parseCode;
+    import dparse.lexer : StringCache, Token, tok;
     import dparse.rollback_allocator : RollbackAllocator;
     import std.algorithm : any, map;
     import std.array : join;
-    LexerConfig config;
     auto stringCache = StringCache(StringCache.defaultBucketCount);
-    const(Token)[] tokens = getTokensForParser(cast(ubyte[])text.dup, config, &stringCache);
+    const(Token)[] tokens = codeTokens(text, stringCache);
     RollbackAllocator rba;
-    uint errors;
-    Module m = parseModule(tokens, "", &rba, &ignoreParserMessage, &errors);
+    Module m = parseCode(tokens, "", &rba);
+    immutable size_t end = codeEnd(tokens);
     Imports res;
     if (text.length > 1 && text[0 .. 2] == "#!")
         res.scriptLineEnd = lineEnd(text, 0);
     if (const ModuleDeclaration declaration = m.moduleDeclaration) {
         const(Token)[] t = declaration.tokens;
         const(Token)[] names = declaration.moduleName ? declaration.moduleName.identifiers : null;
-        if (t.length > 1 && names.length && t[$ - 1].type == tok!";" && t[$ - 2].index == names[$ - 1].index)
+        if (t.length > 1 && names.length && t[$ - 1].type == tok!";" && t[$ - 1].index < end && t[$ - 2].index == names[$ - 1].index)
             res.moduleEnd = t[$ - 1].index + 1;
         else
             res.isModuleBroken = true;
     } else
-        res.isModuleBroken = tokens.length && tokens[0].type == tok!"module";
+        foreach (i, ref t; tokens) // `deprecated("") module`, but not `is(x == module)`
+            res.isModuleBroken |= t.type == tok!"module" && (!i || tokens[i - 1].type != tok!"==");
     bool isBelowPublic, isBelowStatic;
     foreach (d; m.declarations) {
         if (d && d.attributeDeclaration && d.attributeDeclaration.attribute) {
@@ -98,7 +98,8 @@ private Imports findImports(string text) {
                 addLabel(a);
             addLabel(d.attributeDeclaration.attribute);
         }
-        if (!d || !d.importDeclaration || !d.tokens.length || d.tokens[$ - 1].type != tok!";")
+        if (!d || !d.importDeclaration || !d.tokens.length || d.tokens[$ - 1].type != tok!";"
+                || d.tokens[$ - 1].index >= end)
             continue;
         const ImportDeclaration declaration = d.importDeclaration;
         const(SingleImport)[] modules = declaration.singleImports;
@@ -138,10 +139,6 @@ private Imports findImports(string text) {
         res.list ~= i;
     }
     return res;
-}
-
-/// a file with errors is read as far as possible
-private void ignoreParserMessage(string fileName, size_t line, size_t column, string message, bool isError) {
 }
 
 private bool isProtection(imported!"dparse.lexer".IdType type) {
@@ -320,10 +317,10 @@ bool needsNoImport(string text, size_t offset) {
 }
 
 private auto tokensOf(string text) {
-    import dparse.lexer : getTokensForParser, LexerConfig, StringCache;
-    LexerConfig config;
+    import dlangide.tools.d.parsecode : codeTokens;
+    import dparse.lexer : StringCache;
     auto stringCache = StringCache(StringCache.defaultBucketCount);
-    auto tokens = getTokensForParser(cast(ubyte[])text.dup, config, &stringCache);
+    auto tokens = codeTokens(text, stringCache);
     foreach (ref t; tokens)
         t.text = t.text.idup; // the cache is gone after this
     return tokens;
@@ -598,9 +595,11 @@ unittest {
     assert(add("package import m : a;\n") == "package import m : a;\nimport m;\n");
 
     // no semicolon
-    foreach (broken; ["module foo", "module foo\nint x;\n", "module foo\nimport a;\n", "module foo.\nint x;\n"])
+    foreach (broken; ["module foo", "module foo\nint x;\n", "module foo\nimport a;\n", "module foo.\nint x;\n", "module f\n", "module a.b", "deprecated(\"\") module"])
         assert(addImport(broken, "m", "x", false).error && sortImports(broken).error && !add(broken), broken);
     assert(add("enum b = is(x == module);\n") == "import m;\n\nenum b = is(x == module);\n");
+    foreach (unfinished; ["import a.b:", "import a : b,", "import a"]) // not a part of the imports
+        assert(!sortImports("import c;\n" ~ unfinished).text.length, unfinished);
     assert(!addImport("deprecated(\"x\") module foo /* c */ ;\n", "m", "x", false).error);
 }
 
