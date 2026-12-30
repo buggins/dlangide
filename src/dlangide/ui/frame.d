@@ -4978,10 +4978,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     string mcpEditableFile(string file, out McpSources sources, out string error) {
         import dlangide.tools.d.dcdreferences : normalizedFileName, sameFile;
         import dlangide.tools.realpath : realPath;
-        import dlangide.ui.renamefolder : isInFolder;
-        import std.algorithm : any, canFind;
-        import std.file : exists, isFile;
-        import std.path : absolutePath, baseName, buildPath, dirName;
+        import std.algorithm : canFind;
+        import std.file : isFile;
+        import std.path : absolutePath, baseName;
         if (!currentWorkspace) {
             error = "No workspace is open";
             return null;
@@ -4992,27 +4991,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             error = "There is no file " ~ file;
             return null;
         }
-        Project[] projects;
-        // libraries are only read, also those that DUB keeps in the project's folder
-        foreach (project; currentWorkspace.projects) {
-            string dir = project.isDependency ? null : realPath(project.dir);
-            if (!dir || !isInFolder(real_, dir) || isInFolder(real_, buildPath(dir, ".dub")) || isInFolder(real_, buildPath(dir, ".git")))
-                continue;
-            bool delegate(string) isFragment;
-            immutable bool isSource = project.currentSourcePaths(isFragment).any!((folder) {
-                string realFolder = realPath(folder);
-                return realFolder && isInFolder(real_, realFolder);
-            });
-            string[] folders, named; // dub.json can name files one by one, too
-            if (!isSource)
-                project.allSources(folders, named);
-            if (isSource ? !isFragment(file) : named.any!((name) {
-                string realName = realPath(name);
-                return realName && sameFile(realName, real_);
-            }))
-                projects ~= project;
-        }
-        if (!(file.endsWith(".d") || file.endsWith(".di")) || !projects.length || !allKnownFolders().contains(real_.dirName)) {
+        Project[] projects = projectsToEdit(file, mcpEditableProjects(), allKnownFolders());
+        if (!projects.length) {
             error = "Not changed: not a D source file in the folder of a project of the workspace: " ~ file;
             return null;
         }
@@ -5029,45 +5009,154 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         return file;
     }
 
+    /// a project whose files the agent may change; paths without symbolic links
+    private static struct EditableProject {
+        Project project;
+        string dir;
+        string[] sourceFolders;
+        bool delegate(string) isFragment;
+        /// dub.json can name files one by one, too
+        string[] namedFiles;
+    }
+
+    /// libraries are only read, also those that DUB keeps in the project's folder
+    private EditableProject[] mcpEditableProjects() {
+        import dlangide.tools.realpath : realPath;
+        EditableProject[] res;
+        foreach (project; currentWorkspace ? currentWorkspace.projects : null) {
+            EditableProject p = {project: project, dir: project.isDependency ? null : realPath(project.dir)};
+            if (!p.dir)
+                continue;
+            foreach (folder; project.currentSourcePaths(p.isFragment))
+                if (string real_ = realPath(folder))
+                    p.sourceFolders ~= real_;
+            string[] folders, named;
+            project.allSources(folders, named);
+            foreach (name; named)
+                if (string real_ = realPath(name))
+                    p.namedFiles ~= real_;
+            res ~= p;
+        }
+        return res;
+    }
+
+    /// the projects with a D file that the agent may change; none if it may not
+    private static Project[] projectsToEdit(string file, EditableProject[] projects, const KnownFolders known) {
+        import dlangide.tools.d.dcdreferences : sameFile;
+        import dlangide.tools.realpath : realPath;
+        import dlangide.ui.renamefolder : isInFolder;
+        import std.algorithm : any;
+        import std.path : buildPath, dirName;
+        string real_ = realPath(file);
+        if (!real_ || !(file.endsWith(".d") || file.endsWith(".di")) || !known.contains(real_.dirName))
+            return null;
+        Project[] res;
+        foreach (ref p; projects) {
+            if (!isInFolder(real_, p.dir) || isInFolder(real_, buildPath(p.dir, ".dub")) || isInFolder(real_, buildPath(p.dir, ".git")))
+                continue;
+            if (p.sourceFolders.any!(folder => isInFolder(real_, folder)) ? !p.isFragment(file)
+                    : p.namedFiles.any!(name => sameFile(name, real_)))
+                res ~= p.project;
+        }
+        return res;
+    }
+
+    string mcpUnsavedSource() {
+        DSourceEdit editor = unsavedDSourceEditor();
+        return editor ? editor.filename : null;
+    }
+
+    string[] mcpEditableFiles(string[] files) {
+        import std.algorithm : filter;
+        import std.array : array;
+        if (!currentWorkspace)
+            return null;
+        EditableProject[] projects = mcpEditableProjects(); // once: it reads the projects' settings and many folders
+        KnownFolders known = allKnownFolders();
+        return files.filter!(f => projectsToEdit(f, projects, known).length > 0).array;
+    }
+
     string mcpChangeFile(string file, scope string delegate(string text) change) {
+        return mcpChangeFiles([file], (string name, string text, out string error) => change(text));
+    }
+
+    string mcpChangeFiles(string[] files, scope string delegate(string file, string text, out string error) change) {
         import dlangide.tools.d.dcdreferences : sameFile, withoutByteOrderMark;
         import dlangide.tools.realpath : realPath;
         import dlangui.core.files : writeFileSafely;
         import dlangui.core.filewatch : FileState;
         import std.algorithm : any;
+        import std.array : join;
         import std.file : read;
         import std.utf : validate;
+        static struct Change {
+            string file;
+            string oldContent;
+            string newContent;
+            DSourceEdit[] editors;
+        }
+        static bool write(string file, string content) {
+            FileState written;
+            return writeFileSafely(file, cast(const(ubyte)[])content, written);
+        }
+        static bool isContent(string file, string content) {
+            try {
+                return cast(string)read(file) == content;
+            } catch (Exception e) {
+                return false; // it is written again then
+            }
+        }
         if (string error = mcpCannotChange())
             return error;
-        // also by another name, if there are symbolic links
-        DSourceEdit[] editors;
-        string real_ = realPath(file);
-        foreach (ed; allOpenedEditors())
-            if (ed.filename.length)
-                if (string other = realPath(ed.filename))
-                    if (real_ && sameFile(other, real_))
-                        editors ~= ed;
-        if (editors.any!(ed => ed.content.modified))
-            return "Not changed: the file has unsaved changes in DlangIDE. The user has to save it first: " ~ file;
-        string content;
-        try {
-            content = cast(string)read(file);
-            validate(content);
-        } catch (Exception e) {
-            return "Not changed: the file can't be read as UTF-8: " ~ e.msg;
+        Change[] changes;
+        foreach (file; files) {
+            Change c = {file: file};
+            // also by another name, if there are symbolic links
+            string real_ = realPath(file);
+            foreach (ed; allOpenedEditors())
+                if (ed.filename.length)
+                    if (string other = realPath(ed.filename))
+                        if (real_ && sameFile(other, real_))
+                            c.editors ~= ed;
+            if (c.editors.any!(ed => ed.content.modified))
+                return "Not changed: the file has unsaved changes in DlangIDE. The user has to save it first: " ~ file;
+            try {
+                c.oldContent = cast(string)read(file);
+                validate(c.oldContent);
+            } catch (Exception e) {
+                return "Not changed: the file can't be read as UTF-8: " ~ file ~ ": " ~ e.msg;
+            }
+            string text = withoutByteOrderMark(c.oldContent);
+            string error;
+            string changed = change(file, text, error);
+            if (error)
+                return "Not changed: " ~ file ~ ": " ~ error;
+            if (!changed)
+                continue;
+            c.newContent = c.oldContent[0 .. $ - text.length] ~ changed;
+            changes ~= c;
         }
-        string text = withoutByteOrderMark(content);
-        string changed = change(text);
-        if (!changed)
-            return null;
-        FileState written;
-        if (!writeFileSafely(file, cast(const(ubyte)[])(content[0 .. $ - text.length] ~ changed), written))
-            return "Not changed: the file can't be written: " ~ file;
-        foreach (ed; editors) { // one step for Undo
-            ed.content.reload();
-            ed.checkExternalChange(); // removes a message about an older change
+        string error;
+        foreach (i, ref c; changes) {
+            if (write(c.file, c.newContent))
+                continue;
+            string[] left; // all or none
+            foreach (ref done; changes[0 .. i])
+                if (!write(done.file, done.oldContent))
+                    left ~= done.file;
+            // a linked file, for example, is written in place: it can be cut off now
+            if (!isContent(c.file, c.oldContent) && !write(c.file, c.oldContent))
+                left ~= c.file;
+            error = left.length ? "The file can't be written: " ~ c.file ~ ". These were changed, and can't be changed back: " ~ left.join(", ")
+                : "Not changed: the file can't be written: " ~ c.file;
+            break;
         }
-        return null;
+        foreach (ref c; changes)
+            foreach (ed; c.editors) { // one step for Undo
+                ed.content.reload();
+                ed.checkExternalChange(); // removes a message about an older change
+            }
+        return error;
     }
 
     /// what `mcpSources` says, only for some projects

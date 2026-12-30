@@ -322,7 +322,7 @@ final class McpSymbolTools {
     }
 
     /// finds the symbol the call's arguments name; answers the call itself if that fails
-    private void lookup(McpCall call, bool withDocumentation,
+    package void lookup(McpCall call, bool withDocumentation,
             void delegate(SymbolLookup, McpSources) found) {
         McpSources sources;
         string file = fileArgument(call, sources);
@@ -567,7 +567,7 @@ final class McpSymbolTools {
                 files ~= normalizedFileName(f);
     }
 
-    private static void start(McpCall call, DCDTask task) {
+    package static void start(McpCall call, DCDTask task) {
         call.onCancel = () { task.cancel(); };
     }
 
@@ -672,7 +672,7 @@ package string countText(size_t done, size_t total) {
     return done.to!string ~ " of " ~ total.to!string ~ " files";
 }
 
-private JSONValue placeJson(string file, int line, int column, string text) {
+package JSONValue placeJson(string file, int line, int column, string text) {
     return JSONValue(["file": JSONValue(validText(file)), "line": JSONValue(line + 1), "column": JSONValue(column + 1),
         "text": JSONValue(validText(text))]);
 }

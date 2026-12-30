@@ -1129,6 +1129,99 @@ def test_imports(program):
         server.close()
 
 
+def test_rename(program):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        directory = os.path.realpath(directory)
+        home = os.path.join(directory, "home")
+        os.makedirs(os.path.join(home, ".dlangide"))
+        with open(os.path.join(home, ".dlangide", "settings.json"), "w") as f:
+            f.write('{"mcp": {"allow": "edit"}}')
+        project = os.path.join(directory, "app")
+        sources = {
+            "dub.json": '{"name": "app", "targetType": "library", "dependencies": {"lib": {"path": "../lib"}}}',
+            "dub.selections.json": '{"fileVersion": 1, "versions": {"lib": {"path": "../lib"}}}',
+            "../lib/dub.json": '{"name": "lib", "targetType": "library"}',
+            "../lib/source/lib/names.d": "module lib.names;\nvoid libraryName() {}\n",
+            "source/app/shapes.d": "\ufeffmodule app.shapes;\r\n// area\r\nstruct Shape {\r\n    int area() { return 1; }\r\n    int size;\r\n}\r\n",
+            "source/app/sub/use.d": "module app.sub.use;\nimport app.shapes;\nimport lib.names;\nint both(Shape a, Shape b) {\n"
+                                    "    libraryName();\n    return a.area + b.area();\n}\n",
+            "source/app/other.d": "module app.other;\nint area;\nint extent;\n",
+        }
+
+        def path(file):
+            return os.path.normpath(os.path.join(project, file))
+
+        def contents():
+            res = {}
+            for file in sources:
+                with open(path(file), "rb") as f:
+                    res[file] = f.read().decode()
+            return res
+
+        for file, content in sources.items():
+            os.makedirs(os.path.dirname(path(file)), exist_ok=True)
+            with open(path(file), "wb") as f:
+                f.write(content.encode())
+        server = Server(program, "--mcp", project, home=home)
+        initialize(server)
+
+        def call(**arguments):
+            return server.request("tools/call", {"name": "rename_symbol", "arguments": arguments})["result"]
+
+        def rename(**arguments):
+            result = call(**arguments)
+            assert not result["isError"], result
+            return result["structuredContent"]
+
+        area = {"file": "source/app/shapes.d", "line": 4, "name": "area"}
+        # refused: nothing is changed
+        for arguments, text in (({**area, "newName": "a b"}, "identifier"), ({**area, "newName": "int"}, "identifier"),
+                                ({**area, "newName": "area"}, "already"), ({**area, "newName": "x", "apply": 1}, "true or false"),
+                                ({"file": "source/app/sub/use.d", "line": 5, "name": "libraryName", "newName": "x", "apply": True}, "isn't declared in a project")):
+            result = call(**arguments)
+            assert result["isError"] and text in result["content"][0]["text"], (arguments, result)
+        seen = rename(**area, newName="extent")
+        assert not seen["renamed"] and seen["count"] == 3 and len(seen["files"]) == 2 and not seen["problems"] and not seen["unresolved"], seen
+        assert [(os.path.basename(p["file"]), p["line"], p["column"]) for p in sorted(seen["places"], key=lambda p: (p["file"], p["column"]))] \
+            == [("shapes.d", 4, 9), ("use.d", 6, 14), ("use.d", 6, 23)], seen
+        # the new name is there already
+        seen = rename(**area, newName="size", apply=True)
+        assert not seen["renamed"] and "used already" in seen["problems"][0] and contents() == sources, seen
+        if os.name == "posix" and os.geteuid():
+            # one file can't be written: the other one is changed back
+            folder = path("source/app/sub")
+            os.chmod(path("source/app/sub/use.d"), 0o444)
+            os.chmod(folder, 0o555)
+            result = call(**area, newName="extent", apply=True)
+            os.chmod(folder, 0o755)
+            os.chmod(path("source/app/sub/use.d"), 0o644)
+            assert result["isError"] and "can't be written" in result["content"][0]["text"] and contents() == sources, result
+        if os.name == "posix":
+            # the same file by two names is written once
+            os.symlink("shapes.d", path("source/app/link.d"))
+        seen = rename(**area, newName="extent", apply=True)
+        assert seen["renamed"] and seen["count"] == 3 and len(seen["files"]) == 2, seen
+        renamed = dict(sources)
+        renamed["source/app/shapes.d"] = sources["source/app/shapes.d"].replace("int area()", "int extent()")
+        renamed["source/app/sub/use.d"] = sources["source/app/sub/use.d"].replace("a.area", "a.extent").replace("b.area", "b.extent")
+        assert contents() == renamed, contents()
+        # methods that override it, a name that a base class has, named arguments: nothing is changed
+        with open(path("source/app/base.d"), "w") as f:
+            f.write("module app.base;\nclass Base { void foo() {} void bar() {} }\nvoid draw(int width) {}\n")
+        with open(path("source/app/derived.d"), "w") as f:
+            f.write("module app.derived;\nimport app.base;\nclass Derived : Base { override void foo() {} void own() {} }\nvoid g() { draw(width: 3); }\n")
+        for file, line, name, new_name, text in (("base.d", 2, "foo", "x", "app.derived.Derived.foo"), ("derived.d", 3, "foo", "x", "app.base.Base.foo"),
+                                                 ("derived.d", 3, "own", "bar", "have the name bar already: app.base.Base.bar"),
+                                                 ("base.d", 3, "width", "x", "1 places")):
+            seen = rename(file="source/app/" + file, line=line, name=name, newName=new_name, apply=True)
+            assert not seen["renamed"] and len(seen["problems"]) == 1 and text in seen["problems"][0], seen
+        assert [(os.path.basename(p["file"]), p["line"], p["column"]) for p in seen["unresolved"]] == [("derived.d", 4, 17)], seen
+        # from a use, and in spite of problems
+        seen = rename(file="source/app/sub/use.d", line=6, name="a.extent", newName="size", apply=True, ignoreProblems=True)
+        assert seen["renamed"] and "int size()" in contents()["source/app/shapes.d"], seen
+        server.close()
+
+
 def test_modern(program):
     server = Server(program, "--mcp=stdio")
     result = server.modern_request("server/discover")["result"]
@@ -1166,7 +1259,7 @@ def test_allowed(program):
             if allow in ("read", "later") or option == "read":
                 assert not changing and "doesn't allow build" in text, (changing, text)
             else:
-                edit = {"set_dependency", "add_import", "sort_imports"} if allow == "edit" and option is None else set()
+                edit = {"set_dependency", "add_import", "sort_imports", "rename_symbol"} if allow == "edit" and option is None else set()
                 assert changing == {"build", "check", "lint", "run_tests", "set_build_options"} | edit and "No workspace" in text, (changing, text)
                 result = server.request("tools/call", {"name": "set_dependency", "arguments": {"name": "a", "reset": True}})["result"]
                 assert result["isError"] and ("No workspace" if edit else "that change no files") in result["content"][0]["text"], result
@@ -1401,7 +1494,7 @@ def test_same_workspace(program):
 def main():
     program = os.path.abspath(sys.argv[1])
     for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_additional_parameters, \
-            test_check, test_lint, test_dependencies, test_imports, test_symbols, test_run_tests, test_command_line, \
+            test_check, test_lint, test_dependencies, test_imports, test_rename, test_symbols, test_run_tests, test_command_line, \
             test_shared_settings, test_same_workspace:
         test(program)
         print(test.__name__, "ok", flush=True)

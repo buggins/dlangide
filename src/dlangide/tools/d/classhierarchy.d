@@ -27,7 +27,15 @@ struct DerivedSymbols {
     DerivedSymbol[] derived;
 }
 
-/// Add all files, then call `find`. A base class is looked up as the compiler does it: in the types around the class, in its
+/// members of the base classes and derived classes of a member's class
+struct RelatedMembers {
+    /// methods with the same name: they can override it, or be overridden by it
+    IndexedSymbol[] sameName;
+    /// members of any kind with the other name
+    IndexedSymbol[] otherName;
+}
+
+/// Add all files, then call `find` or `related`. A base class is looked up as the compiler does it: in the types around the class, in its
 /// module, then in the imported modules. Declarations in functions aren't known, neither are those made by mixins
 struct ClassHierarchy {
     private static struct Type {
@@ -61,6 +69,9 @@ struct ClassHierarchy {
     private size_t[][string] _byName;
     /// functions with the name that was asked for, of all types
     private Type[] _functions;
+    /// for `related`
+    private string _otherName;
+    private Type[] _others;
 
     /// `query`: a class or interface, or a method with its class: "Shape.area"; `file`: the one it is declared in, or null
     this(SymbolQuery query, string file = null) {
@@ -68,11 +79,20 @@ struct ClassHierarchy {
         _file = file;
     }
 
+    /// for `related`: `name` is a member's name
+    static ClassHierarchy forRelated(string name, string otherName) {
+        auto res = ClassHierarchy(SymbolQuery(name));
+        res._otherName = otherName;
+        return res;
+    }
+
     void add(const IndexedFile file) {
         immutable size_t index = _files.length;
         _files ~= File(file.name, file.moduleName, file.imports);
         _modules[file.moduleName] ~= index;
         foreach (ref s; file.symbols) {
+            if (_otherName.length && s.name == _otherName)
+                _others ~= Type(s.copy, index);
             if (s.kind == OutlineKind.function_) {
                 if (_query.hasName(s))
                     _functions ~= Type(s.copy, index);
@@ -149,6 +169,47 @@ struct ClassHierarchy {
         return res;
     }
 
+    /// `member`: a symbol of one of the files; nothing is found if it isn't in a class or interface
+    RelatedMembers related(const IndexedSymbol member) {
+        RelatedMembers res;
+        size_t[] own;
+        foreach (i, ref t; _types)
+            if (!t.isAlias && t.fullName == member.container && sameFile(_files[t.file].name, member.fileName))
+                own ~= i;
+        if (!own.length)
+            return res;
+        Edge[][] derived = edgesByBase();
+        Edge[][] bases = new Edge[][_types.length];
+        foreach (base, list; derived)
+            foreach (e; list)
+                bases[e.derived] ~= Edge(base, e.uncertain);
+        auto isRelated = new bool[_types.length];
+        foreach (edges; [bases, derived]) {
+            auto seen = new bool[_types.length];
+            size_t[] queue = own.dup;
+            foreach (i; own)
+                seen[i] = true;
+            for (size_t n; n < queue.length; n++)
+                foreach (e; edges[queue[n]])
+                    if (!seen[e.derived]) {
+                        seen[e.derived] = isRelated[e.derived] = true;
+                        queue ~= e.derived;
+                    }
+        }
+        IndexedSymbol[] inRelated(const Type[] symbols) {
+            import std.algorithm : any;
+            IndexedSymbol[] found;
+            foreach (ref s; symbols)
+                if (s.symbol.protection != "private" && typesOf(s).any!(t => isRelated[t]))
+                    found ~= s.symbol.copy;
+            return found;
+        }
+        if (member.kind == OutlineKind.function_ && member.protection != "private")
+            res.sameName = inRelated(_functions);
+        res.otherName = inRelated(_others);
+        return res;
+    }
+
     private bool isAskedFor(const ref IndexedSymbol s) const {
         return _query.matches(s) && (!_file.length || sameFile(s.fileName, _file));
     }
@@ -205,26 +266,7 @@ struct ClassHierarchy {
 
     /// also returns the indexes of the types
     private size_t[] derivedFrom(size_t[] roots, out DerivedSymbol[] derived) {
-        Edge[][] edges = new Edge[][_types.length]; // by base
-        foreach (i, ref t; _types) {
-            if (t.isAlias)
-                continue;
-            bool hasBaseClass, isUnknown;
-            foreach (name; t.symbol.refersTo) {
-                bool uncertain;
-                size_t[] bases = baseTypes(i, name, uncertain);
-                foreach (b; bases) {
-                    edges[b] ~= Edge(i, uncertain);
-                    hasBaseClass |= _types[b].symbol.kind == OutlineKind.class_;
-                }
-                isUnknown |= !bases.length;
-            }
-            // all others are derived from Object, also if the base class isn't known
-            if (t.symbol.kind == OutlineKind.class_ && !hasBaseClass && !isOfOtherLanguage(t.symbol.attributes))
-                foreach (b; declared("object", "Object", size_t.max, 0))
-                    if (b != i)
-                        edges[b] ~= Edge(i, isUnknown);
-        }
+        Edge[][] edges = edgesByBase();
         size_t[] res;
         auto seen = new bool[_types.length];
         auto isUncertain = new bool[_types.length];
@@ -247,6 +289,31 @@ struct ClassHierarchy {
             }
         }
         return res;
+    }
+
+    /// the types derived directly from each type
+    private Edge[][] edgesByBase() {
+        Edge[][] edges = new Edge[][_types.length];
+        foreach (i, ref t; _types) {
+            if (t.isAlias)
+                continue;
+            bool hasBaseClass, isUnknown;
+            foreach (name; t.symbol.refersTo) {
+                bool uncertain;
+                size_t[] bases = baseTypes(i, name, uncertain);
+                foreach (b; bases) {
+                    edges[b] ~= Edge(i, uncertain);
+                    hasBaseClass |= _types[b].symbol.kind == OutlineKind.class_;
+                }
+                isUnknown |= !bases.length;
+            }
+            // all others are derived from Object, also if the base class isn't known
+            if (t.symbol.kind == OutlineKind.class_ && !hasBaseClass && !isOfOtherLanguage(t.symbol.attributes))
+                foreach (b; declared("object", "Object", size_t.max, 0))
+                    if (b != i)
+                        edges[b] ~= Edge(i, isUnknown);
+        }
+        return edges;
     }
 
     private size_t[] baseTypes(size_t type, string name, out bool uncertain) {
@@ -464,6 +531,29 @@ unittest {
 
     files = [["x.d", "module x; interface I { void put(int n); } class X : I { void put(int n = cast(int)(1)) {} }"]];
     assert(found("I.put") == "x.X.put");
+
+    // related members: up and down, but not of a sibling, and no private ones
+    files = [["a.d", "module a; class Base { void foo() {} int bar; private void own() {} private void foo(int) {} }"],
+        ["b.d", "module b; import a; class Derived : Base { override void foo() {} void own() {} } class Sibling : Base { void bar2() {} }"],
+        ["c.d", "module c; import b; class Last : Derived { override void foo() {} void bar2() {} } struct S { void foo() {} } void foo() {}"]];
+    string related(string container, string name, string otherName) {
+        auto hierarchy = ClassHierarchy.forRelated(name, otherName);
+        IndexedSymbol member;
+        foreach (f; files) {
+            IndexedFile file = indexedFile(f[0], collectFileOutline(f[0], f[1]));
+            hierarchy.add(file);
+            foreach (ref s; file.symbols)
+                if (s.container == container && s.name == name && !member.name)
+                    member = s;
+        }
+        assert(member.name == name);
+        RelatedMembers found = hierarchy.related(member);
+        return found.sameName.map!(m => m.container).array.join(" ") ~ "; " ~ found.otherName.map!(m => m.container).array.join(" ");
+    }
+    assert(related("a.Base", "foo", "bar2") == "b.Derived c.Last; b.Sibling c.Last", related("a.Base", "foo", "bar2"));
+    assert(related("b.Derived", "foo", "bar") == "a.Base c.Last; a.Base", related("b.Derived", "foo", "bar"));
+    assert(related("b.Derived", "foo", "bar2") == "a.Base c.Last; c.Last", related("b.Derived", "foo", "bar2"));
+    assert(related("a.Base", "own", "x") == "; " && related("c.S", "foo", "bar") == "; " && related("c", "foo", "bar") == "; ");
 
     // an import in a type is only for that one, there it comes first
     files = [["a.d", "module a; class Shape {}"], ["b.d", "module b; class Shape {}"],
