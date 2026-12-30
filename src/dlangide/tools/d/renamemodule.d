@@ -45,10 +45,11 @@ string declaredModuleName(string text) {
 /// the module name of a file without a module declaration: its path under the source folder `sourcePath`, without
 /// the extension, with dots for the separators; null if the file is not under it
 string implicitModuleName(string sourcePath, string fileName) {
+    import dlangide.tools.d.dcdreferences : sameFile;
     import std.path : buildNormalizedPath, pathSplitter, stripExtension;
     string dir = buildNormalizedPath(sourcePath);
     string file = buildNormalizedPath(fileName);
-    if (file.length <= dir.length || file[0 .. dir.length] != dir
+    if (file.length <= dir.length || !sameFile(file[0 .. dir.length], dir)
             || (file[dir.length] != '/' && file[dir.length] != '\\'))
         return null;
     return file[dir.length + 1 .. $].stripExtension.pathSplitter.array.join(".");
@@ -281,6 +282,8 @@ unittest {
         assert(implicitModuleName("/p/source", "/p/source/pkg/sub/mod.d") == "pkg.sub.mod");
         assert(implicitModuleName("/p/source/", "/p/source/app.d") == "app");
         assert(implicitModuleName("/p/source", "/p/sourcex/app.d") is null);
+        import dlangide.tools.d.dcdreferences : sameFile;
+        assert(implicitModuleName("/p/Source", "/p/source/app.d") == (sameFile("a", "A") ? "app" : null)); // Windows, macOS
         assert(implicitModuleName("/p/source", "/p/other/app.d") is null);
     }
     assert(isModuleName("a.b.c") && isModuleName("app") && !isModuleName("a..b") && !isModuleName("a.int")

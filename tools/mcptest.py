@@ -771,6 +771,36 @@ def test_symbols(program):
         assert found["count"] > 100 and "object.Throwable" in [d["container"] + "." + d["name"] for d in found["derived"]], found["count"]
         assert "derived.Child.grow, derived.GrandChild.grow" in call("find_derived", name="grow")["content"][0]["text"] and call("find_derived")["isError"]
         os.remove(os.path.join(directory, "source", "derived.d"))
+        # a source folder just added to dub.json (#884)
+        project_file = os.path.join(directory, "dub.json")
+        with open(project_file) as f:
+            package = f.read()
+        os.mkdir(os.path.join(directory, "more"))
+        with open(os.path.join(directory, "more", "fresh.d"), "w") as f:
+            f.write("module fresh;\nimport app;\nclass Fresh {}\nclass Fresher : Fresh {}\n")
+        # but not one outside of the projects, also by a link: the agent could read any file
+        outside = tempfile.mkdtemp()
+        with open(os.path.join(outside, "secret.d"), "w") as f:
+            f.write("module secret;\nclass FreshSecret {}\n")
+        links = [] if sys.platform == "win32" else ["linked"]
+        for link in links:
+            os.symlink(outside, os.path.join(directory, link))
+        with open(project_file, "w") as f:
+            f.write(json.dumps(dict(json.loads(package), sourcePaths=["source", "more", outside] + links)))
+        assert good("find_symbol", name="fresh.Fresh")["count"] == 2 and good("find_derived", name="Fresh")["count"] == 1
+        assert good("find_references", file="more/fresh.d", line=3, name="Fresh")["count"] == 2
+        for file in [os.path.join(outside, "secret.d")] + [link + "/secret.d" for link in links]:
+            assert call("get_source", name="FreshSecret", file=file)["isError"], file
+        assert good("find_symbol", name="secret.FreshSecret")["count"] == 0
+        with open(project_file, "w") as f:
+            f.write(package)
+        for link in links:
+            os.remove(os.path.join(directory, link))
+        os.remove(os.path.join(outside, "secret.d"))
+        os.rmdir(outside)
+        os.remove(os.path.join(directory, "more", "fresh.d"))
+        os.rmdir(os.path.join(directory, "more"))
+        assert good("find_symbol", name="fresh.Fresh")["count"] == 0
         assert call("find_symbol", name="twice", kind="class")["isError"] and call("find_symbol", name="mcplib.")["isError"]
         for arguments in {}, {"file": library}:
             [found] = good("get_source", name="twice", **arguments)["declarations"]

@@ -384,24 +384,37 @@ string getPackageName(string sourcePath, string relativePath){
         buf.length--;
     return buf.dup;
 }
+/// the innermost of `sourcePaths` that `path` is in
 private bool findSource(string[] sourcePaths, string path, ref string sourceFolderPath, ref string relativePath) {
+    bool found;
     foreach(dir; sourcePaths) {
-        if (isSubdirOf(path, dir)) {
+        if (isSubdirOf(path, dir) && (!found || dir.length > sourceFolderPath.length)) {
+            found = true;
             sourceFolderPath = dir;
             relativePath = path[sourceFolderPath.length .. $];
             if (relativePath.length > 0 && (relativePath[0] == '\\' || relativePath[0] == '/'))
                 relativePath = relativePath[1 .. $];
-            return true;
         }
     }
-    return false;
+    return found;
 }
-private bool isSubdirOf(string path, string basePath) {
-    if (path.equal(basePath))
-        return true;
-    if (path.length > basePath.length + 1 && path.startsWith(basePath)) {
-        char ch = path[basePath.length];
-        return ch == '/' || ch == '\\';
+
+unittest {
+    import std.path : buildPath;
+    string outer = buildPath("/p", "source"), inner = buildPath("/p", "source", "app");
+    foreach (paths; [[outer, inner], [inner, outer]]) {
+        assert(getPackageName(buildPath(inner, "pkg"), paths) == "pkg" && getPackageName(buildPath(outer, "pkg"), paths) == "pkg");
+        assert(getPackageName(inner, paths) == "" && getPackageName(buildPath("/p", "x"), paths) == "");
+        import dlangide.tools.d.dcdreferences : sameFile;
+        if (sameFile("a", "A")) // Windows, macOS
+            assert(getPackageName(buildPath("/p", "source", "App", "pkg"), paths) == "pkg");
     }
-    return false;
+}
+
+/// ignores case where the file system does
+private bool isSubdirOf(string path, string basePath) {
+    import dlangide.tools.d.dcdreferences : sameFile;
+    if (path.length < basePath.length || !sameFile(path[0 .. basePath.length], basePath))
+        return false;
+    return path.length == basePath.length || path[basePath.length] == '/' || path[basePath.length] == '\\';
 }
