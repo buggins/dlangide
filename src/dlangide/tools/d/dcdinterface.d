@@ -26,6 +26,7 @@ public import dlangide.tools.d.typeindex : TypeDeclaration;
 import dlangide.tools.d.typeindex;
 import dlangide.tools.d.outline : collectFileOutline, collectFileOutlineSafely, collectOutlineSafely, FileOutline, OutlineSymbol;
 import dlangide.tools.d.classhierarchy;
+import dlangide.tools.d.overview;
 import dlangide.tools.d.symbolindex;
 
 enum DCDResult : int {
@@ -883,6 +884,53 @@ class DCDInterface : Thread {
         return task;
     }
 
+    /// collects the public declarations of modules (#854)
+    class OverviewTask : ReadFilesTask {
+        protected string _name;
+        protected OverviewCallbacks _callbacks;
+        private ModuleOverview[] _modules;
+
+        this(CustomEventTarget guiExecutor, string[] importPaths, string[] files, string name, OverviewCallbacks callbacks) {
+            super(guiExecutor, importPaths, files);
+            _name = name;
+            _callbacks = callbacks;
+        }
+
+        protected override void readFile(string fileName) {
+            import dlangide.mcp.server : validText;
+            import std.file : read;
+            if (_callbacks.isAllowed && !_callbacks.isAllowed(fileName))
+                return;
+            if (_name.length && !indexOf(fileName).moduleName.isModuleOf(_name))
+                return;
+            try {
+                // the comments aren't in the cache: they are long
+                string text = validText(withoutByteOrderMark(cast(string)read(fileName)));
+                _modules ~= moduleOverview(fileName, collectFileOutline(fileName, text));
+            } catch (Exception e) {
+                // swallowed: the file was deleted meanwhile; the others are listed
+                Log.w("DCD: skipped ", fileName, ": ", e.msg);
+            }
+        }
+
+        protected override void postProgress(size_t done, size_t total) {
+            if (_callbacks.onProgress)
+                postToUiThread(() => _callbacks.onProgress(done, total));
+        }
+
+        override void postResults() {
+            _callbacks.onFound(_modules);
+        }
+    }
+
+    /// the public declarations of the module `name`, or of all modules of the package `name`, in `files` and the D files under
+    /// `importPaths`; null: of all modules there
+    DCDTask overview(CustomEventTarget guiExecutor, string[] importPaths, string[] files, string name, OverviewCallbacks callbacks) {
+        auto task = new OverviewTask(guiExecutor, importPaths, files, name, callbacks);
+        _queue.put(task);
+        return task;
+    }
+
     /// collects Open Type's list (#750): the types declared in `files` (the workspace's D files, listed first), then
     /// in the D files under `importPaths`; the callbacks are called in the UI thread, never after the task is
     /// cancelled
@@ -1018,6 +1066,15 @@ struct FindDerivedCallbacks {
     bool delegate(string fileName) isAllowed;
     void delegate(size_t done, size_t total) onProgress;
     void delegate(DerivedSymbols found) onFound;
+}
+
+/// the callbacks of `DCDInterface.overview`, called in the UI thread
+struct OverviewCallbacks {
+    /// false for a file that must not be read; called in the DCD thread
+    bool delegate(string fileName) isAllowed;
+    void delegate(size_t done, size_t total) onProgress;
+    /// in the order of the files
+    void delegate(ModuleOverview[] modules) onFound;
 }
 
 /// the callbacks of `DCDInterface.findReferences`, called in the UI thread in this order

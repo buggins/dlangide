@@ -5,10 +5,12 @@ module dlangide.mcp.symbols;
 import dlangide.mcp.folders : McpSources;
 import dlangide.mcp.server;
 import dlangide.mcp.session : McpHost;
+import dlangide.workspace.project : Project;
 import dlangide.tools.d.dcdinterface;
 import dlangide.tools.d.dcdreferences;
 import dlangide.tools.d.classhierarchy : DerivedSymbols;
 import dlangide.tools.d.outline : FileOutline, OutlineKind, OutlineSymbol;
+import dlangide.tools.d.overview : ModuleOverview, shortened, summaryOf, withoutCopies;
 import dlangide.tools.d.symbolindex;
 import dlangide.tools.d.symbollookup : SymbolLookup;
 import dlangui.core.events : CustomEventTarget;
@@ -194,6 +196,53 @@ private enum string OUTLINE_SCHEMA = `{
     "required": ["module", "count", "declarations"]
 }`;
 
+private enum string OVERVIEW_INPUT_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "module": {"type": "string", "description": "A module, or a package for all modules in it: std.stdio, std.algorithm, app.shapes"},
+        "library": {"type": "string", "description": "Instead: all modules of a project of the workspace or a DUB package it uses, by its name in workspace_info; in the version the project uses. With its subpackages, or only one of them: a:b"}
+    },
+    "additionalProperties": false
+}`;
+
+private enum string OVERVIEW_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "version": {"type": "string", "description": "Of the library"},
+        "content": {"type": "string", "enum": ["all", "without members", "only names", "only modules", "only module names"],
+            "description": "What fits into one answer: all public declarations, those at module level, only their names, none, or also no files and comments of the modules. Ask for one of the modules to see more"},
+        "truncated": {"type": "boolean", "description": "True: not even the names of all modules fit; ask for a package of them"},
+        "count": {"type": "integer", "description": "All modules that were found"},
+        "modules": {"type": "array", "description": "Sorted by name", "items": {
+            "type": "object",
+            "properties": {
+                "module": {"type": "string"},
+                "file": {"type": "string"},
+                "documentation": {"type": "string", "description": "The comment of the module, if there are several only its first paragraph"},
+                "publicImports": {"type": "array", "items": {"type": "string"}, "description": "Modules whose declarations it offers, too"},
+                "count": {"type": "integer", "description": "All its public declarations, with members"},
+                "names": {"type": "array", "items": {"type": "string"}, "description": "Instead of declarations, if only names fit: those at module level, each once"},
+                "declarations": {"type": "array", "description": "In the order of the file; members come after their type", "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "kind": {"type": "string"},
+                        "detail": {"type": "string", "description": "Parameters, type, base classes"},
+                        "attributes": {"type": "string", "description": "E.g. static const"},
+                        "comment": {"type": "string", "description": "The first paragraph of its documentation"},
+                        "container": {"type": "string", "description": "The declaration it is in, e.g. a class; missing at module level"},
+                        "members": {"type": "integer", "description": "The number of public members that are left out"},
+                        "line": {"type": "integer", "description": "From 1"}
+                    },
+                    "required": ["name", "kind", "line"]
+                }}
+            },
+            "required": ["module", "count"]
+        }}` ~ SKIPPED_PROPERTY ~ `
+    },
+    "required": ["content", "count", "modules"]
+}`;
+
 /// used in the UI thread
 final class McpSymbolTools {
     private McpHost _host;
@@ -230,7 +279,10 @@ final class McpSymbolTools {
                 ~ " comments and all overloads, without reading the whole file. Also in libraries and the standard library. The first"
                 ~ " call without a file can take some seconds.", SOURCE_INPUT_SCHEMA, SOURCE_SCHEMA, &getSource),
             tool("file_outline", "File outline", "The declarations of a D file with their lines, types and attributes, and its unit"
-                ~ " tests: often enough without reading the file.", OUTLINE_INPUT_SCHEMA, OUTLINE_SCHEMA, &fileOutline)
+                ~ " tests: often enough without reading the file.", OUTLINE_INPUT_SCHEMA, OUTLINE_SCHEMA, &fileOutline),
+            tool("overview", "Overview of a module, package or library", "What a module, a package or a library offers: its modules and their public"
+                ~ " declarations with the start of their comments. Also for the standard library. Use get_source for a whole comment. The first"
+                ~ " call can take some seconds.", OVERVIEW_INPUT_SCHEMA, OVERVIEW_SCHEMA, &overview)
         ];
     }
 
@@ -322,7 +374,7 @@ final class McpSymbolTools {
         FindSymbolsCallbacks callbacks = {limit: 50, isAllowed: (string file) => !isLinkElsewhere(file, folders)};
         callbacks.onProgress = (size_t done, size_t total) { call.progress(countText(done, total)); };
         callbacks.onFound = (IndexedSymbol[] symbols, size_t count) { call.succeed(withSkipped(foundJson(symbols, count), sources)); };
-        start(call, _host.mcpDcd.findSymbols(_uiThread, sources.importPaths, sources.files, SymbolQuery(name, group), callbacks));
+        start(call, _host.mcpDcd.findSymbols(_uiThread, sources.importPaths, sources.files ~ sources.libraryFiles, SymbolQuery(name, group), callbacks));
     }
 
     private void findDerived(McpCall call) {
@@ -346,7 +398,7 @@ final class McpSymbolTools {
             else
                 call.succeed(withSkipped(derivedJson(found), sources));
         };
-        start(call, _host.mcpDcd.findDerived(_uiThread, sources.importPaths, sources.files, SymbolQuery(name), file, callbacks));
+        start(call, _host.mcpDcd.findDerived(_uiThread, sources.importPaths, sources.files ~ sources.libraryFiles, SymbolQuery(name), file, callbacks));
     }
 
     private void getSource(McpCall call) {
@@ -377,7 +429,7 @@ final class McpSymbolTools {
                     ~ ". Upper and lower case count; find_symbol finds similar names. Local declarations aren't found"
                     ~ (sources.skippedFolders.length ? ". Not searched: " ~ sources.skippedFolders.join(", ") ~ OUTSIDE : ""));
         };
-        start(call, _host.mcpDcd.findSymbols(_uiThread, sources.importPaths, sources.files, SymbolQuery(name), callbacks));
+        start(call, _host.mcpDcd.findSymbols(_uiThread, sources.importPaths, sources.files ~ sources.libraryFiles, SymbolQuery(name), callbacks));
     }
 
     private void fileOutline(McpCall call) {
@@ -403,6 +455,116 @@ final class McpSymbolTools {
         }
         start(call, _host.mcpDcd.fileOutline(_uiThread, file, text,
             (FileOutline outline) { call.succeed(outlineJson(outline, comments)); }));
+    }
+
+    private void overview(McpCall call) {
+        immutable bool ofLibrary = ("library" in call.arguments) !is null;
+        if (ofLibrary == (("module" in call.arguments) !is null)) {
+            call.fail("Either module or library is needed");
+            return;
+        }
+        string name = stringArgument(call, ofLibrary ? "library" : "module");
+        if (!name)
+            return;
+        McpSources sources;
+        if (!findSources(call, sources))
+            return;
+        string[] files = sources.files ~ sources.libraryFiles, importPaths = sources.importPaths;
+        string[] skipped = sources.skippedFolders;
+        string libraryVersion;
+        if (ofLibrary) {
+            string[] names;
+            Project library = findLibrary(name, names);
+            if (!library) {
+                import std.array : join;
+                call.fail("The workspace has no project and uses no DUB package " ~ name ~ ". There are: " ~ names.join(", "));
+                return;
+            }
+            filesOf(library, sources, files, importPaths, skipped);
+            libraryVersion = library.dependencyVersion;
+        }
+        string[] folders = sources.folders;
+        OverviewCallbacks callbacks = {isAllowed: (string file) => !isLinkElsewhere(file, folders)};
+        callbacks.onProgress = (size_t done, size_t total) { call.progress(countText(done, total)); };
+        callbacks.onFound = (ModuleOverview[] modules) {
+            if (!ofLibrary)
+                modules = withoutOtherVersions(modules, sources.files);
+            if (!modules.length) {
+                import std.array : join;
+                call.fail((ofLibrary ? "No D source files of " ~ name ~ " were found"
+                    : "There is no module or package " ~ name ~ " in the workspace, its libraries and the standard library. Upper and lower case"
+                        ~ " count; for the name of a DUB package use library")
+                    ~ (skipped.length ? ". Not searched: " ~ skipped.join(", ") ~ OUTSIDE : ""));
+                return;
+            }
+            JSONValue res = overviewJson(modules);
+            if (libraryVersion.length)
+                res["version"] = JSONValue(validText(libraryVersion));
+            call.succeed(withSkipped(res, sources));
+        };
+        start(call, _host.mcpDcd.overview(_uiThread, importPaths, files, ofLibrary ? null : name, callbacks));
+    }
+
+    private static ModuleOverview[] withoutOtherVersions(ModuleOverview[] modules, string[] workspaceFiles) {
+        bool[string] own;
+        foreach (f; workspaceFiles)
+            own[fileKey(f)] = true;
+        return withoutCopies(modules, (string file) => (fileKey(file) in own) !is null);
+    }
+
+    /// the project or DUB package `name`, also a subpackage of one, first as the startup project uses it; `names`: all packages there are
+    private Project findLibrary(string name, out string[] names) {
+        import std.algorithm : canFind;
+        import std.utf : toUTF8;
+        Project[] projects = _host.mcpWorkspace.projects;
+        if (Project startup = _host.mcpWorkspace.startupProject)
+            projects = startup ~ projects;
+        Project found;
+        void find(Project p) {
+            if (!found && p.packageName.toUTF8 == name)
+                found = p;
+            foreach (sub; p.subPackages)
+                find(sub);
+        }
+        void add(Project p) {
+            find(p);
+            if (!names.canFind(p.packageName.toUTF8))
+                names ~= p.packageName.toUTF8;
+        }
+        foreach (p; projects)
+            if (!p.isDependency)
+                add(p);
+        foreach (p; projects)
+            foreach (d; p.dependencies)
+                add(d);
+        return found;
+    }
+
+    /// the D files that belong to a library: `files` and those in `folders`. `skipped`: its folders that can't be read, too
+    private static void filesOf(Project library, const ref McpSources sources, out string[] files, out string[] folders,
+            ref string[] skipped) {
+        import dlangide.ui.renamefolder : isInFolder;
+        import std.algorithm : any, canFind;
+        import std.file : exists;
+        import std.path : dirName;
+        string[] allFolders, namedFiles;
+        library.allSources(allFolders, namedFiles);
+        bool isKnown(string folder) {
+            if (sources.known.contains(folder))
+                return true;
+            if (folder.exists && !skipped.any!(s => isInFolder(normalizedFileName(folder), s)))
+                skipped ~= normalizedFileName(folder);
+            return false;
+        }
+        foreach (folder; allFolders)
+            if (isKnown(folder))
+                folders ~= folder;
+        foreach (f; sources.files)
+            if (folders.any!(p => isInFolder(f, normalizedFileName(p))))
+                files ~= f;
+        foreach (f; namedFiles)
+            if (isKnown(f.dirName) && !files.canFind!(other => sameFile(other, normalizedFileName(f))))
+                files ~= normalizedFileName(f);
     }
 
     private static void start(McpCall call, DCDTask task) {
@@ -596,6 +758,117 @@ private JSONValue sourcesJson(SymbolSource[] sources, size_t count) {
     return JSONValue(["count": JSONValue(cast(long)count), "declarations": JSONValue(list)]);
 }
 
+/// the public declarations of the modules, as much as fits into one answer
+private JSONValue overviewJson(ModuleOverview[] modules) {
+    import std.algorithm : sort, SwapStrategy;
+    import std.traits : EnumMembers;
+    modules.sort!((a, b) => a.name < b.name, SwapStrategy.stable);
+    size_t size;
+    JSONValue res;
+    foreach (content; EnumMembers!OverviewContent) {
+        res = overviewJson(modules, content, size);
+        if (size <= MAX_SOURCE)
+            break;
+    }
+    return res;
+}
+
+/// from the most to the least; the values are those in the answer
+private enum OverviewContent : string {
+    all = "all",
+    withoutMembers = "without members",
+    names = "only names",
+    modules = "only modules",
+    moduleNames = "only module names",
+}
+
+/// `size`: the approximate length of the result's text; it stops soon after `MAX_SOURCE`
+private JSONValue overviewJson(ModuleOverview[] modules, OverviewContent content, out size_t size) {
+    enum size_t NAMES = 40; // of the properties
+    enum size_t MAX_DOCUMENTATION = 5000;
+    static long countAll(const(OutlineSymbol)[] symbols) {
+        long res = symbols.length;
+        foreach (ref s; symbols)
+            res += countAll(s.children);
+        return res;
+    }
+    JSONValue[] declarations;
+    void set(ref JSONValue j, string name, string value) {
+        if (!value.length)
+            return;
+        j[name] = JSONValue(validText(value));
+        size += name.length + value.length + 6;
+    }
+    void add(const(OutlineSymbol)[] level, string container) {
+        foreach (ref s; level) {
+            if (size > MAX_SOURCE)
+                return;
+            JSONValue j = ["line": JSONValue(s.line + 1)];
+            size += 12;
+            set(j, "name", s.name);
+            set(j, "kind", kindName(s.kind));
+            set(j, "detail", s.detail);
+            set(j, "attributes", s.attributes);
+            set(j, "comment", summaryOf(s.documentation));
+            set(j, "container", container);
+            if (content == OverviewContent.withoutMembers && s.children.length)
+                j["members"] = JSONValue(countAll(s.children));
+            declarations ~= j;
+            if (content == OverviewContent.all)
+                add(s.children, container.length ? container ~ "." ~ s.name : s.name);
+        }
+    }
+    string[] names(const(OutlineSymbol)[] symbols) {
+        string[] res;
+        bool[string] seen; // overloads
+        foreach (ref s; symbols)
+            if (s.name !in seen) {
+                seen[s.name] = true;
+                res ~= validText(s.name);
+                size += s.name.length + 3;
+            }
+        return res;
+    }
+    JSONValue[] list;
+    foreach (ref m; modules) {
+        if (size > MAX_SOURCE)
+            break;
+        JSONValue j = ["count": JSONValue(countAll(m.symbols))];
+        size += NAMES;
+        set(j, "module", m.name);
+        if (content == OverviewContent.moduleNames) {
+            list ~= j;
+            continue;
+        }
+        set(j, "file", m.fileName);
+        set(j, "documentation", modules.length == 1 ? shortened(m.documentation, MAX_DOCUMENTATION) : summaryOf(m.documentation));
+        if (m.publicImports.length) {
+            j["publicImports"] = JSONValue(m.publicImports);
+            foreach (name; m.publicImports)
+                size += name.length + 3;
+        }
+        final switch (content) {
+            case OverviewContent.all:
+            case OverviewContent.withoutMembers:
+                declarations = null;
+                add(m.symbols, null);
+                j["declarations"] = JSONValue(declarations);
+                break;
+            case OverviewContent.names:
+                j["names"] = JSONValue(names(m.symbols));
+                break;
+            case OverviewContent.modules:
+            case OverviewContent.moduleNames:
+                break;
+        }
+        list ~= j;
+    }
+    JSONValue res = ["content": JSONValue(cast(string)content), "count": JSONValue(cast(long)modules.length), "modules": JSONValue(list)];
+    if (list.length < modules.length)
+        res["truncated"] = JSONValue(true);
+    return res;
+}
+
 private JSONValue outlineJson(FileOutline outline, bool comments) {
     enum size_t MAX = 1000;
     JSONValue[] list;
@@ -678,6 +951,39 @@ unittest {
     assert(r["count"].integer == 2 && r["declarations"][1]["container"].str == "App");
     assert(r["declarations"][1]["line"].integer == 5 && !("container" in r["declarations"][0]));
     r.toString(); // invalid UTF-8 is replaced
+
+    r = overviewJson([ModuleOverview("b", "/b.d", "B.\n\nMore.", ["c"], [type]), ModuleOverview("a", "/a.d")]);
+    assert(r["content"].str == "all" && r["count"].integer == 2 && r["modules"][0]["module"].str == "a" && !r["modules"][0]["declarations"].array.length);
+    assert(r["modules"][1]["documentation"].str == "B." && r["modules"][1]["publicImports"][0].str == "c" && r["modules"][1]["count"].integer == 2);
+    assert(r["modules"][1]["declarations"][0]["comment"].str == "Runs it. More." && r["modules"][1]["declarations"][1]["container"].str == "App");
+    r.toString();
+    assert(overviewJson([ModuleOverview("b", "/b.d", "B.\n\nMore.")])["modules"][0]["documentation"].str == "B.\n\nMore.");
+    type.children = null;
+    foreach (i; 0 .. 2000)
+        type.children ~= method;
+    r = overviewJson([ModuleOverview("b", "/b.d", null, null, [type])]);
+    assert(r["content"].str == "without members" && r["modules"][0]["declarations"].array.length == 1 && r["modules"][0]["count"].integer == 2001);
+    assert(r["modules"][0]["declarations"][0]["members"].integer == 2000);
+    r = overviewJson([ModuleOverview("b", "/b.d", null, null, type.children)]);
+    assert(r["content"].str == "only names" && !("declarations" in r["modules"][0]) && r["modules"][0]["count"].integer == 2000);
+    assert(r["modules"][0]["names"].array.length == 1 && r["modules"][0]["names"][0].str == "run");
+    ModuleOverview[] many;
+    foreach (i; 0 .. 500)
+        many ~= ModuleOverview("module", "/a/b/c.d", "Text");
+    foreach (ref m; many)
+        m.symbols = [type, type, type, method];
+    foreach (i, ref m; many)
+        foreach (k; 0 .. 30)
+            m.symbols ~= OutlineSymbol("name" ~ cast(char)('a' + k));
+    r = overviewJson(many);
+    assert(r["content"].str == "only modules" && !("names" in r["modules"][0]) && r["modules"][499]["file"].str == "/a/b/c.d" && !("truncated" in r));
+    many ~= many;
+    r = overviewJson(many);
+    assert(r["content"].str == "only module names" && r["modules"].array.length == 1000 && !("file" in r["modules"][0]) && !("truncated" in r));
+    foreach (i; 0 .. 3)
+        many ~= many;
+    r = overviewJson(many);
+    assert(r["count"].integer == 8000 && r["modules"].array.length < 2000 && r["modules"].array.length > 1000 && r["truncated"].boolean);
 
     SymbolSource source = {symbol: IndexedSymbol("f", OutlineKind.function_, "()", "m", "/m.d", 4, 5), text: "/// \xFF\r\nvoid f() {}", firstLine: 3, lastLine: 4};
     r = sourcesJson([source], 7);

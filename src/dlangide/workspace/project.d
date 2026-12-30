@@ -1121,6 +1121,49 @@ class Project : WorkspaceItem {
         return sources;
     }
 
+    /// the source folders of the package and its subpackages as their project files name them now, and the D files that are named one
+    /// by one (`sourceFiles`), also of a package without a source folder, as arsd-official
+    void allSources(out string[] folders, out string[] files) {
+        import std.algorithm : canFind;
+        string[] allFolders, allFiles;
+        void add(Project p) {
+            bool delegate(string) isFragment;
+            foreach (path; p._isDependency && !p._isPathDependency ? p.sourcePaths : p.currentSourcePaths(isFragment))
+                if (!allFolders.canFind(path))
+                    allFolders ~= path;
+            foreach (file; p.namedSourceFiles)
+                if (!allFiles.canFind(file))
+                    allFiles ~= file;
+            foreach (sub; p._subPackages)
+                add(sub);
+        }
+        add(this);
+        folders = allFolders;
+        files = allFiles;
+    }
+
+    /// the D files in `sourceFiles` of the package and its configurations, those that exist
+    private string[] namedSourceFiles() {
+        import std.algorithm : canFind, endsWith, startsWith;
+        string[] res;
+        void addFiles(Setting settings) {
+            foreach (string key, Setting value; settings)
+                if ((key == "sourceFiles" || key.startsWith("sourceFiles-")) && value.isArray)
+                    foreach (name; value.strArray) {
+                        string file = buildNormalizedPath(_dir, name);
+                        if ((file.endsWith(".d") || file.endsWith(".di")) && !res.canFind(file) && file.exists && file.isFile)
+                            res ~= file;
+                    }
+        }
+        Setting package_ = currentSetting;
+        addFiles(package_);
+        if (Setting configs = package_.objectByPath("configurations"))
+            foreach (i; 0 .. configs.length)
+                if (configs[i] && configs[i].isObject)
+                    addFiles(configs[i]);
+        return res;
+    }
+
     void processSubpackages() {
         import dlangui.core.files;
         _subPackages.length = 0;
