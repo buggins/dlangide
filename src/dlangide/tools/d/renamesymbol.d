@@ -8,7 +8,7 @@ module dlangide.tools.d.renamesymbol;
 import std.algorithm : sort, uniq;
 import std.array : array;
 
-import dlangui.core.editable : TextPosition;
+import dlangui.core.editable : TextPosition, TextRange;
 
 /// true if `name` is a D identifier and no keyword: lexed, it is exactly one identifier token
 bool isIdentifierName(string name) {
@@ -83,6 +83,24 @@ struct LinesEdit {
     int firstLine;
     int lastLine;
     dstring[] lines;
+
+    /// the text that is replaced in `all` lines. Added lines begin at the start of a line, so that bookmarks and breakpoints
+    /// below move with their lines
+    TextRange range(const(dstring)[] all) const {
+        if (lastLine + 1 < all.length)
+            return TextRange(TextPosition(firstLine, 0), TextPosition(lastLine + 1, 0));
+        if (firstLine < all.length)
+            return TextRange(TextPosition(firstLine, 0), TextPosition(lastLine, cast(int)all[$ - 1].length));
+        auto end = TextPosition(cast(int)all.length - 1, cast(int)all[$ - 1].length);
+        return TextRange(end, end);
+    }
+
+    /// for `range`
+    dstring[] text(const(dstring)[] all) {
+        if (lastLine + 1 < all.length)
+            return lines ~ ""d;
+        return firstLine < all.length ? lines : ""d ~ lines;
+    }
 }
 
 /**

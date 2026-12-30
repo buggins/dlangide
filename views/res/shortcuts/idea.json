@@ -20,6 +20,7 @@
         "IDEActions.FindReferences": "Alt+F7",
         "IDEActions.RenameSymbol": "Shift+F6",
         "IDEActions.OrganizeImports": "Ctrl+Alt+O",
+        "IDEActions.FormatDocument": "Ctrl+Alt+L",
         "IDEActions.OpenType": "Ctrl+N",
         "IDEActions.QuickOutline": "Ctrl+F12",
         "IDEActions.GetDocComments": "Ctrl+Q",

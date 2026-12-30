@@ -13,7 +13,8 @@
 
     "dependencies": {
         "dlangui": "~>0.33.0",
-        "dcd": {"repository": "git+https://github.com/dlang-community/DCD.git", "version": "49dfb2bf0c25a9d3176088b1b0c333f95e8c1b41"}
+        "dcd": {"repository": "git+https://github.com/dlang-community/DCD.git", "version": "49dfb2bf0c25a9d3176088b1b0c333f95e8c1b41"},
+        "dfmt": "~>0.15.2"
     },
 
     "sourceFiles-windows": ["windows/dlangide.res"],
