@@ -42,6 +42,7 @@ enum IDEActions : int {
     DebugRestart,
     DebugStartNoDebug,
     DebugUnittests,
+    DebugProgram,
     DebugContinue,
     DebugStartOrContinue,
     DebugStop,
@@ -211,6 +212,8 @@ const Action ACTION_DEBUG_START = new Action(IDEActions.DebugStart, "MENU_DEBUG_
 const Action ACTION_DEBUG_START_NO_DEBUG = new Action(IDEActions.DebugStartNoDebug, "MENU_DEBUG_START_NO_DEBUGGING"c, "run-project"c, KeyCode.F5, KeyFlag.Control);
 /// builds the project's unit tests and starts them in the debugger (#200)
 const Action ACTION_DEBUG_UNITTESTS = new Action(IDEActions.DebugUnittests, "MENU_DEBUG_UNITTESTS"c);
+/// a program that no project builds (#891)
+const Action ACTION_DEBUG_PROGRAM = new Action(IDEActions.DebugProgram, "MENU_DEBUG_PROGRAM"c);
 /// F5 as in Visual Studio (#728)
 const Action ACTION_DEBUG_CONTINUE = new Action(IDEActions.DebugContinue, "MENU_DEBUG_CONTINUE"c, "debug-continue", KeyCode.F5, 0);
 /// F5 as in Visual Studio, for its preset of shortcuts (#818): starts with the debugger, which `ACTION_DEBUG_CONTINUE`
@@ -356,7 +359,7 @@ const Action[] STD_IDE_ACTIONS = [
     ACTION_PROJECT_DEPENDENCIES,
     ACTION_VIEW_TOGGLE_FULLSCREEN, ACTION_PROJECT_SETTINGS, ACTION_WORKSPACE_BUILD, ACTION_WORKSPACE_REBUILD, ACTION_WORKSPACE_CLEAN,
     ACTION_PROJECT_BUILD, ACTION_PROJECT_REBUILD, ACTION_PROJECT_CLEAN, ACTION_RUN_WITH_RDMD,
-    ACTION_DEBUG_START, ACTION_DEBUG_START_NO_DEBUG, ACTION_DEBUG_UNITTESTS, ACTION_DEBUG_CONTINUE, ACTION_DEBUG_STOP, ACTION_DEBUG_PAUSE,
+    ACTION_DEBUG_START, ACTION_DEBUG_START_NO_DEBUG, ACTION_DEBUG_UNITTESTS, ACTION_DEBUG_PROGRAM, ACTION_DEBUG_CONTINUE, ACTION_DEBUG_STOP, ACTION_DEBUG_PAUSE,
     ACTION_DEBUG_START_OR_CONTINUE,
     ACTION_DEBUG_RESTART,
     ACTION_DEBUG_STEP_INTO,

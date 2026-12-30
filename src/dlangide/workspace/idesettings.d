@@ -18,6 +18,19 @@ enum DEFAULT_CLOSED_FILES_COUNT = 10;
 /// ditto
 enum MAX_CLOSED_FILES_COUNT = 30;
 
+/// a program of Debug > Debug another program (#891)
+struct DebuggedProgram {
+    /// full path
+    string file;
+    /// the command line, as typed
+    string args;
+    /// the working directory
+    string dir;
+}
+
+/// how many of them are kept
+enum MAX_DEBUGGED_PROGRAMS = 10;
+
 class IDESettings : SharedSettingsFile {
 
     this(string filename) {
@@ -401,6 +414,46 @@ class IDESettings : SharedSettingsFile {
         save();
     }
 
+    /// the programs of Debug > Debug another program, the last one first (#891)
+    @property DebuggedProgram[] debuggedPrograms() {
+        return debuggedProgramList(_setting);
+    }
+
+    private static DebuggedProgram[] debuggedProgramList(Setting settings) {
+        DebuggedProgram[] res;
+        Setting list = settings.settingByPath("history/debuggedPrograms", SettingType.ARRAY, false);
+        if (list && list.isArray)
+            foreach (item; list.array)
+                if (item.isObject && item.getString("file", "").length)
+                    res ~= DebuggedProgram(item.getString("file", ""), item.getString("args", ""), item.getString("dir", ""));
+        return res;
+    }
+
+    /// `program` was started: puts it first
+    void rememberDebuggedProgram(DebuggedProgram program) {
+        import std.algorithm.searching : canFind;
+        auto _ = lockFile();
+        auto list = [program];
+        // also those that other IDEs have added
+        foreach (p; debuggedProgramList(new SettingsFile(_filename).setting) ~ debuggedProgramList(_setting))
+            if (list.length < MAX_DEBUGGED_PROGRAMS && !list.canFind(p))
+                list ~= p;
+        Setting[] items;
+        foreach (p; list) {
+            auto item = new Setting();
+            item.setString("file", p.file);
+            item.setString("args", p.args);
+            item.setString("dir", p.dir);
+            items ~= item;
+        }
+        _setting.objectByPath("history", true);
+        Setting setting = _setting.settingByPath("history/debuggedPrograms", SettingType.ARRAY);
+        setting.clear(SettingType.ARRAY);
+        setting.array = items;
+        forgetSaved("history", "debuggedPrograms"); // as in updateRecentWorkspace()
+        save();
+    }
+
     /// update the Workspace Explorer when other programs add or delete files in the source folders (#486)
     @property bool watchProjectFolders() {
         return _setting.objectByPath("common", true).getBoolean("watchProjectFolders", true);
@@ -542,4 +595,32 @@ unittest {
     assert(settings.getToolchainCompilerExecutable("ldc") == "ldc2");
     assert(settings.getToolchainCompilerExecutable("gdc") == "/opt/gdc");
     assert(settings.getToolchainCompilerExecutable("dmd") == "dmd");
+}
+
+// the debugged programs, also of several IDEs (#891)
+unittest {
+    import std.conv : to;
+    import std.file : exists, remove, tempDir;
+    import std.path : buildPath;
+    import std.uuid : randomUUID;
+    string fn = buildPath(tempDir, "dlangide-programs-" ~ randomUUID.to!string ~ ".json");
+    scope(exit) foreach (f; [fn, fn ~ ".lock"]) if (exists(f)) remove(f);
+    static IDESettings start(string fn) {
+        auto res = new IDESettings(fn);
+        res.updateDefaults();
+        res.save();
+        return res;
+    }
+    IDESettings first = start(fn), second = start(fn);
+    assert(!first.debuggedPrograms.length);
+    auto a = DebuggedProgram("/bin/a", "-x \"y z\"", "/tmp"), b = DebuggedProgram("/bin/b", "", "/");
+    first.rememberDebuggedProgram(a);
+    second.rememberDebuggedProgram(b);
+    assert(new IDESettings(fn).debuggedPrograms == [b, a]);
+    first.rememberDebuggedProgram(a);
+    assert(first.debuggedPrograms == [a, b] && new IDESettings(fn).debuggedPrograms == [a, b]);
+    foreach (i; 0 .. MAX_DEBUGGED_PROGRAMS + 2)
+        first.rememberDebuggedProgram(DebuggedProgram("/bin/a", i.to!string, "/"));
+    auto list = new IDESettings(fn).debuggedPrograms;
+    assert(list.length == MAX_DEBUGGED_PROGRAMS && list[0].args == (MAX_DEBUGGED_PROGRAMS + 1).to!string);
 }

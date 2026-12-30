@@ -216,7 +216,9 @@ class WorkspaceSettings : SharedSettingsFile {
                 maxBreakpointId = bp.id;
             _breakpoints ~= bp;
         }
-        _nextBreakpointId = maxBreakpointId + 1;
+        // never lower: breakpoints set without a workspace keep their numbers (#891)
+        if (_nextBreakpointId <= maxBreakpointId)
+            _nextBreakpointId = maxBreakpointId + 1;
         // Loading bookmarks
         obj = _setting.settingByPath("bookmarks", SettingType.ARRAY);
         _bookmarks = null;
@@ -311,4 +313,13 @@ unittest {
     settings.afterLoad();
     Breakpoint[] loaded = settings.getBreakpoints();
     assert(loaded.length == 1 && loaded[0] !is b2 && loaded[0].condition == `s == "x"` && loaded[0].line == 2);
+}
+
+// loading a workspace doesn't give out the numbers of breakpoints set without a workspace again (#891)
+unittest {
+    auto first = new Breakpoint(), second = new Breakpoint();
+    auto settings = new WorkspaceSettings(null);
+    settings.afterLoad(); // no breakpoints
+    auto third = new Breakpoint();
+    assert(third.id > second.id && second.id > first.id);
 }

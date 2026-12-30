@@ -15,6 +15,7 @@ import dlangide.ui.disassemblyview;
 import dlangide.ui.memoryview;
 import dlangide.ui.stackpanel;
 import dlangide.ui.watchpanel;
+import dlangide.tools.d.dcdreferences : normalizedFileName, sameFile;
 import ddebug.common.execution;
 import ddebug.common.debugger;
 
@@ -321,7 +322,7 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     */
     void updateLocation(DebugFrame location, bool showDisassembly = false) {
         _location = location;
-        ProjectSourceFile sourceFile = location ? currentWorkspace.findSourceFile(location.projectFilePath, location.fullFilePath) : null;
+        ProjectSourceFile sourceFile = location ? _ide.findSourceFile(location.projectFilePath, location.fullFilePath) : null;
         bool disassemblyWasActive = _ide.disassemblyActive;
         if (!disassemblyWasActive || showDisassembly)
             _disassemblyAuto = false; // another tab was selected, or an instruction step keeps the tab in front
@@ -342,7 +343,9 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         }
         DSourceEdit[] editors = _ide.allOpenedEditors;
         foreach(ed; editors) {
-            if (location && ed.projectSourceFile is sourceFile)
+            // a file without a project by its name: others have no project, too (#891)
+            if (location && (sourceFile ? ed.projectSourceFile is sourceFile
+                    : sameFile(normalizedFileName(ed.filename), normalizedFileName(location.fullFilePath))))
                 ed.executionLine = location.line - 1;
             else
                 ed.executionLine = -1;
