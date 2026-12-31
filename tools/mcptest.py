@@ -1502,6 +1502,60 @@ def test_format(program):
         server.close()
 
 
+def test_call_tree(program):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        make_project(directory)
+        library = os.path.join(directory, "lib", "source", "mcplib.d")
+        with open(library, "w") as f:
+            f.write("module mcplib;\n\nint twice(int n) {\n    return n ? twice(n - 1) + 2 : 0;\n}\n\n"
+                    "class Thing {\n    int size;\n    this() {\n        size = twice(1);\n    }\n"
+                    "    int grow() {\n        return twice(size)\n            + twice(3);\n    }\n}\n")
+        with open(os.path.join(directory, "source", "app.d"), "w") as f:
+            f.write("import mcplib;\n\nint one = twice(1);\n\nvoid run(Thing t) {\n    t.grow();\n    if (one)\n        again(t);\n}\n\n"
+                    "void again(Thing t) {\n    run(t);\n}\n\nvoid main() {\n    run(new Thing);\n}\n")
+        server = Server(program, "--mcp", directory)
+        initialize(server)
+
+        def call(**arguments):
+            return server.request("tools/call", {"name": "call_tree", "arguments": arguments, "_meta": {"progressToken": "p"}})["result"]
+
+        def tree(result):
+            assert not result["isError"], result
+            result = result["structuredContent"]
+            assert not result["truncated"] and result["skippedFiles"] == [] and os.path.samefile(result["definition"]["file"], library), result
+            callers = result["callers"]
+            assert [c["id"] for c in callers] == list(range(1, len(callers) + 1)) and all(c["resolved"] for c in callers), result
+            names = {c["id"]: c.get("function") for c in callers}
+            names[0] = "twice"
+            return sorted((names[c["calls"]], c.get("function", ""), c["lines"], c["callers"], names.get(c.get("sameAs"))) for c in callers)
+
+        direct = [("twice", "", [3], "unknown", None), ("twice", "Thing.this", [10], "unknown", None), ("twice", "twice", [4], "repeated", "twice")]
+        assert tree(call(file=library, line=3, name="twice", depth=1)) == sorted(direct + [("twice", "Thing.grow", [13, 14], "not searched", None)])
+        two = [("twice", "Thing.grow", [13, 14], "listed", None)]
+        assert tree(call(file=library, line=3, name="twice")) == sorted(direct + two + [("Thing.grow", "run", [6], "not searched", None)])
+        assert tree(call(file="source/app.d", line=3, name="twice", depth=10)) == sorted(direct + two + [
+            ("Thing.grow", "run", [6], "listed", None), ("run", "again", [12], "listed", None), ("run", "main", [16], "none", None),
+            ("again", "run", [8], "repeated", "run")])
+        # overloads are one function; many unresolved uses of a name don't keep its callers from being followed
+        with open(os.path.join(directory, "source", "more.d"), "w") as f:
+            f.write("module more;\nstruct Adder { void add() {} void add(int n) { add(); } }\nvoid first(Adder a) { a.add(1); }\nvoid second() { first(Adder()); }\n"
+                    + "".join("void t%d(T)(T x) { x.add(); }\n" % i for i in range(250)))
+        result = call(file="source/more.d", line=3, name="add")["structuredContent"]
+        assert [(c.get("function"), c["calls"], c["callers"], c.get("sameAs")) for c in result["callers"] if c["resolved"]] == [
+            ("Adder.add", 0, "repeated", 0), ("first", 0, "listed", None), ("second", 2, "not searched", None)], result
+        assert not result["truncated"] and result["unresolvedCount"] == 250 and len(result["callers"]) == 53, result
+        # DCD finds the uses of this setter for the getter: not "none"
+        with open(os.path.join(directory, "source", "property.d"), "w") as f:
+            f.write("module property;\nvoid changed() {}\nstruct P {\n    @property void size(int n) { changed(); }\n    @property int size() { return 1; }\n}\n"
+                    "void user() {\n    P p;\n    p.size = 3;\n}\n")
+        result = call(file="source/property.d", line=2, name="changed")["structuredContent"]
+        assert [(c["function"], c["callers"]) for c in result["callers"]] == [("P.size", "unknown")], result
+        for wrong in 0, 11, "2", 1.5:
+            assert "depth" in call(file=library, line=3, name="twice", depth=wrong)["content"][0]["text"], wrong
+        assert call(file=library, line=1, name="twice")["isError"] and call(file="/none.d", line=1, name="twice")["isError"]
+        server.close()
+
+
 def test_rename(program):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         directory = os.path.realpath(directory)
@@ -2059,7 +2113,7 @@ def test_same_workspace(program):
 def main():
     program = os.path.abspath(sys.argv[1])
     for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_additional_parameters, \
-            test_debug, test_debug_evaluate, test_check, test_lint, test_dependencies, test_imports, test_format, test_rename, test_rename_module, test_rename_open_files, test_symbols, test_run_tests, test_command_line, \
+            test_debug, test_debug_evaluate, test_check, test_lint, test_dependencies, test_imports, test_format, test_rename, test_rename_module, test_rename_open_files, test_symbols, test_call_tree, test_run_tests, test_command_line, \
             test_shared_settings, test_same_workspace:
         test(program)
         print(test.__name__, "ok", flush=True)

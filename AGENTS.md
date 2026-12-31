@@ -378,6 +378,8 @@ window opens as usual. Not in the console version.
   while its size and time stay, next to Open Type's cache. `OutlineSymbol` has attributes, comments and the source's place only in a
   `FileOutline`, not for the Outline panel.
   `overview` (`tools/d/overview.d`): the public declarations of modules, shortened in steps (`OverviewContent`) until the answer isn't longer than `MAX_SOURCE`.
+  `call_tree` (`calltree.d`): one `findReferencesTo` after the other, level by level, each function once (`CallerList`). Unresolved callers are
+  listed only for the function asked for, and not followed: common names have too many.
   `readChangedFiles` in `DCDInterface`: DCD itself doesn't notice changes of modules that are imported only indirectly.
 - `check` (`builders/check.d`): `dub describe`, then the compiler without writing files. `lint` (`lint.d`): D-Scanner as a program.
 - Tools that change files (`edit`): `set_dependency` (`dependencies.d`), `add_import` and `sort_imports` (`imports.d`), `format` (`format.d`),
