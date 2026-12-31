@@ -378,7 +378,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
     /// start program execution, can be called after program is loaded
     int _continueRequestId;
     void execContinue() {
-        _continueRequestId = submitRequest("-exec-continue");
+        _continueRequestId = submitExec("-exec-continue");
     }
 
     /// stop program execution
@@ -386,34 +386,124 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
     void execStop() {
         _continueRequestId = submitRequest("-gdb-exit");
     }
+    /// the processes of the program by GDB's thread group: more than one if it forks and GDB follows
+    private int[string] _programPids;
+    /// the thread group of each thread
+    private string[string] _threadGroups;
+    /// the thread group that ran last, null if GDB hasn't named one
+    private string _runningGroup;
+    /// it runs; not while it is paused
+    private bool _programRuns;
+    /// Pause has sent a signal, and the program hasn't stopped since
+    private bool _pauseSent;
+    /// when it was sent
+    private MonoTime _pauseTime;
+    /// the program stopped by itself at the same time: that signal still comes when it goes on
+    private bool _latePause;
+    /// the last command that let the program go on
+    private string _lastExec;
+    /// mago-mi calls each end "exited-normally", and tells the code only in the message before that
+    private string _magoExitCode;
+
+    /// of `stopped` with the reason "exited" or "exited-normally"; -1 if it isn't known
+    private int exitCodeOf(string reason, MIValue params) {
+        import std.conv : ConvException;
+        if (reason.equal("exited-normally") && !isMagoDebugger)
+            return 0;
+        try {
+            if (isMagoDebugger)
+                return _magoExitCode.to!int; // negative for e.g. 0xC0000005
+            return cast(int)params.getString("exit-code").to!uint(8); // GDB and lldb-mi send octal numbers: 10 is "012"
+        } catch (ConvException e) { // not a number: the code isn't known
+            return -1;
+        }
+    }
+
     /// interrupt execution
     int _pauseRequestId;
     void execPause() {
+        version (Posix) {
+            // GDB reads no commands while the program runs (target-async is off): it stops the program at the signal, as at
+            // Ctrl+C in its console
+            if (!isMagoDebugger && !isLldbDebugger) {
+                import core.sys.posix.signal : kill, SIGINT;
+                if (_pauseSent && MonoTime.currTime - _pauseTime < 1.seconds)
+                    return; // pressed twice: the second signal would stop the program again when it goes on
+                immutable int pid = programPid;
+                if (_programRuns && pid > 1 && kill(pid, SIGINT) == 0) {
+                    _pauseSent = true;
+                    _pauseTime = MonoTime.currTime;
+                    _latePause = false; // this one has to stop it
+                }
+                return;
+            }
+        }
         _pauseRequestId = submitRequest("-exec-interrupt", true);
+    }
+
+    /// the process that runs, 0 if it isn't known
+    private @property int programPid() {
+        if (int* pid = _runningGroup in _programPids)
+            return *pid;
+        foreach (pid; _programPids)
+            return pid;
+        return 0;
+    }
+
+    /// True for the stop by a Pause that came too late (`_latePause`): the program goes on with the last command. The signal
+    /// comes before the program has done anything
+    private bool skipLatePause(string reason, MIValue params) {
+        immutable bool interrupted = reason.equal("signal-received") && params.getString("signal-name").equal("SIGINT");
+        immutable bool skip = interrupted && _latePause && _lastExec.length;
+        // it can also come after further stops, if another thread has got it
+        _latePause = !interrupted && (_latePause || _pauseSent);
+        _pauseSent = false;
+        if (skip)
+            submitRequest(new RepeatedExecRequest(_lastExec, parseFrame(params["frame"])));
+        return skip;
+    }
+
+    /// the last command again, after a stop that wasn't reported; it is, if the debugger refuses the command
+    private class RepeatedExecRequest : GDBRequest {
+        private DebugFrame _location;
+        this(string cmd, DebugFrame location) {
+            super(cmd);
+            _location = location;
+        }
+        override void onError() {
+            updateState();
+            _callback.onDebugState(DebuggingState.paused, StateChangeReason.exception, _location, null);
+        }
+    }
+
+    /// a command that lets the program go on
+    private int submitExec(string command) {
+        _lastExec = command;
+        return submitRequest(command);
     }
 
     /// step over
     int _stepOverRequestId;
     void execStepOver(ulong threadId) {
-        _stepOverRequestId = submitRequest("-exec-next".appendThreadParam(threadId));
+        _stepOverRequestId = submitExec("-exec-next".appendThreadParam(threadId));
     }
     /// step in
     int _stepInRequestId;
     void execStepIn(ulong threadId) {
-        _stepInRequestId = submitRequest("-exec-step".appendThreadParam(threadId));
+        _stepInRequestId = submitExec("-exec-step".appendThreadParam(threadId));
     }
     /// step out
     int _stepOutRequestId;
     void execStepOut(ulong threadId) {
-        _stepOutRequestId = submitRequest("-exec-finish".appendThreadParam(threadId));
+        _stepOutRequestId = submitExec("-exec-finish".appendThreadParam(threadId));
     }
     /// step one machine instruction, into calls (#652); GDB and mago-mi stop with reason end-stepping-range
     void execStepInstruction(ulong threadId) {
-        submitRequest("-exec-step-instruction".appendThreadParam(threadId));
+        submitExec("-exec-step-instruction".appendThreadParam(threadId));
     }
     /// step one machine instruction, over calls (#652)
     void execNextInstruction(ulong threadId) {
-        submitRequest("-exec-next-instruction".appendThreadParam(threadId));
+        submitExec("-exec-next-instruction".appendThreadParam(threadId));
     }
 
     /// Run to cursor's temporary breakpoint (#727): its number once inserted, until the first stop after its
@@ -472,6 +562,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             if (!_insert.number.length || _runToNumber != _insert.number)
                 return false;
             _runToContinued = true;
+            _lastExec = command;
             return true;
         }
         override void onError() {
@@ -891,7 +982,13 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         }
         Log.v("GDB async *[", token, "] ", msgType, " params: ", params.toString);
         string reason = params.getString("reason");
+        if (msgId == AsyncClass.running || msgId == AsyncClass.stopped)
+            _programRuns = msgId == AsyncClass.running;
+        if (msgId == AsyncClass.stopped && skipLatePause(reason, params))
+            return;
         if (msgId == AsyncClass.running) {
+            if (string* group = params.getString("thread-id") in _threadGroups) // "all" isn't there
+                _runningGroup = *group;
             _callback.onDebugState(DebuggingState.running, StateChangeReason.unknown, null, null);
         } else if (msgId == AsyncClass.stopped) {
             DebugFrame location = parseFrame(params["frame"]);
@@ -927,11 +1024,11 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 updateState();
                 _callback.onDebugState(DebuggingState.paused, StateChangeReason.exception, location, bp);
             } else if (reason.equal("exited-normally")) {
-                _exitCode = 0;
+                _exitCode = exitCodeOf(reason, params);
                 Log.i("Program exited. Exit code ", _exitCode);
                 reportProgramExited();
             } else if (reason.equal("exited")) {
-                _exitCode = params.getInt("exit-code");
+                _exitCode = exitCodeOf(reason, params);
                 Log.i("Program exited. Exit code ", _exitCode);
                 reportProgramExited();
             } else if (reason.equal("exited-signalled")) {
@@ -978,10 +1075,22 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         if (msgId == AsyncClass.other)
             Log.d("GDB WARN unknown async class type: ", msgType);
         Log.v("GDB async =[", token, "] ", msgType, " params: ", s);
-        if (msgType == "thread-group-started" && _terminalScript) {
+        if (msgType == "thread-group-exited") {
+            MIValue params = parseMI(s);
+            _magoExitCode = params ? params.getString("exit-code") : null;
+            if (params)
+                _programPids.remove(params.getString("id"));
+        }
+        if (msgType == "thread-created") {
+            if (MIValue params = parseMI(s))
+                _threadGroups[params.getString("id")] = params.getString("group-id");
+        }
+        if (msgType == "thread-group-started") {
             MIValue params = parseMI(s);
             string pid = params ? params.getString("pid") : null;
-            if (pid.length)
+            if (params)
+                _programPids[params.getString("id")] = params.getInt("pid");
+            if (pid.length && _terminalScript)
                 _terminalScript.write("program", pid); // for Ctrl+C
         }
         if (msgType == "breakpoint-modified") { // e.g. hit: its new hit count (#78)
@@ -3278,6 +3387,22 @@ unittest {
     exited.setDebuggerCallback(exitedRecorder);
     exited.handleExecAsyncMessage(0, `stopped,reason="exited",exit-code="03"`);
     assert(exitedRecorder.states == [DebuggingState.stopped] && exited._exitReported);
+
+    // the exit code is octal in GDB's messages; mago-mi sends it before a stop that is always "exited-normally"
+    int exitCode(string debugger, string code, string stop) {
+        auto gdb = new GDBInterface();
+        gdb.setDebuggerExecutable(debugger);
+        gdb.handleNotifyAsyncMessage(0, `thread-group-exited,id="i1"` ~ code);
+        MIValue params = parseMI(stop);
+        return gdb.exitCodeOf(params.getString("reason"), params);
+    }
+    assert(exitCode("gdb", `,exit-code="012"`, `reason="exited",exit-code="012"`) == 10);
+    assert(exitCode("gdb", `,exit-code="0"`, `reason="exited-normally"`) == 0);
+    assert(exitCode("gdb", "", `reason="exited",exit-code="030000000005"`) == cast(int)0xC0000005);
+    assert(exitCode("gdb", "", `reason="exited",exit-code="08"`) == -1 && exitCode("gdb", "", `reason="exited"`) == -1);
+    assert(exitCode("lldb-mi", "", `reason="exited",exit-code="012"`) == 10);
+    assert(exitCode(`C:\mago\mago-mi.exe`, `,exit-code="10"`, `reason="exited-normally"`) == 10);
+    assert(exitCode(`C:\mago\mago-mi.exe`, `,exit-code="-1073741819"`, `reason="exited-normally"`) == cast(int)0xC0000005);
 }
 
 // Run to cursor (#727): a temporary breakpoint and a continue queued together; the continue only after the insert
@@ -3367,6 +3492,44 @@ unittest {
     size_t n = commands(gdb).length;
     gdb.handleExecAsyncMessage(0, `stopped,reason="end-stepping-range",` ~ frame ~ `,thread-id="1"`);
     assert(commands(gdb).length == n && recorder.reasons[$ - 1] == StateChangeReason.endSteppingRange);
+
+    // Pause stops the program itself (GDB), but only while it runs
+    version (Posix) {
+        import core.sys.posix.signal : SIGINT;
+        import std.process : spawnProcess, tryWait, wait;
+        auto program = spawnProcess(["sleep", "20"]);
+        gdb.handleNotifyAsyncMessage(0, `thread-group-started,id="i1",pid="` ~ to!string(program.processID) ~ `"`);
+        immutable int pid = program.processID;
+        assert(gdb.programPid == pid);
+        gdb.execPause(); // paused at the stop above
+        Thread.sleep(50.msecs);
+        assert(!tryWait(program).terminated);
+        gdb.handleExecAsyncMessage(0, `running,thread-id="all"`);
+        gdb.execPause();
+        assert(wait(program) == -SIGINT);
+        // the program had stopped by itself before the signal: Step over is sent again at the signal's stop, only once
+        gdb.handleExecAsyncMessage(0, `stopped,reason="end-stepping-range",` ~ frame ~ `,thread-id="1"`);
+        gdb._requests.cancelPendingRequests();
+        gdb.execStepOver(1);
+        immutable size_t stops = recorder.reasons.length;
+        enum interrupt = `stopped,reason="signal-received",signal-name="SIGINT",` ~ frame ~ `,thread-id="1"`;
+        gdb.handleExecAsyncMessage(0, interrupt);
+        assert(commands(gdb) == ["-exec-next --thread 1", "-exec-next --thread 1"] && recorder.reasons.length == stops);
+        gdb._requests._pendingRequests[$ - 1].onError(); // refused: the stop is told after all
+        assert(recorder.reasons.length == stops + 1 && recorder.locations[$ - 1].line == 12);
+        gdb.handleExecAsyncMessage(0, interrupt);
+        assert(recorder.reasons[$ - 1] == StateChangeReason.exception && recorder.reasons.length == stops + 2);
+        // a fork that GDB follows
+        gdb.handleNotifyAsyncMessage(0, `thread-group-started,id="i2",pid="77"`);
+        gdb.handleNotifyAsyncMessage(0, `thread-created,id="2",group-id="i2"`);
+        gdb.handleExecAsyncMessage(0, `running,thread-id="2"`);
+        assert(gdb.programPid == 77);
+        gdb.handleNotifyAsyncMessage(0, `thread-group-exited,id="i2"`);
+        assert(gdb.programPid == pid);
+        gdb.handleNotifyAsyncMessage(0, `thread-group-exited,id="i1",exit-code="0"`);
+        assert(gdb.programPid == 0);
+        gdb.handleExecAsyncMessage(0, `stopped,reason="end-stepping-range",` ~ frame ~ `,thread-id="1"`);
+    }
 
     // triggered twice before the program ran: the second insert and its continue are skipped
     gdb._requests.cancelPendingRequests();
