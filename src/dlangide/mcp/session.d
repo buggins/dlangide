@@ -4,6 +4,7 @@ module dlangide.mcp.session;
 import dlangide.mcp.folders : McpSources;
 import dlangide.mcp.buildoptions;
 import dlangide.mcp.calltree : McpCallTreeTool;
+import dlangide.mcp.completion : McpCompletionTool;
 import dlangide.mcp.debugsession;
 import dlangide.mcp.dependencies;
 import dlangide.mcp.lint;
@@ -374,7 +375,8 @@ final class McpSession {
 
         auto symbols = new McpSymbolTools(_host, _uiThread);
         foreach (tool; symbols.tools ~ new McpImportTools(_host, _uiThread).tools ~ new McpFormatTool(_host).tools
-                ~ new McpRenameTool(_host, _uiThread, symbols).tools ~ new McpCallTreeTool(_host, _uiThread, symbols).tool)
+                ~ new McpRenameTool(_host, _uiThread, symbols).tools ~ new McpCallTreeTool(_host, _uiThread, symbols).tool
+                ~ new McpCompletionTool(_host, _uiThread, symbols).tool)
             _server.addTool(tool);
     }
 

@@ -1556,6 +1556,52 @@ def test_call_tree(program):
         server.close()
 
 
+def test_complete(program):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        make_project(directory)
+        library = os.path.join(directory, "lib", "source", "mcplib.d")
+        with open(library, "w") as f:
+            f.write("module mcplib;\n\n/// A thing.\nclass LibraryThing {\n    /// Its size.\n    int size;\n    /// Grows.\n    void grow(int by) {}\n"
+                    "    void grow(double factor) {}\n}\nvoid paint(LibraryThing t) {}\n")
+        source = os.path.join(directory, "source", "app.d")
+        text = "import mcplib;\n\nvoid main() {\n    auto thing = new LibraryThing;\n    int[] numbers;\n}\n"
+        with open(source, "w") as f:
+            f.write(text)
+        server = Server(program, "--mcp", directory)
+        initialize(server)
+
+        def call(code, line=6, file="source/app.d"):
+            return server.request("tools/call", {"name": "complete", "arguments": {"file": file, "line": line, "code": code}})["result"]
+
+        def good(*arguments):
+            result = call(*arguments)
+            assert not result["isError"], result
+            return result["structuredContent"]
+
+        found = good("thing.")
+        items = {i["name"]: i for i in found["items"]}
+        assert not found["signatures"] and items["size"]["detail"] == "int size" and items["size"]["comment"] == "Its size.", found
+        assert "paint" not in items and found["functionsLeftOut"] >= 1, found
+        assert [i["name"] for i in good("thing.pai")["items"]] == ["paint"]
+        found = good("auto other = new LibraryThing;\nother.grow(")
+        assert found["signatures"] and [i["detail"] for i in found["items"]] == ["void grow(int by)", "void grow(double factor)"], found
+        assert "length" in [i["name"] for i in good("numbers.")["items"]]
+        assert "stdio" in [i["name"] for i in good("import std.", 2)["items"]]
+        assert [i["name"] for i in good("thing.grow(numb")["items"]] == ["numbers"]
+        assert [i["name"] for i in good("import mcplib : pai", 2)["items"]] == ["paint"]
+        assert good("(*missing).")["count"] == 0  # ended the IDE (#929)
+        assert good("missing.")["count"] == 0 and good("thing.si", 3)["count"] == 0  # not declared there
+        # a library changed meanwhile
+        with open(library, "a") as f:
+            f.write("struct Later { int later; }\n")
+        assert "later" in [i["name"] for i in good("Later l; l.")["items"]]
+        assert "no line 99" in call("thing.", 99)["content"][0]["text"] and "white space" in call(" ")["content"][0]["text"]
+        assert call("", 6)["isError"] and call("a.", 0)["isError"] and call("a.", 1, "/none.d")["isError"]
+        with open(source) as f:
+            assert f.read() == text
+        server.close()
+
+
 def test_rename(program):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         directory = os.path.realpath(directory)
@@ -2113,7 +2159,7 @@ def test_same_workspace(program):
 def main():
     program = os.path.abspath(sys.argv[1])
     for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_additional_parameters, \
-            test_debug, test_debug_evaluate, test_check, test_lint, test_dependencies, test_imports, test_format, test_rename, test_rename_module, test_rename_open_files, test_symbols, test_call_tree, test_run_tests, test_command_line, \
+            test_debug, test_debug_evaluate, test_check, test_lint, test_dependencies, test_imports, test_format, test_rename, test_rename_module, test_rename_open_files, test_symbols, test_call_tree, test_complete, test_run_tests, test_command_line, \
             test_shared_settings, test_same_workspace:
         test(program)
         print(test.__name__, "ok", flush=True)

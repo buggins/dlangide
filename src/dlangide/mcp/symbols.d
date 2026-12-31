@@ -328,15 +328,13 @@ final class McpSymbolTools {
         string file = fileArgument(call, sources);
         if (!file)
             return;
-        JSONValue* line = "line" in call.arguments;
-        if (!line || line.type != JSONType.integer || line.integer < 1 || line.integer > int.max) {
-            call.fail("line must be a number from 1");
+        int line;
+        if (!lineArgument(call, line))
             return;
-        }
         string name = stringArgument(call, "name");
         if (!name)
             return;
-        start(call, _host.mcpDcd.lookupSymbol(_uiThread, sources.importPaths, file, cast(int)line.integer - 1, name, withDocumentation, sources.files,
+        start(call, _host.mcpDcd.lookupSymbol(_uiThread, sources.importPaths, file, line, name, withDocumentation, sources.files,
             (SymbolLookup result) {
                 if (result.error)
                     call.fail(result.error);
@@ -345,6 +343,17 @@ final class McpSymbolTools {
                 else
                     found(result, sources);
             }));
+    }
+
+    /// `line`: 0-based. Answers the call and returns false if the argument is missing or wrong
+    package static bool lineArgument(McpCall call, out int line) {
+        JSONValue* value = "line" in call.arguments;
+        if (!value || value.type != JSONType.integer || value.integer < 1 || value.integer > int.max) {
+            call.fail("line must be a number from 1");
+            return false;
+        }
+        line = cast(int)value.integer - 1;
+        return true;
     }
 
     private void findSymbol(McpCall call) {
@@ -586,7 +595,7 @@ final class McpSymbolTools {
 
     /// the normalized name of the call's `file`; answers the call and returns null if it isn't a D file of the workspace
     /// or its libraries: the agent can't read other files through the IDE. Also gives what to search
-    private string fileArgument(McpCall call, out McpSources sources) {
+    package string fileArgument(McpCall call, out McpSources sources) {
         import std.algorithm : canFind;
         import std.file : exists, isFile;
         import std.path : absolutePath;

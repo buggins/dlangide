@@ -44,6 +44,7 @@ struct CompletionSymbol {
     char kind;
 }
 
+import dlangide.tools.d.codecompletion;
 import dlangide.tools.editortool : CompletionTypes;
 
 alias DocCommentsResultSet = Tuple!(DCDResult, "result", string[], "docComments");
@@ -446,6 +447,35 @@ class DCDInterface : Thread {
             }
         }
         auto task = new LookupTask;
+        _queue.put(task);
+        return task;
+    }
+
+    /// what can follow `code` if it is put in front of the line (0-based) of a file as saved, see `tools/d/codecompletion.d`; changes
+    /// of `files` count, too. `callback` is called in the UI thread, never after the task is cancelled
+    DCDTask completeCode(CustomEventTarget guiExecutor, string[] importPaths, string fileName, int line, string code, string[] files,
+            void delegate(CodeCompletions) callback) {
+        class CompleteTask : DCDTask {
+            private CodeCompletions _result;
+            this() {
+                super(guiExecutor, importPaths, fileName, null, 0);
+            }
+            override void createRequest() {}
+            override void performRequest() {
+                import std.file : read;
+                try {
+                    readChangedFiles(files, _importPaths);
+                    _result = dlangide.tools.d.codecompletion.completeCode(*getModuleCache(_importPaths), _importPaths, _filename,
+                        cast(string)read(_filename), line, code);
+                } catch (Exception e) {
+                    _result = CodeCompletions(e.msg); // e.g. a file that can't be read
+                }
+            }
+            override void postResults() {
+                callback(_result);
+            }
+        }
+        auto task = new CompleteTask;
         _queue.put(task);
         return task;
     }
@@ -1361,7 +1391,7 @@ bool isAfterDot(string text) {
         text = text[0 .. $ - 1];
     LexerConfig config;
     auto cache = StringCache(StringCache.defaultBucketCount);
-    auto tokens = getTokensForParser(cast(ubyte[])text.dup, config, &cache);
+    auto tokens = getTokensForParser(cast(ubyte[])(text ~ "\n"), config, &cache); // it reads behind `q"` at the end of the text
     return tokens.length && tokens[$ - 1] == tok!".";
 }
 
