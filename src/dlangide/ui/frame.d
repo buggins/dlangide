@@ -71,7 +71,8 @@ import std.array : empty;
 import std.string : split;
 import std.path;
 import dlangide.mcp.buildoptions : BuildChoice, BuildOptions, CompilerInfo, resolve;
-import dlangide.mcp.debugsession : AgentDebugSession, DebugAction, DebugCommand, DebugObserver, DebugRequest;
+import dlangide.mcp.debugsession : AgentDebugSession, BreakpointCommand, breakpointResult, DebugAction, DebugCommand,
+    DebugObserver, DebugRequest, DebugStateQuery, debugStateResult;
 import dlangide.mcp.dependencies : changeDependency, changeFailedText, dependencyJson, DependencyArguments;
 import dlangide.mcp.server : emptyJsonObject, mcpAccessName, McpAccess, McpCall, readMcpAccess;
 import dlangide.mcp.session;
@@ -5529,6 +5530,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     private void waitForAgentDebug(McpCall call, int seconds, bool first) {
         _agentDebug.wait(call, seconds, first);
+        startAgentDebugTimer();
+    }
+
+    private void startAgentDebugTimer() {
         if (!_agentDebugTimer)
             _agentDebugTimer = setTimer(50);
     }
@@ -5552,7 +5557,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         foreach (ref place; places) {
             place.file = buildNormalizedPath(absolutePath(place.file, absolutePath(projectDir)));
             if (!exists(place.file) || !isFile(place.file))
-                return "Not started: there is no file " ~ place.file;
+                return "There is no file " ~ place.file;
         }
         return null;
     }
@@ -5579,6 +5584,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             options.args = request.arguments;
         if (_logPanel.terminalDeviceName.length)
             options.externalConsole = false; // its output couldn't be read
+        if (_agentDebug) // calls that still wait for the last session, which has ended
+            _agentDebug.update(MonoTime.currTime + 1.seconds);
         auto session = new AgentDebugSession(project.dir, request.breakpoints);
         _agentDebug = session;
         Workspace workspace = currentWorkspace;
@@ -5591,8 +5598,11 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             _agentProgramFree = MonoTime.currTime + 6.seconds;
             removeAgentBreakpoints(workspace, session);
         };
-        foreach (i, place; request.breakpoints)
-            addAgentBreakpoint(session, i, place, project);
+        foreach (i, place; request.breakpoints) {
+            string note;
+            session.breakpoints[i] = addAgentBreakpoint(place, note);
+            session.setNote(i, note);
+        }
         showBreakpointsInEditors();
         waitForAgentDebug(call, request.seconds, true);
         if (startDebugger(program, options, "ERROR_CANNOT_DEBUG_PROJECT", session)) {
@@ -5603,26 +5613,25 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             session.onEnded(false, true, 0);
     }
 
-    private void addAgentBreakpoint(AgentDebugSession session, size_t index, DebugRequest.Place place, Project project) {
+    /// adds a breakpoint of the agent, or takes the one that is there. Returns null if the program doesn't stop there; `note`: what
+    /// the agent should know
+    private Breakpoint addAgentBreakpoint(DebugRequest.Place place, out string note) {
         ProjectSourceFile file = currentWorkspace.findSourceFile(null, place.file);
         Breakpoint[] present = currentWorkspace.getFileBreakpoints(place.file, file);
         foreach (bp; present) {
             if (bp.line != place.line)
                 continue;
             if (bp.isTemporary) { // given twice
-                session.breakpoints[index] = bp;
                 if (bp.condition != place.condition)
-                    session.setNote(index, "It was given twice, and the first condition counts");
-                return;
+                    note = "You have a breakpoint in this line already, and its condition stays. Remove it first to change the condition";
+                return bp;
             }
             // there can be only one in a line, and the user's stays as it is
-            if (bp.enabled)
-                session.breakpoints[index] = bp;
-            session.setNote(index, !bp.enabled ? "The user has a disabled breakpoint in this line, which stays disabled"
+            note = (!bp.enabled ? "The user has a disabled breakpoint in this line, which stays disabled"
                 : bp.condition == place.condition ? "The user has the same breakpoint"
                 : bp.condition.length ? "The user has a breakpoint in this line, with another condition: " ~ bp.condition
                 : "The user has a breakpoint in this line, without a condition");
-            return;
+            return bp.enabled ? bp : null;
         }
         auto bp = new Breakpoint();
         bp.line = place.line;
@@ -5633,13 +5642,15 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         if (!file)
             file = currentWorkspace.findSourceFile(null, name);
         currentWorkspace.setFileBreakpoints(name, file, present ~ bp);
-        session.breakpoints[index] = bp;
+        return bp;
     }
 
     private void removeAgentBreakpoints(Workspace workspace, AgentDebugSession session) {
         import std.algorithm : filter;
         import std.array : array;
         workspace.removeBreakpoints(workspace.getBreakpoints().filter!(bp => bp.isTemporary).array);
+        foreach (ed; allOpenedEditors())
+            ed.forgetTemporaryBreakpoints();
         if (currentWorkspace is workspace)
             showBreakpointsInEditors();
     }
@@ -5651,6 +5662,93 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             ed.invalidate();
         }
         updateBreakpointsPanel();
+    }
+
+    void mcpDebugBreakpoints(McpCall call, BreakpointCommand command) {
+        void list() {
+            JSONValue[] res;
+            foreach (bp; debugMarks.getBreakpoints())
+                res ~= breakpointResult(bp, bp.id in _breakpointStates, _debugHandler !is null);
+            call.succeed(JSONValue(["breakpoints": res]));
+        }
+        if (command.action == BreakpointCommand.Action.list) {
+            list();
+            return;
+        }
+        if (!_agentDebug || _agentDebug.ended) {
+            call.fail(_debugHandler ? "The user debugs a program in DlangIDE: you can't change the breakpoints of that session"
+                : "There is no debug session. Give the breakpoints to debug_start");
+            return;
+        }
+        if (!_agentDebug.paused) { // the debugger takes no commands
+            call.fail("The program is running. Use debug_control with the action pause or wait first");
+            return;
+        }
+        auto places = [command.place];
+        if (string error = debugPlaces(_agentDebug.projectDir, places)) {
+            call.fail(error);
+            return;
+        }
+        if (command.action == BreakpointCommand.Action.add) {
+            import dlangide.tools.d.dcdreferences : normalizedFileName, sameFile;
+            // the lines of its breakpoints follow the text, those of the program don't
+            foreach (ed; allOpenedEditors())
+                if (ed.content.modified && ed.filename.length && sameFile(normalizedFileName(ed.filename), normalizedFileName(places[0].file))) {
+                    call.fail("The user is editing this file: its lines are no longer those of the program. Stop the session, and start it again"
+                        ~ " with the breakpoint");
+                    return;
+                }
+            string note;
+            Breakpoint bp = addAgentBreakpoint(places[0], note);
+            if (!bp) {
+                call.fail(note);
+                return;
+            }
+            _agentDebug.waitForBreakpoint(call, bp, note);
+            startAgentDebugTimer();
+            onBreakpointsChangedByPanel();
+            return;
+        }
+        foreach (bp; currentWorkspace.getFileBreakpoints(places[0].file, currentWorkspace.findSourceFile(null, places[0].file))) {
+            if (bp.line != places[0].line)
+                continue;
+            if (!bp.isTemporary) {
+                call.fail("This breakpoint is the user's: only the user can remove it");
+                return;
+            }
+            currentWorkspace.removeBreakpoints([bp]);
+            onBreakpointsChangedByPanel();
+            list();
+            return;
+        }
+        call.fail("There is no breakpoint in line " ~ to!string(places[0].line) ~ " of " ~ places[0].file);
+    }
+
+    void mcpDebugState(McpCall call, DebugStateQuery query) {
+        if (!_debugHandler) {
+            if (_agentDebug)
+                call.succeed(JSONValue(["state": "ended", "owner": "agent"]));
+            else
+                call.fail("There is no debug session. Start one with debug_start");
+            return;
+        }
+        string owner = _agentDebug && !_agentDebug.ended ? "agent" : "user";
+        if (!_debugHandler.paused) {
+            call.succeed(JSONValue(["state": "running", "owner": owner]));
+            return;
+        }
+        _debugHandler.requestFrameInfo(query.thread, query.frame,
+            delegate(DebugThreadList threads, ulong threadId, int frame, string error) {
+                if (call.done)
+                    return;
+                if (error) {
+                    call.fail(error);
+                    return;
+                }
+                JSONValue res = debugStateResult(threads, threadId, frame);
+                res["owner"] = owner;
+                call.succeed(res);
+            });
     }
 
     void mcpDebugControl(McpCall call, DebugCommand command) {

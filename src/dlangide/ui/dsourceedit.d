@@ -82,6 +82,19 @@ struct SavedMarkLines {
                 _removed ~= icon;
     }
 
+    /// the breakpoints of an AI agent's debug session (#807), which has ended, don't come back
+    void forgetTemporary() {
+        import std.algorithm : filter;
+        import std.array : array;
+        static bool temporary(Object o) {
+            auto bp = cast(Breakpoint)o;
+            return bp && bp.isTemporary;
+        }
+        foreach (o; _lines.keys.filter!temporary.array)
+            _lines.remove(o);
+        _removed = _removed.filter!(icon => !temporary(key(icon))).array;
+    }
+
     /// puts the marks of the saved file back to their lines, also those removed with their lines; marks set since
     /// keep their line unless one of the file's of the same kind goes there; marks the user removed stay removed;
     /// sets which kinds changed
@@ -165,6 +178,11 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
 
     /// the lines of the breakpoints and bookmarks in the saved file (#708)
     protected SavedMarkLines _savedMarks;
+
+    /// see `SavedMarkLines.forgetTemporary`
+    void forgetTemporaryBreakpoints() {
+        _savedMarks.forgetTemporary();
+    }
 
     /// the user set or removed a mark: while the text is unmodified, the marks are as in the file (#708)
     protected void rememberMarksIfUnmodified() {
@@ -2111,6 +2129,14 @@ unittest {
     LineIcon[] marks = content.lineIcons.findByType(LineIconType.bookmark);
     assert(marks.length == 2 && marks[0].line == 0 && marks[1].line == 3);
     assert(content.lineIcons.findByLineAndType(3, LineIconType.bookmark)); // sorted again
+    // an agent's breakpoint, deleted with its line, doesn't come back after its session; the user's does
+    foreach (temporary; [true, false]) {
+        saved.remember(content.lineIcons);
+        bp.isTemporary = temporary;
+        saved.removedByEdit([content.lineIcons.findByType(LineIconType.breakpoint)[0]]);
+        saved.forgetTemporary();
+        assert(saved._removed.length == (temporary ? 0 : 1) && saved._lines.length == (temporary ? 2 : 3));
+    }
     // a bookmark set on the line of one deleted with its line, or of one moved: the file's, once
     saved.remember(content.lineIcons);
     listener.removed = null;

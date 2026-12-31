@@ -460,6 +460,9 @@ def test_debug(program):
             return result["structuredContent"]
 
         assert "no debug session" in call("debug_control", action="continue")
+        assert "no debug session" in call("debug_state")
+        assert "no debug session" in call("debug_breakpoints", action="add", file="source/app.d", line=9)
+        assert call("debug_breakpoints") == {"breakpoints": []}
         for wrong in {"breakpoints": [{"file": "source/app.d"}]}, {"arguments": "x"}, {"timeout": 0}, {"project": "none"}, \
                 {"breakpoints": [{"file": "source/none.d", "line": 1}]}, {"arguments": ["a\nb"]}, \
                 {"tests": True, "configuration": "app"}:
@@ -473,6 +476,26 @@ def test_debug(program):
         assert ">     3      int y = x * 2;" in stop["source"], stop
         assert 'args ["a b", "c"]' in stop["output"], stop
         assert stop["breakpoints"][0]["set"], stop
+        # the state: the frame in twice(), main() and what doesn't exist
+        state = call("debug_state")
+        assert (state["state"], state["owner"], state["frame"]) == ("paused", "agent", 0) and ">     3 " in state["source"], state
+        assert "twice" in state["stack"][0]["function"] and state["stack"][1]["line"] == 9, state
+        assert [(v["name"], v["value"]) for v in state["variables"] if v["name"] == "x"] == [("x", "3")], state
+        assert [t for t in state["threads"] if t["id"] == state["thread"] and t["line"] == 3], state
+        state = call("debug_state", frame=1)
+        args = [v for v in state["variables"] if v["name"] == "args"]
+        assert os.path.samefile(state["stack"][1]["file"], source) and args and "a b" in args[0]["value"], state
+        assert "no frame 999" in call("debug_state", frame=999)
+        assert "no thread 999" in call("debug_state", thread=999)
+        # breakpoints: one more, the same one again, and without both
+        marks = call("debug_breakpoints")["breakpoints"]
+        assert [(b["line"], b["owner"], b["set"]) for b in marks][0] == (3, "agent", True) and marks[0]["hits"] == 1, marks
+        added = call("debug_breakpoints", action="add", file="source/calc.d", line=5)["breakpoints"]
+        assert len(added) == 1 and added[0]["set"] and added[0]["line"] == 5, added
+        assert "condition stays" in call("debug_breakpoints", action="add", file=lib, line=5, condition="x == 1")["breakpoints"][0]["message"]
+        assert "no breakpoint" in call("debug_breakpoints", action="remove", file=lib, line=2)
+        assert "no file" in call("debug_breakpoints", action="add", file="none.d", line=2)
+        assert 5 not in [b["line"] for b in call("debug_breakpoints", action="remove", file=lib, line=5)["breakpoints"]]
         assert "still runs" in call("debug_start")
         assert "debug_control" in call("build")
         stop = call("debug_control", action="step_over")
@@ -498,6 +521,9 @@ def test_debug(program):
         running = call("debug_start", arguments=["long"], timeout=2)
         assert running["state"] == "running" and "result 12" in running["output"], running
         assert "is running" in call("debug_control", action="step_over")
+        assert "is running" in call("debug_breakpoints", action="add", file=lib, line=3)
+        assert call("debug_state") == {"state": "running", "owner": "agent"}
+        assert call("debug_breakpoints") == {"breakpoints": []}
         paused = call("debug_control", action="pause")
         assert (paused["state"], paused["reason"]) == ("paused", "pause"), paused
         assert call("debug_control", action="wait")["state"] == "paused"
@@ -519,6 +545,8 @@ def test_debug(program):
         # another configuration than the selected one
         end = call("debug_start", configuration="other", arguments=["x"])
         assert (end["state"], end["exitCode"]) == ("ended", 9) and 'args ["x"]' in end["output"], end
+
+        assert call("debug_state")["state"] == "ended"
 
         # a build that fails
         with open(source, "a") as f:
@@ -1643,7 +1671,7 @@ def test_allowed(program):
                 assert not changing and "doesn't allow build" in text, (changing, text)
             else:
                 edit = {"set_dependency", "add_import", "sort_imports", "format", "rename_symbol", "rename_module"} if allow == "edit" and option is None else set()
-                assert changing == {"build", "check", "lint", "run_tests", "set_build_options", "debug_start", "debug_control"} | edit and "No workspace" in text, (changing, text)
+                assert changing == {"build", "check", "lint", "run_tests", "set_build_options", "debug_start", "debug_control", "debug_breakpoints"} | edit and "No workspace" in text, (changing, text)
                 result = server.request("tools/call", {"name": "set_dependency", "arguments": {"name": "a", "reset": True}})["result"]
                 assert result["isError"] and ("No workspace" if edit else "that change no files") in result["content"][0]["text"], result
             server.close()

@@ -50,6 +50,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     private bool _programExited;
     /// `_debugInfo` and `_currentThreadId` are those of the last stop
     private bool _contextKnown;
+    /// the thread of the last stop; the user can look at another one
+    private ulong _stoppedThreadId;
 
     this(IDEFrame ide, Debugger debugger, DebugObserver observer = null) {
         _observer = observer;
@@ -77,6 +79,7 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         if (_finished)
             return;
         _finished = true;
+        dropFrameInfoRequests();
         if (_observer)
             _observer.onEnded(false, false, 0);
         updateLocation(null);
@@ -89,12 +92,44 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         switchToDevelopPerspective();
     }
 
+    /// gets the answer of `requestFrameInfo`; `error` is null if there is none
+    alias FrameInfoHandler = void delegate(DebugThreadList threads, ulong threadId, int frame, string error);
+    private FrameInfoHandler[ulong] _frameInfoHandlers;
+    private ulong _frameInfoToken;
+
+    @property bool paused() const { return !_finished && _state == DebuggingState.paused; }
+
+    /// reads threads, stack and variables for an AI agent (#807), while the program is paused; the panels don't change.
+    /// `threadId` 0: the thread that has stopped
+    void requestFrameInfo(ulong threadId, int frame, FrameInfoHandler handler) {
+        _frameInfoHandlers[++_frameInfoToken] = handler;
+        _debugger.requestFrameInfo(threadId, frame, _frameInfoToken);
+    }
+
+    void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {
+        if (FrameInfoHandler* p = token in _frameInfoHandlers) {
+            FrameInfoHandler handler = *p;
+            _frameInfoHandlers.remove(token);
+            handler(threads, threadId, frame, error);
+        }
+    }
+
+    /// what was asked for is no longer true, or no answer comes
+    private void dropFrameInfoRequests() {
+        auto handlers = _frameInfoHandlers;
+        _frameInfoHandlers = null;
+        foreach (handler; handlers)
+            handler(null, 0, 0, "The program has gone on meanwhile");
+    }
+
     /// send debug context (threads, stack frames, local vars...)
     void onDebugContextInfo(DebugThreadList info, ulong threadId, int frameId) {
         Log.d("Debugger context received threadId=", threadId, " frameId=", frameId);
         if (_finished)
             return;
         _debugInfo = info;
+        if (!_contextKnown) // the first one after a stop
+            _stoppedThreadId = threadId;
         _contextKnown = true;
         _currentThreadId = threadId;
         _currentFrame = frameId;
@@ -391,6 +426,7 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         if (_finished)
             return; // e.g. a stop reported before the exit: no execution line in the editors after the session
         _state = state;
+        dropFrameInfoRequests();
         if (state == DebuggingState.stopped)
             _programExited = reason == StateChangeReason.exited;
         if (state == DebuggingState.paused)
@@ -472,9 +508,12 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
 
     /// what an AI agent wants (#807). As the actions of the user, but steps are always by line, also while the Disassembly tab is in front
     void control(DebugAction action, string file, int line) {
-        if (!_contextKnown) { // the thread is that of the stop before: without one, the debugger takes the thread that has stopped
-            _currentThreadId = 0;
-            _debugInfo = null;
+        // the agent was told about the thread that has stopped. If its context hasn't come yet, `_debugInfo` is that of the stop
+        // before; without a thread, the debugger takes the one that has stopped
+        void selectStoppedThread() {
+            _currentThreadId = _contextKnown ? _stoppedThreadId : 0;
+            if (!_contextKnown)
+                _debugInfo = null;
         }
         final switch (action) {
             case DebugAction.continue_:
@@ -483,12 +522,15 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
                 _debugger.execContinue();
                 break;
             case DebugAction.stepOver:
+                selectStoppedThread();
                 stepLine(false);
                 break;
             case DebugAction.stepInto:
+                selectStoppedThread();
                 stepLine(true);
                 break;
             case DebugAction.stepOut:
+                selectStoppedThread();
                 _instructionStep = false;
                 _debugger.execStepOut(currentThreadId);
                 break;
