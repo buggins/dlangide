@@ -114,12 +114,34 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         }
     }
 
+    /// gets the answer of `requestExpression`; `error` is null if there is none
+    alias ExpressionHandler = void delegate(DebugVariable value, string error);
+    private ExpressionHandler[ulong] _expressionHandlers;
+
+    /// reads the value of an expression for an AI agent (#807), as `requestFrameInfo`; see `Debugger.requestExpression`
+    void requestExpression(ulong threadId, int frame, string expression, int depth, int maxChildren, ExpressionHandler handler) {
+        _expressionHandlers[++_frameInfoToken] = handler;
+        _debugger.requestExpression(threadId, frame, expression, depth, maxChildren, _frameInfoToken);
+    }
+
+    void onExpression(ulong token, DebugVariable value, string error) {
+        if (ExpressionHandler* p = token in _expressionHandlers) {
+            ExpressionHandler handler = *p;
+            _expressionHandlers.remove(token);
+            handler(value, error);
+        }
+    }
+
     /// what was asked for is no longer true, or no answer comes
     private void dropFrameInfoRequests() {
         auto handlers = _frameInfoHandlers;
         _frameInfoHandlers = null;
         foreach (handler; handlers)
             handler(null, 0, 0, "The program has gone on meanwhile");
+        auto expressions = _expressionHandlers;
+        _expressionHandlers = null;
+        foreach (handler; expressions)
+            handler(null, "The program has gone on meanwhile");
     }
 
     /// send debug context (threads, stack frames, local vars...)

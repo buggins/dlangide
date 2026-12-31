@@ -313,6 +313,7 @@ Other programs have a configuration file, often in this form:
 | `debug_control` | continues, steps, runs to a line, pauses or stops the program started with `debug_start`, and answers when it stops again |
 | `debug_breakpoints` | lists the breakpoints with their hits, and adds or removes the agent's own while its program is paused |
 | `debug_state` | the threads, the stack, and the variables of a frame while the program is paused, also in a debug session of yours |
+| `debug_evaluate` | the value of a variable or an expression in a frame while the program is paused, with its fields or elements; it can't assign or call functions |
 | `get_errors` | the messages of the last build, without building |
 | `find_definition`, `find_references`, `get_documentation` | for a symbol given by file, line and name |
 | `find_symbol` | types, functions, variables and enum members by name, also in libraries |

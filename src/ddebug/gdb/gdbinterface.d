@@ -1007,6 +1007,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         if (msgId == AsyncClass.stopped && skipLatePause(reason, params))
             return;
         if (msgId == AsyncClass.running) {
+            _runs++;
             if (string* group = params.getString("thread-id") in _threadGroups) // "all" isn't there
                 _runningGroup = *group;
             _callback.onDebugState(DebuggingState.running, StateChangeReason.unknown, null, null);
@@ -1917,6 +1918,453 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         }));
     }
 
+    /// how often the program was started or continued
+    private uint _runs;
+
+    void requestExpression(ulong threadId, int frame, string expression, int depth, int maxChildren, ulong token) {
+        new ExpressionReader(threadId ? threadId : cast(ulong)_stoppedThreadId, frame, maxChildren, token).start(expression, depth);
+    }
+
+    /// GDB's setting `may-call-functions` before `ExpressionReader` changes it for its requests; empty if there is nothing to change:
+    /// calls are off, or the debugger hasn't the setting; null if not known yet
+    private string _functionCalls;
+
+    /**
+        Reads a value and its children for `requestExpression`, one request after the other. It has its own variable objects,
+        deletes them at the end, and doesn't touch those of the variables shown. When the program goes on, it stops reading.
+        GDB may not call functions meanwhile: `a + b` would call an operator of C++ code.
+
+        `DebugVariable.id` is the expression that the names of a value's fields are added to: for a part of a base class that of the
+        object, as the part has no expression.
+    */
+    private class ExpressionReader {
+        /// more values aren't read for one expression
+        private enum MAX_VALUES = 1000;
+        /// the most characters read of a text that is the value of the expression itself; GDB's own limit is 200
+        private enum MAX_TEXT = 8000;
+
+        private alias Answer = void delegate(MIValue res, string error);
+
+        private ulong _threadId, _token;
+        private int _frame;
+        private size_t _maxChildren;
+        private size_t _left = MAX_VALUES;
+        private string[] _created;
+        private uint _run;
+        /// the value of the expression itself
+        private DebugVariable _root;
+        /// for the parts of base classes: the fields of the derived classes. `c.name` is one of those, not a field of the part
+        private string[][DebugVariable] _hiding;
+
+        this(ulong threadId, int frame, int maxChildren, ulong token) {
+            _threadId = threadId;
+            _frame = frame;
+            _maxChildren = maxChildren;
+            _token = token;
+            _run = _runs;
+        }
+
+        void start(string expression, int depth) {
+            // LLDB calls the operators of C++ classes, and has no setting against it
+            if (isLldbDebugger && !isFieldPath(expression)) {
+                finish(null, "With this debugger only a variable or its fields can be evaluated, e.g. shape.origin.x");
+                return;
+            }
+            if (!_threadId) {
+                // the stop was reported without a thread
+                query("-thread-info", delegate(MIValue res, string error) {
+                    DebugThreadList threads = error ? null : parseThreadList(res);
+                    _threadId = threads ? threads.currentThreadId : 0;
+                    if (_threadId)
+                        start(expression, depth);
+                    else
+                        finish(null, error ? error : "The debugger knows no current thread");
+                });
+                return;
+            }
+            if (_functionCalls is null) {
+                if (isMagoDebugger || isLldbDebugger) {
+                    _functionCalls = "";
+                } else {
+                    query("-gdb-show may-call-functions", delegate(MIValue res, string error) {
+                        string value = res ? res.getString("value") : null;
+                        _functionCalls = value == "off" || !value.length ? "" : value;
+                        start(expression, depth);
+                    });
+                    return;
+                }
+            }
+            submitFrameSelection(_threadId, _frame);
+            create(expression, false, delegate(MIVarObj obj, string error) {
+                if (!obj.name.length) {
+                    explain(expression, error);
+                    return;
+                }
+                _root = new DebugVariable();
+                _root.name = expression;
+                _root.expr = expression;
+                _root.id = fieldBase(expression);
+                _root.type = obj.type;
+                _root.value = obj.value;
+                _root.numChildren = childCount(obj);
+                read(_root, obj.name, depth, delegate() { finish(_root, null); });
+            });
+        }
+
+        private void query(string command, Answer done) {
+            submitRequest(checked(command, done));
+        }
+
+        /// a request whose answer isn't used if the program has gone on
+        private GDBRequest checked(string command, Answer done) {
+            return new QueryRequest(command, delegate(MIValue res, string error) {
+                if (_run == _runs)
+                    done(res, error);
+                else
+                    release();
+            });
+        }
+
+        /// a request that evaluates an expression: without function calls; with `inC` in GDB's C mode
+        private void evaluate(GDBRequest request, bool inC) {
+            if (inC && !_gdbLanguage) {
+                submitRequest(new QueryRequest("-gdb-show language", delegate(MIValue res, string error) {
+                    // "auto; currently d" or "d"
+                    string value = res ? res.getString("value") : null;
+                    _gdbLanguage = value.startsWith("auto") || value.empty ? "auto" : value;
+                    evaluate(request, inC);
+                }));
+                return;
+            }
+            if (_functionCalls.length)
+                submitRequest("-gdb-set may-call-functions off");
+            if (inC)
+                submitInCLanguage(request);
+            else
+                submitRequest(request);
+            if (_functionCalls.length)
+                submitRequest("-gdb-set may-call-functions " ~ _functionCalls);
+        }
+
+        private void create(string expression, bool inC, void delegate(MIVarObj obj, string error) done) {
+            string command = "-var-create" ~ threadFrameParams(_threadId, _frame) ~ " - * " ~ quoteMIExpr(expression);
+            evaluate(new QueryRequest(command, delegate(MIValue res, string error) {
+                MIVarObj obj = error ? MIVarObj.init : parseVarObj(res);
+                if (obj.name.length)
+                    _created ~= obj.name;
+                if (_run == _runs)
+                    done(obj, error);
+                else
+                    release();
+            }), inC);
+        }
+
+        private void requestValue(string expression, bool inC, Answer done) {
+            evaluate(checked("-data-evaluate-expression" ~ threadFrameParams(_threadId, _frame) ~ " " ~ quoteMIExpr(expression), done), inC);
+        }
+
+        private void release() {
+            foreach (name; _created)
+                submitRequest("-var-delete " ~ name);
+            _created = null;
+        }
+
+        private void finish(DebugVariable value, string error) {
+            release();
+            _callback.onExpression(_token, value, error);
+        }
+
+        /// GDB's `-var-create` doesn't always say what is wrong
+        private void explain(string expression, string error) {
+            if (error.length && !error.startsWith("-var-create")) {
+                finish(null, error);
+                return;
+            }
+            requestValue(expression, false, delegate(MIValue res, string reason) {
+                finish(null, reason.length ? reason : error.length ? error : "The debugger can't evaluate this");
+            });
+        }
+
+        /// the value can't be read: the answer for the expression itself, a note for one of its children
+        private void unreadable(DebugVariable v, string error, void delegate() done) {
+            if (v is _root) {
+                finish(null, error);
+                return;
+            }
+            v.value = "<" ~ error ~ ">";
+            v.numChildren = 0;
+            done();
+        }
+
+        /// -1: not known, e.g. of a dynamic array in GDB, which has the children `length` and `ptr`
+        private int childCount(MIVarObj obj) {
+            if (!isMagoDebugger)
+                return isDDynamicArrayType(unqualifiedType(obj.type)) ? -1 : shownChildCount(unqualifiedType(obj.type), obj.numChild);
+            // Windows x64: a string parameter
+            immutable string type = unqualifiedType(obj.type);
+            if (type.endsWith("*") && isDStringType(unqualifiedType(type[0 .. $ - 1])))
+                return 0;
+            // mago-mi counts only up to 1000 elements and one for the rest
+            return obj.numChild > 1000 ? magoArrayLength(obj.type) : shownChildCount(obj.type, obj.numChild);
+        }
+
+        /// completes `v`: its full value, or its children if `depth` allows it
+        private void read(DebugVariable v, string varObj, int depth, void delegate() done) {
+            if (isNullValue(v.value))
+                v.numChildren = 0;
+            if (isAccessGroup(v)) {
+                readChildren(v, varObj, depth + 1, false, done);
+                return;
+            }
+            immutable string type = unqualifiedType(v.type);
+            if (!isMagoDebugger && !v.value.length) {
+                // the type is known, but the value can't be read, e.g. `*p` with a null pointer
+                if (v.expr.length)
+                    readValue(v, varObj, done);
+                else
+                    unreadable(v, "can't be read", done);
+                return;
+            }
+            if (depth > 0 && v.numChildren && _left) {
+                if (!isMagoDebugger && isDDynamicArrayType(type))
+                    readArray(v, varObj, depth, done);
+                else
+                    readChildren(v, varObj, depth, false, done);
+                return;
+            }
+            // mago-mi's values are complete
+            if (isMagoDebugger || (v.numChildren >= 0 && !isShortValue(v.value, type, v.numChildren))) {
+                done();
+                return;
+            }
+            if (!v.expr.length) {
+                if (isDStringType(type))
+                    readTextInC(v, varObj, null, done);
+                else
+                    done();
+                return;
+            }
+            if (v is _root && isDStringType(type))
+                readText(v, varObj, done);
+            else
+                readValue(v, varObj, done);
+        }
+
+        private void readValue(DebugVariable v, string varObj, void delegate() done) {
+            requestValue(v.expr, false, delegate(MIValue res, string error) {
+                string value = res ? res.getString("value") : null;
+                // only the address of a `ref` parameter
+                immutable bool isAddress = value.startsWith("@0x");
+                if (value.length && !isAddress) {
+                    v.value = value;
+                    done();
+                } else if (isDStringType(unqualifiedType(v.type))) {
+                    readTextInC(v, varObj, error, done);
+                } else if (v.value.length && (isAddress || error.startsWith("A syntax error"))) {
+                    done(); // it can be read, but only field by field
+                } else {
+                    unreadable(v, error.length ? error : "can't be read", done);
+                }
+            });
+        }
+
+        /// A text by its address and length: the text has no expression, or GDB's D parser rejects it, as some field names after
+        /// parentheses, e.g. `(a ? b : c).name`
+        private void readTextInC(DebugVariable v, string varObj, string error, void delegate() done) {
+            if (!error.length)
+                error = "can't be read";
+            query("-var-list-children --all-values " ~ varObj, delegate(MIValue res, string e) {
+                ulong length;
+                if (!arrayLength(res, length)) {
+                    unreadable(v, error, done);
+                    return;
+                }
+                if (!length) {
+                    v.value = `""`;
+                    done();
+                    return;
+                }
+                import std.ascii : isHexDigit;
+                void readFrom(string pointer) {
+                    requestValue("*" ~ pointer ~ "@" ~ to!string(length < MAX_TEXT ? length : MAX_TEXT), true,
+                        delegate(MIValue res, string e) {
+                            string value = res ? res.getString("value") : null;
+                            if (!value.length) {
+                                unreadable(v, error, done);
+                                return;
+                            }
+                            v.value = value;
+                            done();
+                        });
+                }
+                string address;
+                foreach (c; parseVarChildren(res))
+                    if (c.exp == "ptr" && c.value.startsWith("0x")) {
+                        size_t end = 2;
+                        while (end < c.value.length && isHexDigit(c.value[end]))
+                            end++;
+                        address = c.value[0 .. end];
+                    }
+                // (wstring and dstring: GDB's C mode has no name for their characters)
+                immutable string type = unqualifiedType(v.type);
+                if (address.length && !type.canFind("wchar") && !type.canFind("dchar") && type != "wstring" && type != "dstring") {
+                    readFrom("(char *)" ~ address);
+                    return;
+                }
+                query("-var-info-path-expression " ~ varObj, delegate(MIValue res, string e) {
+                    string path = res ? res.getString("path_expr") : null;
+                    if (path.length)
+                        readFrom("(" ~ path ~ ").ptr");
+                    else
+                        unreadable(v, error, done);
+                });
+            });
+        }
+
+        /// the text that was asked for: GDB shows only 200 characters by default
+        private void readText(DebugVariable v, string varObj, void delegate() done) {
+            query("-gdb-show print elements", delegate(MIValue res, string error) {
+                string limit = res ? res.getString("value") : null;
+                if (!limit.length) {
+                    readValue(v, varObj, done);
+                    return;
+                }
+                submitRequest("-gdb-set print elements " ~ to!string(MAX_TEXT));
+                readValue(v, varObj, done);
+                submitRequest("-gdb-set print elements " ~ limit);
+            });
+        }
+
+        /// the child `length` of a dynamic array in GDB; false if it can't be read
+        private static bool arrayLength(MIValue res, out ulong length) {
+            foreach (c; parseVarChildren(res))
+                if (c.exp == "length" && c.value.length && c.value[0] >= '0' && c.value[0] <= '9') {
+                    length = parseULong(c.value);
+                    return true;
+                }
+            return false;
+        }
+
+        /// the elements of a dynamic array in GDB, as `ArrayLengthRequest` does it
+        private void readArray(DebugVariable v, string varObj, int depth, void delegate() done) {
+            query("-var-list-children --all-values " ~ varObj, delegate(MIValue res, string error) {
+                ulong length;
+                if (!arrayLength(res, length)) {
+                    if (v.expr.length)
+                        readValue(v, varObj, done);
+                    else
+                        unreadable(v, "can't be read", done);
+                    return;
+                }
+                v.numChildren = length < int.max ? cast(int)length : int.max;
+                if (!length) {
+                    v.value = "[]";
+                    done();
+                    return;
+                }
+                immutable size_t most = _left < _maxChildren ? _left : _maxChildren;
+                immutable size_t count = length < most ? cast(size_t)length : most;
+                query("-var-info-path-expression " ~ varObj, delegate(MIValue res, string error) {
+                    string path = res ? res.getString("path_expr") : null;
+                    if (!path.length) {
+                        readElements(v, varObj, count, depth, done);
+                        return;
+                    }
+                    create("*(" ~ path ~ ").ptr@" ~ to!string(count), true, delegate(MIVarObj obj, string error) {
+                        if (obj.name.length)
+                            readChildren(v, obj.name, depth, true, done);
+                        else
+                            readElements(v, varObj, count, depth, done);
+                    });
+                });
+            });
+        }
+
+        /// the elements one by one: the array's path isn't a C expression, e.g. of an inherited field or `mod.array`
+        private void readElements(DebugVariable v, string varObj, size_t count, int depth, void delegate() done) {
+            if (!v.expr.length) {
+                done();
+                return;
+            }
+            MIVarObj[] objects;
+            void next() {
+                if (objects.length >= count) {
+                    addChildren(v, objects, true, depth, done);
+                    return;
+                }
+                string index = to!string(objects.length);
+                create(operandExpr(v.expr) ~ ".ptr[" ~ index ~ "]", false, delegate(MIVarObj obj, string error) {
+                    if (!obj.name.length) {
+                        readValue(v, varObj, done); // at least the text of the array
+                        return;
+                    }
+                    obj.exp = index;
+                    objects ~= obj;
+                    next();
+                });
+            }
+            next();
+        }
+
+        private void readChildren(DebugVariable v, string varObj, int depth, bool elements, void delegate() done) {
+            immutable size_t count = _left < _maxChildren ? _left : _maxChildren;
+            query("-var-list-children --all-values " ~ varObj ~ " 0 " ~ to!string(count), delegate(MIValue res, string error) {
+                MIVarObj[] objects = parseVarChildren(res);
+                bool more = res && res.getInt("has_more");
+                if (objects.length > count) { // a debugger that doesn't know the range
+                    objects = objects[0 .. count];
+                    more = true;
+                }
+                if (v.numChildren >= 0 && v.numChildren < objects.length + (more ? 1 : 0))
+                    v.numChildren = -1;
+                addChildren(v, objects, elements, depth, done);
+            });
+        }
+
+        private void addChildren(DebugVariable v, MIVarObj[] objects, bool elements, int depth, void delegate() done) {
+            _left -= objects.length < _left ? objects.length : _left;
+            string[] hiding = _hiding.get(v, null);
+            foreach (c; objects) {
+                immutable bool isElement = elements || isIndex(c.exp);
+                DebugVariable child = childVariable(c, null, isElement ? v.expr : v.id, elements);
+                child.numChildren = childCount(c);
+                child.id = child.expr.length ? fieldBase(child.expr) : isElement ? null : v.id;
+                if (isAccessGroup(child))
+                    child.expr = null;
+                else if (hiding.canFind(c.exp))
+                    child.expr = child.id = null;
+                v.children ~= child;
+            }
+            foreach (child; v.children)
+                if (!child.expr.length && child.id.length) {
+                    string[] names = hiding.dup;
+                    foreach (c; objects)
+                        names ~= c.exp;
+                    _hiding[child] = names;
+                }
+            size_t index = 0;
+            void next() {
+                if (index >= objects.length) {
+                    done();
+                    return;
+                }
+                immutable size_t i = index++;
+                read(v.children[i], objects[i].name, depth - 1, &next);
+            }
+            next();
+        }
+
+        /// GDB lists the fields of a C++ class below `public`, `protected` and `private`
+        private bool isAccessGroup(DebugVariable v) {
+            return !isMagoDebugger && !v.type.length && !v.value.length && (v.name == "public" || v.name == "protected" || v.name == "private");
+        }
+
+        /// `p` for `*p`: GDB rejects some field names after parentheses (`(*p).name`), and `p.name` is the same field
+        private static string fieldBase(string expr) {
+            return expr.length > 1 && expr[0] == '*' && operandExpr(expr[1 .. $]) == expr[1 .. $] ? expr[1 .. $] : expr;
+        }
+    }
+
     /// gives the result, or the error (else null), to a delegate
     private class QueryRequest : GDBRequest {
         private void delegate(MIValue result, string error) _done;
@@ -2129,6 +2577,29 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         return value == "{...}" || isDStringType(type) || (numChild > 0 && value.startsWith("["));
     }
 
+    /// a child of `-var-list-children`; `elements`: the parent is an artificial array of a dynamic array's elements
+    private static DebugVariable childVariable(MIVarObj c, string parentId, string parentExpr, bool elements) {
+        auto v = new DebugVariable();
+        if (elements || isIndex(c.exp)) {
+            v.name = "[" ~ c.exp ~ "]";
+            v.id = parentId ~ v.name;
+            // GDB's D expressions index dynamic arrays of structs only through their pointer
+            if (parentExpr)
+                v.expr = operandExpr(parentExpr) ~ (elements ? ".ptr[" : "[") ~ c.exp ~ "]";
+        } else {
+            v.name = c.exp;
+            v.id = parentId ~ "." ~ c.exp;
+            if (parentExpr && c.exp.startsWith("*"))
+                v.expr = "*" ~ operandExpr(parentExpr);
+            else if (parentExpr && isIdentifier(c.exp))
+                v.expr = operandExpr(parentExpr) ~ "." ~ c.exp;
+        }
+        v.type = c.type;
+        v.value = c.value;
+        v.numChildren = shownChildCount(c.type, c.numChild);
+        return v;
+    }
+
     /// `-var-list-children` of a variable: the children get variable objects and are sent at once; full values of
     /// compound children are read for the rows in view (`DebugVariable.valueIncomplete`, #641; mago-mi's values
     /// are complete)
@@ -2152,30 +2623,11 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 return;
             DebugVariable[] children;
             foreach (c; parseVarChildren(params)) {
-                auto v = new DebugVariable();
-                string expr;
-                if (_elements || isIndex(c.exp)) {
-                    v.name = "[" ~ c.exp ~ "]";
-                    v.id = _id ~ v.name;
-                    // GDB's D expressions index dynamic arrays of structs only through their pointer
-                    if (_expr)
-                        expr = operandExpr(_expr) ~ (_elements ? ".ptr[" : "[") ~ c.exp ~ "]";
-                } else {
-                    v.name = c.exp;
-                    v.id = _id ~ "." ~ c.exp;
-                    if (_expr && c.exp.startsWith("*"))
-                        expr = "*" ~ operandExpr(_expr);
-                    else if (_expr && isIdentifier(c.exp))
-                        expr = operandExpr(_expr) ~ "." ~ c.exp;
-                }
-                v.type = c.type;
-                v.value = c.value;
-                v.numChildren = shownChildCount(c.type, c.numChild);
-                v.expr = expr;
+                DebugVariable v = childVariable(c, _id, _expr, _elements);
                 v.editable = isAssignableVarObj(c.type, c.numChild); // (#651)
-                _varObjects[v.id] = VarObjInfo(c.name, expr, c.type);
+                _varObjects[v.id] = VarObjInfo(c.name, v.expr, c.type);
                 // mago-mi's values are complete (#639)
-                v.valueIncomplete = expr && !isMagoDebugger && isShortValue(c.value, c.type, c.numChild);
+                v.valueIncomplete = v.expr && !isMagoDebugger && isShortValue(c.value, c.type, c.numChild);
                 children ~= v;
             }
             if (forceMore || (params && params.getInt("has_more"))) {
@@ -2684,6 +3136,58 @@ ulong parseULong(string value) {
     return res;
 }
 
+/// true for names with dots between them, e.g. `a.b`
+bool isFieldPath(string expr) {
+    import std.algorithm : all, splitter;
+    return expr.length && expr.splitter('.').all!(name => isIdentifier(name));
+}
+
+/// a type without `const(...)` etc. around it and without the `&` of a `ref` parameter: `const(string) &` is `string`
+string unqualifiedType(string type) {
+    import std.string : strip;
+    type = type.strip;
+    if (type.endsWith("&"))
+        return unqualifiedType(type[0 .. $ - 1]);
+    foreach (qualifier; ["const ", "immutable ", "inout ", "shared "]) // in gdc's programs: `const string`
+        if (type.startsWith(qualifier))
+            return unqualifiedType(type[qualifier.length .. $]);
+    foreach (qualifier; ["const(", "immutable(", "inout(", "shared("]) {
+        if (!type.startsWith(qualifier))
+            continue;
+        int open;
+        foreach (i, char ch; type) {
+            if (ch == '(')
+                open++;
+            else if (ch == ')' && --open == 0) // not `const(char)[]`
+                return i + 1 == type.length ? unqualifiedType(type[qualifier.length .. $ - 1]) : type;
+        }
+    }
+    return type;
+}
+
+/// the length in mago-mi's type of a dynamic array, `int[] {length=2000}`; -1 if there is none
+int magoArrayLength(string type) {
+    import std.string : lastIndexOf;
+    enum string LENGTH = "{length=";
+    immutable ptrdiff_t i = type.lastIndexOf(LENGTH);
+    if (i < 0)
+        return -1;
+    immutable ulong length = parseULong(type[i + LENGTH.length .. $]);
+    return length < int.max ? cast(int)length : int.max;
+}
+
+/// true for the value of a null pointer or class reference: it has no children to read
+bool isNullValue(string value) {
+    if (value == "null")
+        return true;
+    if (value.length < 3 || !value.startsWith("0x"))
+        return false;
+    foreach (char ch; value[2 .. $])
+        if (ch != '0')
+            return false;
+    return true;
+}
+
 /// names that occur more than once in `vars`
 bool[string] duplicateNames(DebugVariable[] vars) {
     bool[string] seen, res;
@@ -2701,6 +3205,14 @@ unittest {
     assert(quoteMIExpr("*(arr).ptr@3") == `"*(arr).ptr@3"`);
     assert(quoteMIExpr(`a "b" \ c`) == `"a \"b\" \\ c"`);
     assert(quoteMIExpr("") == `""`);
+    assert(isFieldPath("a") && isFieldPath("a.b.c1") && !isFieldPath("") && !isFieldPath("a.") && !isFieldPath("a + b") && !isFieldPath("*a")
+        && !isFieldPath("a[1]") && !isFieldPath("a->b"));
+    assert(unqualifiedType("const(string) &") == "string" && unqualifiedType("int [] &") == "int []" && unqualifiedType("const(int[])") == "int[]");
+    assert(unqualifiedType("const string") == "string" && unqualifiedType("const const(int)[]") == "const(int)[]");
+    assert(unqualifiedType("const(char)[]") == "const(char)[]" && unqualifiedType("shared(const(P))") == "P" && unqualifiedType("P") == "P");
+    assert(magoArrayLength("int[] {length=2000}") == 2000 && magoArrayLength("int[]*") == -1);
+    assert(isNullValue("0x0") && isNullValue("0x00000000") && isNullValue("null") && !isNullValue("0x") && !isNullValue("0x10")
+        && !isNullValue("0") && !isNullValue("") && !isNullValue(`0x0 "a"`));
     assert(isIndex("0") && isIndex("12") && !isIndex("") && !isIndex("x1") && !isIndex("-1"));
     assert(isIdentifier("topLeft") && isIdentifier("_x1") && !isIdentifier("object.Object") && !isIdentifier("*ip"));
     assert(!isIdentifier("") && !isIdentifier("1x"));
@@ -2752,6 +3264,7 @@ unittest {
         }
         void onAddress(ulong token, string expression, ulong address, string error) {}
         void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {}
+        void onExpression(ulong token, DebugVariable value, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
         void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
     }
@@ -2856,6 +3369,11 @@ unittest {
         void onBreakpointStates(BreakpointState[] states) {}
         void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
+        DebugVariable value;
+        void onExpression(ulong token, DebugVariable v, string error) {
+            value = v;
+            results ~= "value " ~ to!string(token) ~ " " ~ error;
+        }
         void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {
             infos ~= threads;
             results ~= "frame " ~ to!string(token) ~ " " ~ to!string(threadId) ~ " " ~ to!string(frame) ~ " " ~ error;
@@ -2929,7 +3447,147 @@ unittest {
     reply("-thread-info", `msg="broken"`, false);
     assert(recorder.results[1 .. $] == ["frame 6 1 2 There is no frame 2: the thread has 2", "frame 7 3 0 There is no thread 3",
         "frame 8 1 0 broken"]);
+
+    // an expression with its children (#807): GDB
+    recorder.results = null;
+    void skip(string[] expected...) { // commands whose answers aren't used
+        foreach (cmd; expected)
+            reply(cmd, ``);
+    }
+    enum CREATE = "-var-create --thread 2 --frame 1 - * ";
+    enum VALUE = "-data-evaluate-expression --thread 2 --frame 1 ";
+    void evaluated(string expected, string result, bool ok = true) { // no function calls meanwhile
+        skip("-gdb-set may-call-functions off");
+        reply(expected, result, ok);
+        skip("-gdb-set may-call-functions on");
+    }
+    void inC(string expected, string result, bool ok = true) {
+        skip("-gdb-set may-call-functions off", "-gdb-set language c");
+        reply(expected, result, ok);
+        skip("-gdb-set language auto", "-gdb-set may-call-functions on");
+    }
+    gdb.requestExpression(0, 1, "c", 2, 3, 11);
+    reply("-gdb-show may-call-functions", `value="on"`);
+    evaluated(CREATE ~ "c", `name="var1",numchild="4",value="0x7f20",type="d.C *",has_more="0"`);
+    reply("-var-list-children --all-values var1 0 3", `numchild="3",children=[`
+        ~ `child={name="var1.b",exp="d.B",numchild="1",value="{...}",type="d.B"},`
+        ~ `child={name="var1.next",exp="next",numchild="4",value="0x0",type="d.C *"},`
+        ~ `child={name="var1.list",exp="list",numchild="2",value="{...}",type="int []"}],has_more="1"`);
+    // a field of the base class is read as one of the object; the null reference has no children
+    reply("-var-list-children --all-values var1.b 0 3", `numchild="1",children=[child={name="var1.b.p",exp="p",numchild="2",value="{...}",type="d.P"}],has_more="0"`);
+    evaluated(VALUE ~ "c.p", `value="{x = 1}"`);
+    enum LENGTH5 = `children=[child={name="l",exp="length",numchild="0",value="5",type="ulong"},child={name="p",exp="ptr",numchild="1",value="0x1",type="int *"}]`;
+    reply("-var-list-children --all-values var1.list", LENGTH5);
+    reply("-var-info-path-expression var1.list", `path_expr="(c)->list"`);
+    reply("-gdb-show language", `value="auto; currently d"`);
+    inC(CREATE ~ `"*((c)->list).ptr@3"`, `name="var2",numchild="3",value="[3]",type="int [3]"`);
+    reply("-var-list-children --all-values var2 0 3", `numchild="1",children=[child={name="var2.0",exp="0",numchild="0",value="8",type="int"},`
+        ~ `child={name="var2.1",exp="1",numchild="0",value="9",type="int"},child={name="var2.2",exp="2",numchild="0",value="10",type="int"}],has_more="0"`);
+    skip("-var-delete var1", "-var-delete var2");
+    assert(recorder.results == ["value 11 "] && !gdb._requests._pendingRequests.length);
+    DebugVariable v = recorder.value;
+    assert(v.name == "c" && v.numChildren == 4 && v.children.length == 3 && v.children[0].children[0].value == "{x = 1}");
+    assert(v.children[1].numChildren == 0 && v.children[2].numChildren == 5 && v.children[2].children.length == 3);
+    assert(v.children[2].children[2].name == "[2]" && v.children[2].children[2].value == "10");
+    assert(!gdb._varObjects.length && !gdb._rootVarObjects.length);
+    // no children wanted: the whole value; a text: more of it than GDB shows
+    gdb.requestExpression(0, 1, "p", 0, 3, 12);
+    evaluated(CREATE ~ "p", `name="var3",numchild="2",value="{...}",type="d.P"`);
+    evaluated(VALUE ~ "p", `value="{x = 1, y = 2}"`);
+    skip("-var-delete var3");
+    assert(recorder.value.value == "{x = 1, y = 2}" && recorder.value.numChildren == 2 && !recorder.value.children.length);
+    gdb.requestExpression(0, 1, "s", 1, 3, 13);
+    evaluated(CREATE ~ "s", `name="var4",numchild="2",value="{...}",type="string"`);
+    reply("-gdb-show print elements", `value="200"`);
+    skip("-gdb-set print elements 8000");
+    evaluated(VALUE ~ "s", `value="abc"`);
+    skip("-gdb-set print elements 200", "-var-delete var4");
+    assert(recorder.value.value == "abc" && recorder.value.numChildren == 0);
+    // errors: `-var-create` doesn't say what is wrong, or gives an empty value
+    gdb.requestExpression(0, 1, "nosuch", 1, 3, 14);
+    evaluated(CREATE ~ "nosuch", `msg="-var-create: unable to create variable object"`, false);
+    evaluated(VALUE ~ "nosuch", `msg="No symbol"`, false);
+    gdb.requestExpression(1, 9, "x", 1, 3, 15);
+    evaluated("-var-create --thread 1 --frame 9 - * x", `msg="Invalid frame id: 9"`, false);
+    gdb.requestExpression(0, 1, "*p", 1, 3, 16);
+    evaluated(CREATE ~ `"*p"`, `name="var5",numchild="0",value="",type="int"`);
+    evaluated(VALUE ~ `"*p"`, `msg="Cannot access memory"`, false);
+    skip("-var-delete var5");
+    assert(recorder.results[1 .. $] == ["value 12 ", "value 13 ", "value 14 No symbol", "value 15 Invalid frame id: 9", "value 16 Cannot access memory"]);
+    // an array that C mode doesn't find: element by element; one whose length can't be read isn't empty
+    gdb.requestExpression(0, 1, "m.a", 1, 2, 17);
+    evaluated(CREATE ~ "m.a", `name="var6",numchild="2",value="{...}",type="int []"`);
+    reply("-var-list-children --all-values var6", LENGTH5);
+    reply("-var-info-path-expression var6", `path_expr="m.a"`);
+    inC(CREATE ~ `"*(m.a).ptr@2"`, `msg="-var-create: unable"`, false);
+    evaluated(CREATE ~ `"m.a.ptr[0]"`, `name="var7",numchild="0",value="1",type="int"`);
+    evaluated(CREATE ~ `"m.a.ptr[1]"`, `name="var8",numchild="0",value="2",type="int"`);
+    skip("-var-delete var6", "-var-delete var7", "-var-delete var8");
+    v = recorder.value;
+    assert(v.numChildren == 5 && v.children.length == 2 && v.children[1].name == "[1]" && v.children[1].value == "2");
+    gdb.requestExpression(0, 1, "q.a", 1, 2, 18);
+    evaluated(CREATE ~ "q.a", `name="var9",numchild="2",value="{...}",type="int []"`);
+    reply("-var-list-children --all-values var9", `children=[child={name="l",exp="length",numchild="0",value="",type="ulong"}]`);
+    evaluated(VALUE ~ "q.a", `msg="Cannot access memory"`, false);
+    skip("-var-delete var9");
+    assert(recorder.results[$ - 1] == "value 18 Cannot access memory");
+    // a text field of `*c`, which is read as `c.name`; the parser rejects it all the same
+    gdb.requestExpression(0, 1, "*c", 1, 3, 19);
+    evaluated(CREATE ~ `"*c"`, `name="var10",numchild="1",value="{...}",type="d.C"`);
+    reply("-var-list-children --all-values var10 0 3", `children=[child={name="var10.name",exp="name",numchild="2",value="{...}",type="string"}]`);
+    evaluated(VALUE ~ "c.name", `msg="A syntax error"`, false);
+    reply("-var-list-children --all-values var10.name", LENGTH5);
+    inC(VALUE ~ `"*(char *)0x1@5"`, `value="hello"`);
+    skip("-var-delete var10");
+    assert(recorder.value.children[0].value == "hello");
+    // fields of the base class that the derived class hides aren't read through the object, others are
+    gdb.requestExpression(0, 1, "c", 2, 3, 23);
+    evaluated(CREATE ~ "c", `name="v",numchild="2",value="0x7f20",type="d.C *"`);
+    reply("-var-list-children --all-values v 0 3", `children=[child={name="v.b",exp="d.B",numchild="3",value="{...}",type="d.B"},`
+        ~ `child={name="v.p",exp="p",numchild="0",value="1",type="int"},child={name="v.s",exp="s",numchild="0",value="2",type="int"}]`);
+    reply("-var-list-children --all-values v.b 0 3", `children=[child={name="v.b.p",exp="p",numchild="2",value="{...}",type="d.P"},`
+        ~ `child={name="v.b.s",exp="s",numchild="2",value="{...}",type="string"},child={name="v.b.q",exp="q",numchild="2",value="{...}",type="d.P"}]`);
+    reply("-var-list-children --all-values v.b.s", LENGTH5);
+    inC(VALUE ~ `"*(char *)0x1@5"`, `value="basic"`);
+    evaluated(VALUE ~ "c.q", `value="{x = 1}"`);
+    skip("-var-delete v");
+    v = recorder.value.children[0];
+    assert(v.children[0].value == "{...}" && v.children[0].numChildren == 2 && v.children[1].value == "basic" && v.children[2].value == "{x = 1}");
+    // `ref` parameters: an evaluation gives only their address; the access groups of C++
+    gdb.requestExpression(0, 1, "r", 0, 3, 24);
+    evaluated(CREATE ~ "r", `name="v",numchild="2",value="{...}",type="d.P &"`);
+    evaluated(VALUE ~ "r", `value="@0x7ff0"`);
+    skip("-var-delete v");
+    assert(recorder.value.value == "{...}" && recorder.value.numChildren == 2);
+    gdb.requestExpression(0, 1, "k", 1, 3, 25);
+    evaluated(CREATE ~ "k", `name="v",numchild="1",value="0x7f20",type="K *"`);
+    reply("-var-list-children --all-values v 0 3", `children=[child={name="v.g",exp="public",numchild="1",value=""}]`);
+    reply("-var-list-children --all-values v.g 0 3", `children=[child={name="v.g.n",exp="n",numchild="0",value="5",type="int"}]`);
+    skip("-var-delete v");
+    assert(recorder.value.children[0].children[0].value == "5");
+    // the program goes on meanwhile: no answer, nothing is left
+    immutable size_t answers = recorder.results.length;
+    gdb.requestExpression(0, 1, "c", 2, 3, 20);
+    evaluated(CREATE ~ "c", `name="var11",numchild="1",value="0x7f20",type="d.C *"`);
+    gdb._runs++;
+    reply("-var-list-children --all-values var11 0 3", `numchild="1",children=[child={name="var11.x",exp="x",numchild="2",value="{...}",type="d.P"}]`);
+    skip("-var-delete var11");
+    gdb.requestExpression(0, 1, "c", 2, 3, 21);
+    gdb._runs++;
+    evaluated(CREATE ~ "c", `name="var12",numchild="1",value="0x7f20",type="d.C *"`);
+    skip("-var-delete var12");
+    assert(recorder.results.length == answers && !gdb._requests._pendingRequests.length);
+    // the stop was reported without a thread; a debugger without the setting for calls
     gdb._stoppedThreadId = 0;
+    gdb._functionCalls = null;
+    gdb.requestExpression(0, 1, "n", 1, 3, 22);
+    reply("-thread-info", THREADS);
+    reply("-gdb-show may-call-functions", `msg="No symbol"`, false);
+    reply("-var-create --thread 1 --frame 1 - * n", `name="var13",numchild="0",value="4",type="int"`);
+    skip("-var-delete var13");
+    assert(recorder.results[$ - 1] == "value 22 " && recorder.value.value == "4" && !gdb._requests._pendingRequests.length);
+    gdb._stoppedThreadId = 0;
+    gdb._gdbLanguage = null;
     recorder.results = null;
 
     // an expression whose memory can be read: the block's address
@@ -3093,6 +3751,7 @@ unittest {
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
         void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {}
+        void onExpression(ulong token, DebugVariable value, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
         void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
     }
@@ -3170,6 +3829,7 @@ unittest {
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
         void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {}
+        void onExpression(ulong token, DebugVariable value, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
         void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
         void onVariableAssigned(ulong generation, string id, bool success, string message) {
@@ -3217,6 +3877,7 @@ unittest {
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
         void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {}
+        void onExpression(ulong token, DebugVariable value, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
         void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
         void onVariableValues(ulong generation, string[] ids, string[] values) {
@@ -3312,6 +3973,7 @@ unittest {
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
         void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {}
+        void onExpression(ulong token, DebugVariable value, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
         void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
     }
@@ -3518,6 +4180,7 @@ unittest {
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
         void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {}
+        void onExpression(ulong token, DebugVariable value, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
         void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
     }
@@ -3603,6 +4266,7 @@ unittest {
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
         void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {}
+        void onExpression(ulong token, DebugVariable value, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
         void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
     }

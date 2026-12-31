@@ -433,6 +433,153 @@ int main(string[] args) {
 """
 
 
+EVALUATED = """import std.stdio;
+
+struct P { int x; int y; string label; }
+class B { int base = 1; string title = "of the base"; int[] nums; }
+class C : B { P p; C next; int[] list; string name = "own"; string title = "hides it"; }
+__gshared int[] sharedNumbers;
+__gshared int sink;
+
+void qualified(ref int[] refNumbers, in int[] inNumbers, in string inText, ref string refText, ref P refPoint) {
+    sink = 1; // line 10
+}
+
+int side(int a) { return a + 1; }
+
+int show(int n, C c, P[] points, int[] big, string text, string longText) {
+    int[4] fixed = [1, 2, 3, 4];
+    int[][] nested = [[1, 2], [3]];
+    int[] none;
+    C nothing;
+    P* noPoint;
+    writeln("shown ", n, fixed, nested, none, nothing is null, noPoint is null); // line 21
+    return n;
+}
+
+int main() {
+    P[] points;
+    foreach (i; 0 .. 3)
+        points ~= P(i, i * 2, "n");
+    auto big = new int[2000];
+    big[7] = 77;
+    string longText;
+    foreach (i; 0 .. 1500)
+        longText ~= cast(char)('a' + i % 26);
+    auto c = new C;
+    c.p = P(1, 2, "in");
+    c.next = c;
+    c.list = [5, 6];
+    c.nums = [7, 8, 9];
+    sharedNumbers = [3, 4];
+    string text = "by ref";
+    qualified(c.nums, c.nums, "const", text, points[1]);
+    show(side(3), c, points, big, "a \\"b\\"", longText);
+    return 0;
+}
+"""
+
+
+def test_debug_evaluate(program):
+    """debug_evaluate: values with fields and elements, what is cut, and what isn't evaluated; needs a debugger"""
+    if os.name != "nt" and not shutil.which("gdb"):
+        assert "CI" not in os.environ, "GDB isn't installed"
+        print("(without GDB nothing is tested)")
+        return
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        make_project(directory)
+        with open(os.path.join(directory, "source", "app.d"), "w") as f:
+            f.write(EVALUATED)
+        server = Server(program, "--mcp", directory)
+        initialize(server)
+
+        def call(name, /, **arguments):
+            result = server.request("tools/call", {"name": name, "arguments": arguments})["result"]
+            return result["content"][0]["text"] if result["isError"] else result["structuredContent"]
+
+        def value(expression, **arguments):
+            return call("debug_evaluate", expression=expression, **arguments)
+
+        def children(result):
+            return {c["name"]: c for c in result["children"]}
+
+        assert "no debug session" in value("n")
+        stop = call("debug_start", breakpoints=[{"file": "source/app.d", "line": 21}])
+        assert isinstance(stop, dict) and stop["line"] == 21, stop
+        # simple values; nothing changes
+        n = value("n")
+        assert (n["name"], n["type"], n["value"]) == ("n", "int", "4") and "children" not in n, n
+        assert value("n + 1")["value"] == "5"
+        for wrong in "n = 9", "side(4)", "n++", "", "a\nb", "`\\` ~ `, n=9, `\\`a`":
+            assert isinstance(value(wrong), str), wrong
+        assert value("n")["value"] == "4"
+        for unknown in value("nosuch"), value("n", frame=99), value("n", thread=99):
+            assert isinstance(unknown, str) and unknown, unknown
+        # another frame
+        assert value("big.length", frame=1)["value"] == "2000"
+        # a class with a base class, a struct, itself and an array
+        c = value("c", depth=2)
+        if "p" not in children(c):  # gdc's program: GDB takes the object for one of the base class
+            c = value("*c", depth=2)
+        fields = children(c)
+        assert children(fields["p"])["y"]["value"] == "2" and "in" in children(fields["p"])["label"]["value"], c
+        assert [e["value"] for e in fields["list"]["children"]] == ["5", "6"], c
+        # (GDB doesn't know the fields of `next` in DMD's program)
+        assert "children" not in children(fields["next"]).get("p", {}) if "children" in fields["next"] else fields["next"]["value"], c
+        # the fields of the base class are one level deeper
+        c = value(c["name"], depth=3)
+        base = [children(f) for f in c["children"] if "children" in f and "base" in children(f)]
+        assert len(base) == 1 and "of the base" in base[0]["title"]["value"], c
+        assert [e["value"] for e in base[0]["nums"]["children"]] == ["7", "8", "9"], c
+        assert "hides it" in children(c)["title"]["value"], c
+        assert "own" in children(value("*c") if os.name != "nt" else c)["name"]["value"]
+        assert "children" not in value("c", depth=0)
+        # arrays: all of it, a part, no elements
+        points = value("points", depth=2)
+        assert [children(p)["x"]["value"] for p in points["children"]] == ["0", "1", "2"] and "childCount" not in points, points
+        assert [p["name"] for p in points["children"]] == ["[0]", "[1]", "[2]"], points
+        big = value("big", maxChildren=8)
+        assert big["children"][7]["value"] == "77" and len(big["children"]) == 8 and big["childrenCut"], big
+        assert big.get("childCount", 2000) == 2000, big
+        if os.name == "nt":  # a parameter: a pointer to the array
+            assert value("(*big)[7]")["value"] == "77"
+        else:
+            assert value("big.ptr[7]")["value"] == "77" and "a.ptr[7]" in value("big[7]")
+        for name in "app.sharedNumbers", "sharedNumbers":
+            shared = value(name)
+            if isinstance(shared, dict):  # not every debugger knows both names
+                assert [e["value"] for e in shared["children"]] == ["3", "4"], shared
+        # what can't be read is an error, not an empty value
+        assert isinstance(value("*noPoint.label.ptr"), str), value("*noPoint.label.ptr")
+        assert [e["value"] for e in value("fixed")["children"]] == ["1", "2", "3", "4"]
+        assert [[e["value"] for e in row["children"]] for row in value("nested", depth=2)["children"]] == [["1", "2"], ["3"]]
+        assert "children" not in value("none") and "children" not in value("nothing", depth=3)
+        # texts
+        assert "a " in value("text")["value"] and "children" not in value("text", depth=3)
+        text = value("longText")
+        assert len(text["value"]) >= 1500 or text["cut"], text
+        # parameters that are `ref` or `in`
+        assert call("debug_control", action="stop")["state"] == "ended"
+        stop = call("debug_start", breakpoints=[{"file": "source/app.d", "line": 10}, {"file": "source/app.d", "line": 21}])
+        assert stop["line"] == 10, stop
+        for name in "refNumbers", "inNumbers":
+            numbers = value(name)
+            if "optimized out" not in str(numbers):  # LDC, for `ref`
+                assert [e["value"] for e in numbers["children"]] == ["7", "8", "9"], numbers
+        for name, text in ("inText", "const"), ("refText", "by ref"):
+            shown = value(name)
+            assert "optimized out" in str(shown) or text in shown["value"] and "children" not in shown, shown
+        point = value("*refPoint" if os.name == "nt" else "refPoint")  # a pointer for mago-mi
+        assert "optimized out" in str(point) or children(point)["y"]["value"] == "2", point
+        assert call("debug_control", action="continue")["line"] == 21
+        # the session goes on; then there is nothing to evaluate
+        assert call("debug_state")["variables"]
+        end = call("debug_control", action="continue")
+        assert end["state"] == "ended" and "shown 4" in end["output"], end
+        assert "ended" in value("n")
+        server.close()
+
+
 def test_debug(program):
     """debug_start and debug_control: breakpoints, steps, output, the end; needs a debugger"""
     if os.name != "nt" and not shutil.which("gdb"):
@@ -1672,7 +1819,8 @@ def test_allowed(program):
                 assert not changing and "doesn't allow build" in text, (changing, text)
             else:
                 edit = {"set_dependency", "add_import", "sort_imports", "format", "rename_symbol", "rename_module"} if allow == "edit" and option is None else set()
-                assert changing == {"build", "check", "lint", "run_tests", "set_build_options", "debug_start", "debug_control", "debug_breakpoints"} | edit and "No workspace" in text, (changing, text)
+                assert changing == {"build", "check", "lint", "run_tests", "set_build_options", "debug_start", "debug_control", "debug_breakpoints",
+                                    "debug_evaluate"} | edit and "No workspace" in text, (changing, text)
                 result = server.request("tools/call", {"name": "set_dependency", "arguments": {"name": "a", "reset": True}})["result"]
                 assert result["isError"] and ("No workspace" if edit else "that change no files") in result["content"][0]["text"], result
             server.close()
@@ -1906,7 +2054,7 @@ def test_same_workspace(program):
 def main():
     program = os.path.abspath(sys.argv[1])
     for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_additional_parameters, \
-            test_debug, test_check, test_lint, test_dependencies, test_imports, test_format, test_rename, test_rename_module, test_rename_open_files, test_symbols, test_run_tests, test_command_line, \
+            test_debug, test_debug_evaluate, test_check, test_lint, test_dependencies, test_imports, test_format, test_rename, test_rename_module, test_rename_open_files, test_symbols, test_run_tests, test_command_line, \
             test_shared_settings, test_same_workspace:
         test(program)
         print(test.__name__, "ok", flush=True)

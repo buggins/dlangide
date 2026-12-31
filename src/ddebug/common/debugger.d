@@ -437,6 +437,10 @@ interface Debugger : ProgramExecution {
     /// reads the threads, and the stack and the variables of a frame (#807) without changing the frame shown; `threadId` 0:
     /// the thread that has stopped. Answered with `DebuggerCallback.onFrameInfo()` with the same `token`
     void requestFrameInfo(ulong threadId, int frame, ulong token);
+    /// reads the value of an expression in a frame (#807), with its fields or elements down to `depth` levels and at most
+    /// `maxChildren` of each value; `threadId` 0: the thread that has stopped. Answered with `DebuggerCallback.onExpression()`
+    /// with the same `token`, not if the program goes on before
+    void requestExpression(ulong threadId, int frame, string expression, int depth, int maxChildren, ulong token);
     /// reads `length` bytes of memory from `address` (#653); answered with `DebuggerCallback.onMemory()` with the
     /// same `token`
     void requestMemory(ulong address, size_t length, ulong token);
@@ -488,6 +492,9 @@ interface DebuggerCallback : ProgramExecutionStatusListener {
     /// what was requested with `Debugger.requestFrameInfo()` (#807): the thread `threadId` of `threads` has its stack, and the
     /// frame `frame` its variables; or the debugger's error, null if there is none
     void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error);
+    /// the value requested with `Debugger.requestExpression()` (#807); `DebugVariable.numChildren` is larger than the number of
+    /// `children` if not all are there, and -1 if it isn't known. Or null and the debugger's error
+    void onExpression(ulong token, DebugVariable value, string error);
     /// the memory requested with `Debugger.requestMemory()` (#653): the readable parts of the range, in address
     /// order; bytes that aren't in a block can't be read. Empty and the debugger's error if none can be read
     void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error);
@@ -633,6 +640,10 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {
         _callbackDelegate( delegate() { _callback.onFrameInfo(token, threads, threadId, frame, error); } );
     }
+
+    void onExpression(ulong token, DebugVariable value, string error) {
+        _callbackDelegate( delegate() { _callback.onExpression(token, value, error); } );
+    }
     /// memory (#653)
     void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {
         _callbackDelegate( delegate() { _callback.onMemory(token, address, length, blocks, error); } );
@@ -740,6 +751,10 @@ class DebuggerProxy : Debugger, DebuggerCallback {
 
     void requestFrameInfo(ulong threadId, int frame, ulong token) {
         _debugger.postRequest(delegate() { _debugger.requestFrameInfo(threadId, frame, token); });
+    }
+
+    void requestExpression(ulong threadId, int frame, string expression, int depth, int maxChildren, ulong token) {
+        _debugger.postRequest(delegate() { _debugger.requestExpression(threadId, frame, expression, depth, maxChildren, token); });
     }
     /// reads memory (#653)
     void requestMemory(ulong address, size_t length, ulong token) {
