@@ -1,4 +1,4 @@
-/// The tools `debug_start` and `debug_control` of the MCP server (#807): a debug session that the agent has started
+/// The debugger tools of the MCP server (#807), `debug_start` etc.: the session that the agent has started, arguments and answers
 module dlangide.mcp.debugsession;
 
 import core.time;
@@ -6,8 +6,9 @@ import ddebug.common.debugger;
 import dlangide.mcp.buildoptions;
 import dlangide.mcp.server;
 import dlangide.mcp.tools : BUILD_OPTION_PROPERTIES;
-import std.algorithm : among;
+import std.algorithm : among, startsWith;
 import std.json;
+import std.string : stripRight;
 
 /// what a running debug session tells; called in the UI thread
 interface DebugObserver {
@@ -89,6 +90,50 @@ struct DebugStateQuery {
     ulong thread;
     int frame;
 }
+
+/// what `debug_evaluate` is called with
+struct DebugExpression {
+    string expression;
+    /// 0: the one that has stopped
+    ulong thread;
+    int frame;
+    /// how many levels of fields and elements are read
+    int depth = 1;
+    /// the most fields or elements of one value
+    int maxChildren = 50;
+}
+
+private enum int MAX_DEPTH = 5;
+private enum int MAX_CHILDREN = 500;
+
+/// output schema of the tool `debug_evaluate`
+enum string DEBUG_EVALUATE_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "name": {"type": "string", "description": "The expression, the name of the field, or [index]"},
+        "type": {"type": "string"},
+        "value": {"type": "string", "description": "Missing if the children say it all"},
+        "cut": {"type": "boolean", "description": "true: the value is longer"},
+        "childCount": {"type": "integer", "description": "The number of fields or elements, if it is known and not all of them are in children"},
+        "childrenCut": {"type": "boolean", "description": "true: there are more fields or elements than in children"},
+        "children": {"type": "array", "items": {"type": "object"}, "description": "Fields or elements, with the same properties"}
+    },
+    "required": ["name"]
+}`;
+
+/// input schema of the tool `debug_evaluate`
+enum string DEBUG_EVALUATE_INPUT_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "expression": {"type": "string", "description": "A variable or a D expression without assignments and function calls"},
+        "depth": {"type": "integer", "minimum": 0, "maximum": 5, "description": "How many levels of fields and elements are listed; 1 if it is missing, 0: only the value"},
+        "maxChildren": {"type": "integer", "minimum": 1, "maximum": 500, "description": "The most fields or elements listed of one value; 50 if it is missing. At most 1000 are listed in all"},
+        "thread": {"type": "integer", "minimum": 1, "description": "The id of a thread; the one that has stopped if it is missing"},
+        "frame": {"type": "integer", "minimum": 0, "description": "The number of a frame in the stack; 0, the innermost, if it is missing"}
+    },
+    "required": ["expression"],
+    "additionalProperties": false
+}`;
 
 /// output schema of the tool `debug_breakpoints`
 enum string BREAKPOINTS_SCHEMA = `{
@@ -332,17 +377,187 @@ string readBreakpointCommand(JSONValue arguments, out BreakpointCommand res) {
 
 /// reads the arguments of `debug_state`; returns what is wrong, null if nothing is
 string readDebugStateQuery(JSONValue arguments, out DebugStateQuery res) {
+    return readFrame(arguments, res.thread, res.frame);
+}
+
+private string readFrame(JSONValue arguments, out ulong thread, out int frame) {
     if (JSONValue* t = "thread" in arguments) {
         if (t.type != JSONType.integer || t.integer < 1)
             return "thread must be the id of a thread";
-        res.thread = t.integer;
+        thread = t.integer;
     }
     if (JSONValue* f = "frame" in arguments) {
         if (f.type != JSONType.integer || f.integer < 0 || f.integer > int.max)
             return "frame must be a number from 0";
-        res.frame = cast(int)f.integer;
+        frame = cast(int)f.integer;
     }
     return null;
+}
+
+/// reads the arguments of `debug_evaluate`; returns what is wrong, null if nothing is
+string readDebugExpression(JSONValue arguments, out DebugExpression res) {
+    import std.string : strip;
+    JSONValue* e = "expression" in arguments;
+    if (!e || e.type != JSONType.string || !e.str.strip.length)
+        return "expression is missing";
+    res.expression = e.str.strip;
+    if (string error = expressionProblem(res.expression))
+        return error;
+    if (JSONValue* d = "depth" in arguments) {
+        if (d.type != JSONType.integer || d.integer < 0 || d.integer > MAX_DEPTH)
+            return "depth must be a number from 0 to 5";
+        res.depth = cast(int)d.integer;
+    }
+    if (JSONValue* m = "maxChildren" in arguments) {
+        if (m.type != JSONType.integer || m.integer < 1 || m.integer > MAX_CHILDREN)
+            return "maxChildren must be a number from 1 to 500";
+        res.maxChildren = cast(int)m.integer;
+    }
+    return readFrame(arguments, res.thread, res.frame);
+}
+
+/**
+    Why an expression isn't given to the debugger, null if it is: debuggers do assign and call functions, which would change
+    the program, and a function may never return. What looks like it is refused, too, e.g. `a--b`.
+*/
+private string expressionProblem(string text) {
+    import std.algorithm : any, endsWith;
+    import std.ascii : isAlphaNum;
+    enum string ASSIGNS = "The expression would change the program: =, ++ and -- aren't allowed";
+    if (text.length > 1000)
+        return "The expression is too long";
+    if (text.any!(ch => ch < ' ' || ch == 0x7F))
+        return "The expression must be a single line";
+    /// before the current place: something that can be called
+    bool callable;
+    /// for each open bracket: it is the one of `cast(`, or another one that no value ends with
+    bool[] casts;
+    for (size_t i = 0; i < text.length;) {
+        immutable char ch = text[i];
+        if (ch == ' ') {
+            i++;
+            continue;
+        }
+        // Each debugger reads these in its own way: what is a string for one can be an assignment for another
+        if (ch == '\\' || ch == '`')
+            return "The expression has a \\ or a `: that isn't allowed, also not in a string";
+        if (ch == '/' && i + 1 < text.length && text[i + 1].among('/', '*', '+'))
+            return "The expression has a comment: that isn't allowed";
+        if (ch == '"' || ch == '\'') {
+            if (i > 0 && (isAlphaNum(text[i - 1]) || text[i - 1] == '_' || text[i - 1] >= 0x80))
+                return "The expression has a string with a prefix: that isn't allowed";
+            size_t end = i + 1;
+            while (end < text.length && text[end] != ch && text[end] != '\\')
+                end++;
+            if (end < text.length && text[end] == '\\')
+                return "The expression has a \\ or a `: that isn't allowed, also not in a string";
+            if (end >= text.length)
+                return "The expression has a string without an end";
+            i = end + 1;
+            callable = true; // GDB: 'function'(1)
+            continue;
+        }
+        if (isAlphaNum(ch) || ch == '_' || ch == '$' || ch >= 0x80) {
+            immutable size_t start = i;
+            while (i < text.length && (isAlphaNum(text[i]) || text[i] == '_' || text[i] == '$' || text[i] >= 0x80))
+                i++;
+            callable = !text[start .. i].among("cast", "sizeof", "typeof", "is", "in");
+            continue;
+        }
+        immutable string rest = text[i .. $];
+        if (ch == '(' || ch == '[' || ch == '{') {
+            if (ch == '(' && callable)
+                return "The expression would call a function: that isn't allowed";
+            if (ch == '{' && callable)
+                return "The expression has a string with a prefix: that isn't allowed"; // q{...}
+            casts ~= ch == '(' && text[0 .. i].stripRight.endsWith("cast");
+            callable = false;
+        } else if (ch == ')' || ch == ']' || ch == '}') {
+            // cast(int)(x) isn't a call
+            callable = !casts.length || !casts[$ - 1];
+            if (ch == '}') // GDB: {int}(address)
+                callable = false;
+            if (casts.length)
+                casts = casts[0 .. $ - 1];
+        } else {
+            if (rest.startsWith("<<=") || rest.startsWith(">>="))
+                return ASSIGNS;
+            if (rest.length > 1 && rest[1] == '=' && ch.among('=', '!', '<', '>')) {
+                i += 2;
+                callable = false;
+                continue;
+            }
+            if (ch == '=' || (rest.length > 1 && rest[1] == ch && ch.among('+', '-')))
+                return ASSIGNS;
+            callable = false;
+        }
+        i++;
+    }
+    return null;
+}
+
+/// the debugger's error, with a hint if it doesn't say enough
+string expressionError(string error) {
+    import std.algorithm : canFind;
+    return error.canFind("Invalid binary operation")
+        ? error ~ " With GDB, write a.ptr[7] instead of a[7] for an element of a dynamic array" : error;
+}
+
+/// true if a value has `...` outside its texts: `"abc"...`, `{1, 2...}`, `{...}`
+private bool isCutByDebugger(string value) {
+    bool inText;
+    for (size_t i = 0; i < value.length; i++) {
+        if (value[i] == '"')
+            inText = !inText;
+        else if (inText && value[i] == '\\')
+            i++;
+        else if (!inText && value[i .. $].startsWith("..."))
+            return true;
+    }
+    return false;
+}
+
+/// The answer of `debug_evaluate`. `value`: from `DebuggerCallback.onExpression`
+JSONValue expressionResult(DebugVariable value) {
+    // the whole answer, whatever the number of values
+    size_t left = 60_000;
+    JSONValue convert(DebugVariable v, size_t maxLength) {
+        string limited(string text, size_t limit, ref bool cut) {
+            text = validText(text);
+            if (limit > left)
+                limit = left;
+            if (text.length > limit) {
+                text = validText(text[0 .. limit]);
+                cut = true;
+            }
+            left -= text.length < left ? text.length : left;
+            return text;
+        }
+        bool cutName;
+        JSONValue res = ["name": limited(v.name, 1000, cutName)];
+        // (a template instance's name can be very long)
+        if (v.type.length && left)
+            res["type"] = limited(v.type, 300, cutName);
+        // GDB's `{...}` and `[3]` say less than the children
+        if (!v.children.length || !(v.value.startsWith("{") || v.value.startsWith("["))) {
+            bool cut = isCutByDebugger(v.value);
+            res["value"] = limited(v.value, maxLength, cut);
+            if (cut)
+                res["cut"] = true;
+        }
+        if (v.numChildren > 0 && v.numChildren > v.children.length)
+            res["childCount"] = v.numChildren;
+        if (v.children.length) {
+            if (v.numChildren != v.children.length)
+                res["childrenCut"] = true;
+            JSONValue[] list;
+            foreach (child; v.children)
+                list ~= convert(child, 1000);
+            res["children"] = list;
+        }
+        return res;
+    }
+    return convert(value, 8000);
 }
 
 /// reads the arguments of `debug_control`; returns what is wrong, null if nothing is
@@ -1147,4 +1362,56 @@ unittest {
     assert(state["variables"][1]["cut"].boolean && state["variables"][1]["value"].str.length <= 1003 && "type" !in state["variables"][1]);
     state = debugStateResult(threads, 4, 0);
     assert(state["stack"].array.length == 100 && !state["variables"].array.length && state["threads"][0]["line"].integer == 5);
+}
+
+// debug_evaluate: what isn't evaluated, and the answer
+unittest {
+    foreach (text; ["a", "a.b[3].c", "*p", "&a[1]", "a == 3", "a != b && c <= d || e >= f", "a < b ? 1 : 2", "(a + b) * c", "-a - -b",
+            "cast(int)(x)", "cast(int) (x)", "cast(ubyte)x", "a + (b)", "!(a)", `s == "f(x) = 1"`, `"a = b"`, "'='", "a / *p", "sizeof(int)",
+            "$rip", "*(a.ptr + 1)", "a[(1)]", "{int}(a)", "a << 2", "a >> 1", "\u00E4.b", "a in (b)"])
+        assert(expressionProblem(text) is null, text);
+    foreach (text; ["a = 3", "a=3", "a += 3", "a ~= b", "a[b = 1]", "a <<= 1", "a >>= 1", "a >>>= 1", "a++", "--a", "a ^^= 2", "a === b"])
+        assert(expressionProblem(text) !is null, text);
+    foreach (text; ["f(1)", "f (1)", "a.f()", "(f)(1)", "a[1](2)", "'f'(1)", "f!int(1)", "f!(int)(1)", "$_exit(1)", "(cast(F)f)(1)", "\u00E4()",
+            "a\nb", `"a`, "'\\'", `"a\"b"`, "`\\` ~ `, n=9, `\\`a`", "`a`", `r"\",n=9,r"\""`, `r"a"`, `/*"*/ n=9 /*"*/`, "a // b", "a /+ b", `q{"} n=9`,
+            `q{a}`])
+        assert(expressionProblem(text) !is null, text);
+
+    DebugExpression query;
+    assert(readDebugExpression(parseJSON(`{"expression": " a.b "}`), query) is null);
+    assert(query == DebugExpression("a.b", 0, 0, 1, 50));
+    assert(readDebugExpression(parseJSON(`{"expression": "a", "thread": 2, "frame": 3, "depth": 0, "maxChildren": 500}`), query) is null);
+    assert(query == DebugExpression("a", 2, 3, 0, 500));
+    foreach (wrong; [`{}`, `{"expression": 1}`, `{"expression": " "}`, `{"expression": "a = 1"}`, `{"expression": "a", "depth": 6}`,
+            `{"expression": "a", "maxChildren": 0}`, `{"expression": "a", "frame": -1}`])
+        assert(readDebugExpression(parseJSON(wrong), query) !is null, wrong);
+    assert(expressionError("No symbol") == "No symbol" && expressionError("Invalid binary operation specified.").length > 60);
+
+    assert(isCutByDebugger(`"ab"...`) && isCutByDebugger(`"ab", ' ' <repeats 30 times>...`) && isCutByDebugger("{1, 2...}") && isCutByDebugger("{...}"));
+    assert(!isCutByDebugger(`"say \"...\" ok"`) && !isCutByDebugger(`"a..."`) && !isCutByDebugger("") && !isCutByDebugger("{1, 2}"));
+
+    import std.array : replicate;
+    DebugVariable variable(string name, string value, int count = 0, DebugVariable[] children = null) {
+        auto v = new DebugVariable();
+        v.name = name;
+        v.value = value;
+        v.numChildren = count;
+        v.children = children;
+        return v;
+    }
+    JSONValue res = expressionResult(variable("c", "0x10", 3, [variable("a", "{...}", 1, [variable("x", "7")]), variable("s", `"ab"...`),
+        variable("l", "x".replicate(3000)), ]));
+    assert(res["value"].str == "0x10" && "childCount" !in res && "value" !in res["children"][0]);
+    assert(res["children"][0]["children"][0] == parseJSON(`{"name": "x", "value": "7"}`));
+    assert(res["children"][1]["cut"].boolean && res["children"][2]["cut"].boolean && res["children"][2]["value"].str.length <= 1003);
+    res = expressionResult(variable("a", "{1, 2}", 900));
+    assert(res["childCount"].integer == 900 && res["value"].str == "{1, 2}" && "children" !in res && "cut" !in res);
+    DebugVariable[] many;
+    foreach (i; 0 .. 1000)
+        many ~= variable("m", "x".replicate(900));
+    foreach (m; many)
+        m.type = "T".replicate(1000);
+    res = expressionResult(variable("a", "[1000]", 1000, many));
+    assert(expressionResult(variable("a", "[3]", -1, many[0 .. 3]))["childrenCut"].boolean && "childrenCut" !in res);
+    assert(res.toString.length < 130_000 && res["children"][999]["cut"].boolean);
 }

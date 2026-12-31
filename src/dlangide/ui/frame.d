@@ -72,7 +72,7 @@ import std.string : split;
 import std.path;
 import dlangide.mcp.buildoptions : BuildChoice, BuildOptions, CompilerInfo, resolve;
 import dlangide.mcp.debugsession : AgentDebugSession, BreakpointCommand, breakpointResult, DebugAction, DebugCommand,
-    DebugObserver, DebugRequest, DebugStateQuery, debugStateResult;
+    DebugExpression, DebugObserver, DebugRequest, DebugStateQuery, debugStateResult, expressionError, expressionResult;
 import dlangide.mcp.dependencies : changeDependency, changeFailedText, dependencyJson, DependencyArguments;
 import dlangide.mcp.server : emptyJsonObject, mcpAccessName, McpAccess, McpCall, readMcpAccess;
 import dlangide.mcp.session;
@@ -5748,6 +5748,26 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 JSONValue res = debugStateResult(threads, threadId, frame);
                 res["owner"] = owner;
                 call.succeed(res);
+            });
+    }
+
+    void mcpDebugEvaluate(McpCall call, DebugExpression query) {
+        if (!_debugHandler) {
+            call.fail(_agentDebug ? "The debug session has ended" : "There is no debug session. Start one with debug_start");
+            return;
+        }
+        if (!_debugHandler.paused) {
+            call.fail("The program is running. Use debug_control with the action pause or wait first");
+            return;
+        }
+        _debugHandler.requestExpression(query.thread, query.frame, query.expression, query.depth, query.maxChildren,
+            delegate(DebugVariable value, string error) {
+                if (call.done)
+                    return;
+                if (error)
+                    call.fail(expressionError(error));
+                else
+                    call.succeed(expressionResult(value));
             });
     }
 

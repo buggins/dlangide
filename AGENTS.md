@@ -358,6 +358,11 @@ window opens as usual. Not in the console version.
   timeout the answer is "running". The agent's breakpoints (`Breakpoint.isTemporary`) aren't saved, and are removed when the session ends.
   A refused step or continue comes as `onResponse(ResponseCode.Fail)`. The test needs GDB on Linux.
   `debug_state` reads through `Debugger.requestFrameInfo`, not `requestDebugContextInfo`: that would change the frame the user sees.
+  `debug_evaluate` works in the user's sessions too, so `expressionProblem` refuses assignments and calls before the debugger gets them (GDB
+  does both), and GDB's own calls are off for its requests (`may-call-functions`). `GDBInterface.ExpressionReader` has its own variable objects and stops when the program goes on. What the tests expect of
+  lines and values must hold for DMD, LDC and gdc: GDB shows an object in gdc's programs as one of its base class (`*c` helps), and doesn't
+  know the fields of a class's reference to itself in DMD's. DUB also takes a compiler from the folder of its own program file, not only
+  from `PATH`: to test with another one, put a copy of `dub` (not a link) and that compiler into a folder of their own.
 - Compiler, configuration and build type (`buildoptions.d`): `build` takes them for one build, `run_tests` only the compiler (`BuildChoice`,
   given to `startBuild`), checked when the build starts, since calls wait in a queue. `set_build_options` changes the IDE's selection, all or
   nothing, and not during a build (also an automatic one) or with a dialog open. The configurations are read from the

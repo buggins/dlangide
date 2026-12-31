@@ -43,6 +43,8 @@ interface McpHost {
     void mcpDebugBreakpoints(McpCall call, BreakpointCommand command);
     /// answers with the threads, a stack and the variables of a frame, also of the user's session
     void mcpDebugState(McpCall call, DebugStateQuery query);
+    /// the value of an expression in a frame of the paused program
+    void mcpDebugEvaluate(McpCall call, DebugExpression query);
     /// selects the options in the IDE, all or none, and answers the call
     void mcpSetBuildOptions(McpCall call, string projectName, BuildOptions options);
     /// answers the call with the dependencies of a project (null: the startup project)
@@ -276,6 +278,26 @@ final class McpSession {
                 _host.mcpDebugState(call, query);
         };
         _server.addTool(debugState);
+
+        McpTool debugEvaluate = {
+            name: "debug_evaluate",
+            title: "Value of an expression",
+            description: "The value of a variable or a D expression in a frame of the paused program, with its fields or elements down to the"
+                ~ " given depth, e.g. shape.points, *p, a.length > 3; also in a debug session of the user. It can't assign or call"
+                ~ " functions. For an element of a dynamic array write a.ptr[7] with GDB (Linux, macOS), and (*a)[7] if the type shown is a"
+                ~ " pointer to an array, like int[]*, as for parameters on Windows: a[7] is wrong there.",
+            inputSchema: DEBUG_EVALUATE_INPUT_SCHEMA,
+            outputSchema: DEBUG_EVALUATE_SCHEMA,
+            access: McpAccess.build
+        };
+        debugEvaluate.run = (McpCall call) {
+            DebugExpression query;
+            if (string error = readDebugExpression(call.arguments, query))
+                call.fail(error);
+            else
+                _host.mcpDebugEvaluate(call, query);
+        };
+        _server.addTool(debugEvaluate);
 
         McpTool compilers = {
             name: "list_compilers",
