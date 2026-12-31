@@ -382,6 +382,8 @@ window opens as usual. Not in the console version.
   `overview` (`tools/d/overview.d`): the public declarations of modules, shortened in steps (`OverviewContent`) until the answer isn't longer than `MAX_SOURCE`.
   `call_tree` (`calltree.d`): one `findReferencesTo` after the other, level by level, each function once (`CallerList`). Unresolved callers are
   listed only for the function asked for, and not followed: common names have too many.
+  `complete` (`completion.d`, `tools/d/codecompletion.d`): the code is put in front of the line in a copy of the text. Without a letter after
+  the dot, functions that can be called like a member are only counted: often more than 100. DCD's kind of `length` and `sizeof` is `keyword`.
   `readChangedFiles` in `DCDInterface`: DCD itself doesn't notice changes of modules that are imported only indirectly.
 - `check` (`builders/check.d`): `dub describe`, then the compiler without writing files. `lint` (`lint.d`): D-Scanner as a program.
 - Tools that change files (`edit`): `set_dependency` (`dependencies.d`), `add_import` and `sort_imports` (`imports.d`), `format` (`format.d`),

@@ -35,6 +35,7 @@ Features
 * [MCP server for AI coding agents](#use-with-ai-coding-agents) such as Claude Code (`dlangide --mcp`). The preferences say whether agents can only read, also build, or also change files. Tools to:
   * build and check projects, run unit tests, get errors and D-Scanner warnings
   * find definitions, references, callers, derived classes and symbols by name, and read documentation, sources and overviews of modules and libraries
+  * complete code: members, parameters, names
   * list dependencies and select their versions
   * rename symbols and modules, add and sort imports, format code
 * Other:
@@ -317,6 +318,7 @@ Other programs have a configuration file, often in this form:
 | `get_errors` | the messages of the last build, without building |
 | `find_definition`, `find_references`, `get_documentation` | for a symbol given by file, line and name |
 | `call_tree` | the functions that call a function, those that call them, and so on, as deep as asked for |
+| `complete` | what can follow a piece of code at a line, without writing it into the file: members with their types, the parameters of a function, names, modules |
 | `find_symbol` | types, functions, variables and enum members by name, also in libraries |
 | `find_derived` | the classes and interfaces derived from one, or the methods that override one, also in libraries |
 | `get_source` | the source of a declaration by its name, e.g. `Shape.area`, with its comments and overloads |
