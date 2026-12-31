@@ -476,7 +476,8 @@ def test_debug(program):
         assert "still runs" in call("debug_start")
         assert "debug_control" in call("build")
         stop = call("debug_control", action="step_over")
-        assert (stop["state"], stop["reason"], stop["line"]) == ("paused", "step", 5 if os.name == "nt" else 4) and "output" not in stop, stop  # DMD has no line 4
+        assert (stop["state"], stop["reason"]) == ("paused", "step") and "output" not in stop, stop
+        assert stop["line"] in (4, 5), stop  # DMD has no code for line 4, other compilers have
         stop = call("debug_control", action="step_out")
         assert stop["state"] == "paused" and stop["line"] in (9, 10) and "breakpoints" not in stop, stop
         stop = call("debug_control", action="run_to_line", line=11)
