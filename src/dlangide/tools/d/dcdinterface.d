@@ -1361,7 +1361,7 @@ bool isAfterDot(string text) {
         text = text[0 .. $ - 1];
     LexerConfig config;
     auto cache = StringCache(StringCache.defaultBucketCount);
-    auto tokens = getTokensForParser(cast(ubyte[])text.dup, config, &cache);
+    auto tokens = getTokensForParser(cast(ubyte[])(text ~ "\n"), config, &cache); // it reads behind `q"` at the end of the text
     return tokens.length && tokens[$ - 1] == tok!".";
 }
 
@@ -1402,6 +1402,8 @@ unittest {
     assert(isAfterDot("a.") && isAfterDot("a.le") && isAfterDot("f(). ") && isAfterDot("a.\u00E9"));
     assert(!isAfterDot("a") && !isAfterDot("0 .. n") && !isAfterDot("0..") && !isAfterDot("a.f(") && !isAfterDot(""));
     assert(!isAfterDot("// Text.\nre") && !isAfterDot("/* Text. */ re") && !isAfterDot("\"Text.") && isAfterDot("a. // Text\n  re"));
+    foreach (code; ["auto s = q\"", "auto s = q\"EOS", "auto s = q{", "auto s = \"a", "r\"", "'", "`", "/*", "/+", "#", "0x", "x\"", "a.\\"]) // the lexer needs a line break at the end
+        assert(!isAfterDot(code), code);
 
     CompletionSymbol[] symbols() {
         return [CompletionSymbol("sizeof"d, 'k'), CompletionSymbol("sort"d, 'F'), CompletionSymbol("size"d, 'v'), CompletionSymbol("length"d, 'k'),
