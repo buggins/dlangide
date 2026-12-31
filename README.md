@@ -17,7 +17,7 @@ Features
   * Build, rebuild, clean and run projects with DUB; DUB package configuration selection (contributed by NCrashed); DUB dependencies update
   * Toolchain settings for DMD, LDC and GDC
   * Build log highlight and navigation to the place of an error or warning by clicking on a log line (contributed by Extrawurst)
-  * Programs run in the internal terminal (Output panel) on Linux and macOS, or in an external terminal
+  * Programs run in the internal terminal (Output panel; on Windows it needs Windows 10 version 1809 or newer), or in an external terminal
   * Run single files with rdmd
 * Debugging with GDB (Linux, macOS) or mago-mi (Windows): breakpoints, stepping, call stack, local variables and function parameters
 * Source editor:
@@ -29,7 +29,14 @@ Features
   * Preview of a definition, its file and first lines, while Ctrl is held with the mouse over a name; Ctrl+click goes to it (using DCD)
   * Smart indents; indent / unindent with Tab and Shift+Tab or Ctrl+\] and Ctrl+\[
   * Toggle line or block comments by Ctrl+/ and Ctrl+Shift+/
+  * Format the document (Ctrl+K Ctrl+D) or the selection (Ctrl+K Ctrl+F) with dfmt, see [below](#formatting-and-imports)
+  * Organize imports (Ctrl+Shift+O): adds the import for the name at the cursor and sorts the imports
   * Find, replace, find in files (Ctrl+Shift+F), bookmarks, go to line
+* [MCP server for AI coding agents](#use-with-ai-coding-agents) such as Claude Code (`dlangide --mcp`). The preferences say whether agents can only read, also build, or also change files. Tools to:
+  * build and check projects, run unit tests, get errors and D-Scanner warnings
+  * find definitions, references, derived classes and symbols by name, and read documentation, sources and overviews of modules and libraries
+  * list dependencies and select their versions
+  * rename symbols and modules, add and sort imports, format code
 * Other:
   * Light and dark themes
   * Configurable keyboard shortcuts
@@ -146,7 +153,8 @@ Set the debugger executable in Edit / Preferences / D / Debugger.
 
 Debug / Debug another program starts a program that no project of the workspace builds, e.g. one built by a script, with its arguments and working directory. It needs no open workspace: open the source files in the editor to set breakpoints (without a workspace, they are kept until the IDE is closed). Build the program with debug information (`-g`).
 
-Programs started without the debugger run in the internal terminal (Output panel) on Linux and macOS.
+Programs started without the debugger run in the internal terminal (Output panel), or in an external one if the project's settings say so.
+On Windows, the internal terminal needs Windows 10 version 1809 or newer.
 
 
 Building DlangIDE
@@ -166,6 +174,21 @@ If you see build errors, try to upgrade dependencies:
 HINT: Try to open sample project Tetris, from workspaces/tetris with DlangIDE.
 
 
+Formatting and imports
+======================
+
+The commands are in the Edit menu, most of them also in the context menu of the editor. Each is one step for Undo, and breakpoints and
+bookmarks stay at their code.
+
+* **Format document** (Ctrl+K Ctrl+D) and **Format selection** (Ctrl+K Ctrl+F) use [dfmt](https://github.com/dlang-community/dfmt),
+  which is built in. The style comes from the project's `.editorconfig`; without one, it is dfmt's default style with the tab settings
+  of the editor. Only spaces and line breaks are changed: if dfmt would change more, or the code is incomplete, the text stays as it is and a
+  message names the line.
+* **Organize imports** (Ctrl+Shift+O) adds the import for the name at the cursor, if it needs one, and sorts the imports. If several modules
+  have the name, a list shows them. **Add missing import** and **Sort imports** do only one of the two. Unused imports stay, and imports
+  in functions, `version` and `static if` aren't sorted.
+
+
 Keyboard shortcut settings
 ==========================
 
@@ -180,7 +203,7 @@ only what differs from the default (on macOS, a shortcut with Ctrl works with Co
     "name": "My shortcuts",
     "shortcuts": {
         "IDEActions.GotoLine": "Ctrl+L",
-        "EditorActions.DeleteLine": ["Ctrl+D", "Ctrl+K Ctrl+D"],
+        "EditorActions.DeleteLine": ["Ctrl+D", "Ctrl+K Ctrl+X"],
         "IDEActions.FileExit": "none"
     }
 }
