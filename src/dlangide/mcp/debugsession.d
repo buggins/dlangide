@@ -71,6 +71,115 @@ private enum string TIMEOUT_PROPERTY = `
         "timeout": {"type": "integer", "minimum": 1, "maximum": 600, "description": "Seconds to wait until the program stops or ends; 30 if it`
     ~ ` is missing. After that the answer is \"running\", and the program goes on"}`;
 
+/// what `debug_breakpoints` is called with
+struct BreakpointCommand {
+    enum Action {
+        list,
+        add,
+        remove,
+    }
+    Action action;
+    /// of `add` and `remove`
+    DebugRequest.Place place;
+}
+
+/// which frame `debug_state` shows
+struct DebugStateQuery {
+    /// 0: the one that has stopped
+    ulong thread;
+    int frame;
+}
+
+/// output schema of the tool `debug_breakpoints`
+enum string BREAKPOINTS_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "breakpoints": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string"},
+                "line": {"type": "integer"},
+                "condition": {"type": "string"},
+                "owner": {"type": "string", "enum": ["agent", "user"]},
+                "enabled": {"type": "boolean"},
+                "set": {"type": "boolean", "description": "false: the program doesn't stop there; missing if no program is debugged"},
+                "hits": {"type": "integer", "description": "How often the program has stopped there in this session"},
+                "function": {"type": "string"},
+                "message": {"type": "string"}
+            },
+            "required": ["file", "line", "owner", "enabled"]
+        }}
+    },
+    "required": ["breakpoints"]
+}`;
+
+/// input schema of the tool `debug_breakpoints`
+enum string BREAKPOINTS_INPUT_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": ["list", "add", "remove"], "description": "list if it is missing"},
+        "file": {"type": "string", "description": "For add and remove: absolute, or relative to the project's folder"},
+        "line": {"type": "integer", "minimum": 1, "description": "For add and remove"},
+        "condition": {"type": "string", "description": "For add: stop only if this expression is true"}
+    },
+    "additionalProperties": false
+}`;
+
+/// output schema of the tool `debug_state`
+enum string DEBUG_STATE_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "state": {"type": "string", "enum": ["paused", "running", "ended"]},
+        "owner": {"type": "string", "enum": ["agent", "user"], "description": "Who has started the session"},
+        "thread": {"type": "integer", "description": "The one that stack and variables belong to"},
+        "frame": {"type": "integer", "description": "The one that source and variables belong to; 0 is the innermost"},
+        "source": {"type": "string", "description": "The lines around the frame's place; > marks it"},
+        "threads": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "name": {"type": "string"},
+                "function": {"type": "string"},
+                "file": {"type": "string"},
+                "line": {"type": "integer"}
+            },
+            "required": ["id", "name"]
+        }},
+        "stack": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "frame": {"type": "integer"},
+                "function": {"type": "string"},
+                "file": {"type": "string"},
+                "line": {"type": "integer"}
+            },
+            "required": ["frame"]
+        }},
+        "variables": {"type": "array", "description": "Parameters and local variables. One that has no value yet can show anything", "items": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "type": {"type": "string"},
+                "value": {"type": "string"},
+                "cut": {"type": "boolean", "description": "true: the value is longer"}
+            },
+            "required": ["name", "value"]
+        }},
+        "cut": {"type": "boolean", "description": "true: there are more threads, frames or variables than shown"}
+    },
+    "required": ["state"]
+}`;
+
+/// input schema of the tool `debug_state`
+enum string DEBUG_STATE_INPUT_SCHEMA = `{
+    "type": "object",
+    "properties": {
+        "thread": {"type": "integer", "minimum": 1, "description": "The id of a thread; the one that has stopped if it is missing"},
+        "frame": {"type": "integer", "minimum": 0, "description": "The number of a frame in the stack; 0, the innermost, if it is missing"}
+    },
+    "additionalProperties": false
+}`;
+
 /// output schema of the tools `debug_start` and `debug_control`
 enum string DEBUG_SCHEMA = `{
     "type": "object",
@@ -179,21 +288,59 @@ string readDebugRequest(JSONValue arguments, out DebugRequest res) {
             if (b.type != JSONType.object)
                 return WRONG;
             DebugRequest.Place place;
-            if (string error = readPlace(b, place.file, place.line))
+            if (string error = readBreakpoint(b, place))
                 return "breakpoints: " ~ error;
             if (!place.file.length || !place.line)
                 return WRONG;
-            if (JSONValue* c = "condition" in b) {
-                import std.algorithm : any;
-                if (c.type != JSONType.string || c.str.any!(ch => ch < ' ')) // it becomes part of a line for the debugger
-                    return "breakpoints: condition must be a string in one line";
-                import std.algorithm : canFind;
-                if (c.str.canFind("$_")) // GDB's own functions: $_shell runs a command
-                    return "breakpoints: condition can't use the debugger's functions and variables";
-                place.condition = c.str;
-            }
             res.breakpoints ~= place;
         }
+    }
+    return null;
+}
+
+private string readBreakpoint(JSONValue arguments, out DebugRequest.Place place) {
+    import std.algorithm : any, canFind;
+    if (string error = readPlace(arguments, place.file, place.line))
+        return error;
+    if (JSONValue* c = "condition" in arguments) {
+        if (c.type != JSONType.string || c.str.any!(ch => ch < ' ')) // it becomes part of a line for the debugger
+            return "condition must be a string in one line";
+        if (c.str.canFind("$_")) // GDB's own functions: $_shell runs a command
+            return "condition can't use the debugger's functions and variables";
+        place.condition = c.str;
+    }
+    return null;
+}
+
+/// reads the arguments of `debug_breakpoints`; returns what is wrong, null if nothing is
+string readBreakpointCommand(JSONValue arguments, out BreakpointCommand res) {
+    if (JSONValue* a = "action" in arguments) {
+        string name = a.type == JSONType.string ? a.str : null;
+        if (name == "add")
+            res.action = BreakpointCommand.Action.add;
+        else if (name == "remove")
+            res.action = BreakpointCommand.Action.remove;
+        else if (name != "list")
+            return "action must be list, add or remove";
+    }
+    if (string error = readBreakpoint(arguments, res.place))
+        return error;
+    if (res.action != BreakpointCommand.Action.list && (!res.place.file.length || !res.place.line))
+        return "add and remove need file and line";
+    return null;
+}
+
+/// reads the arguments of `debug_state`; returns what is wrong, null if nothing is
+string readDebugStateQuery(JSONValue arguments, out DebugStateQuery res) {
+    if (JSONValue* t = "thread" in arguments) {
+        if (t.type != JSONType.integer || t.integer < 1)
+            return "thread must be the id of a thread";
+        res.thread = t.integer;
+    }
+    if (JSONValue* f = "frame" in arguments) {
+        if (f.type != JSONType.integer || f.integer < 0 || f.integer > int.max)
+            return "frame must be a number from 0";
+        res.frame = cast(int)f.integer;
     }
     return null;
 }
@@ -263,11 +410,23 @@ final class AgentDebugSession : DebugObserver {
         bool first;
     }
     private Waiting[] _waiting;
+
+    private static struct AddedBreakpoint {
+        McpCall call;
+        MonoTime end;
+        Breakpoint bp;
+        string note;
+    }
+    private AddedBreakpoint[] _added;
+    /// the debugger says at once if it has set a breakpoint, but a slow one mustn't block the agent
+    private enum Duration BREAKPOINT_TIME = 5.seconds;
     private DebuggingState _state = DebuggingState.loaded;
     private MonoTime _changed;
     private bool _ended;
     private bool _exited;
     private int _exitCode;
+    /// `_exitCode` is the program's
+    private bool _exitCodeKnown;
     /// why the program couldn't be started
     private string _failure;
     private string _lastMessage;
@@ -300,7 +459,29 @@ final class AgentDebugSession : DebugObserver {
     /// where the program is, null if it isn't paused or that isn't known
     @property const(DebugFrame) location() const { return paused ? _location : null; }
     /// a call waits for an answer: `update` has to be called now and then
-    @property bool isWaiting() const { return _waiting.length > 0; }
+    @property bool isWaiting() const { return _waiting.length > 0 || _added.length > 0; }
+
+    /// the call is answered when the debugger has said if it has set `bp`
+    void waitForBreakpoint(McpCall call, Breakpoint bp, string note) {
+        _added ~= AddedBreakpoint(call, MonoTime.currTime + BREAKPOINT_TIME, bp, note);
+    }
+
+    private void updateAdded(MonoTime now) {
+        AddedBreakpoint[] rest;
+        foreach (a; _added) {
+            const(BreakpointState)* state = a.bp.id in _breakpointStates;
+            if (a.call.done)
+                continue;
+            if (_ended)
+                a.call.fail("The debug session has ended, and the breakpoint with it");
+            else if ((state && !state.unanswered) || now >= a.end)
+                a.call.succeed(JSONValue(["breakpoints": [breakpointResult(a.bp, state, true,
+                    (state && !state.unanswered) || a.note.length ? a.note : "The debugger hasn't answered yet")]]));
+            else
+                rest ~= a;
+        }
+        _added = rest;
+    }
 
     /// the breakpoint `index` isn't the agent's own: why
     void setNote(size_t index, string note) {
@@ -395,6 +576,7 @@ final class AgentDebugSession : DebugObserver {
         _ended = true;
         _exited = _exited || exited;
         _exitCode = exitCode;
+        _exitCodeKnown = exited; // else the session was ended before the code came
         _changed = MonoTime.currTime;
         if (failed)
             _failure = "The program couldn't be debugged" ~ (_lastMessage.length ? ": " ~ _lastMessage : ". See the log in DlangIDE");
@@ -412,6 +594,7 @@ final class AgentDebugSession : DebugObserver {
     void update(MonoTime now) {
         import std.algorithm : filter, partition;
         import std.array : array;
+        updateAdded(now);
         immutable bool stopped = _ended || _state == DebuggingState.paused;
         if (stopped && now - _changed >= SETTLE_TIME) {
             answer(takeWaiting());
@@ -453,7 +636,7 @@ final class AgentDebugSession : DebugObserver {
                 immutable bool known = true;
             else
                 immutable bool known = _exitCode != -1 && _exitCode != -2; // not known, or a signal (GDBInterface)
-            if (_exited && known)
+            if (_exited && _exitCodeKnown && known)
                 res["exitCode"] = _exitCode;
         } else if (_state == DebuggingState.paused) {
             res["reason"] = _pausedOnRequest ? "pause" : reasonName(_reason);
@@ -511,6 +694,95 @@ final class AgentDebugSession : DebugObserver {
         }
         return JSONValue(res);
     }
+}
+
+/// The answer of `debug_state` for a paused program. `threads`: from `DebuggerCallback.onFrameInfo`
+JSONValue debugStateResult(DebugThreadList threads, ulong threadId, int frameId) {
+    enum size_t MAX_ITEMS = 100;
+    enum size_t MAX_VALUE = 1000;
+    bool cut;
+    static void addPlace(ref JSONValue item, DebugFrame frame) {
+        if (frame.func.length)
+            item["function"] = frame.func;
+        string file = frame.fullFilePath.length ? frame.fullFilePath : frame.file;
+        if (file.length && frame.line > 0) {
+            item["file"] = file;
+            item["line"] = frame.line;
+        }
+    }
+    JSONValue res = ["state": JSONValue("paused"), "thread": JSONValue(cast(long)threadId), "frame": JSONValue(frameId)];
+    JSONValue[] list;
+    foreach (t; threads.threads) {
+        if (list.length >= MAX_ITEMS) {
+            cut = true;
+            break;
+        }
+        JSONValue item = ["id": JSONValue(cast(long)t.id), "name": JSONValue(t.name)];
+        if (t[0])
+            addPlace(item, t[0]);
+        list ~= item;
+    }
+    res["threads"] = list;
+    DebugThread thread = threads.findThread(threadId);
+    list = null;
+    // the frames around the wanted one, e.g. in an endless recursion
+    immutable size_t first = frameId < MAX_ITEMS ? 0 : frameId - MAX_ITEMS / 2;
+    foreach (i, frame; thread.stack.frames) {
+        if (i < first || i >= first + MAX_ITEMS) {
+            cut = true;
+            continue;
+        }
+        JSONValue item = ["frame": cast(long)i];
+        addPlace(item, frame);
+        list ~= item;
+    }
+    res["stack"] = list;
+    DebugFrame shown = thread.stack[frameId];
+    string source = shown.line > 0 && shown.fullFilePath.length ? sourceAround(shown.fullFilePath, shown.line) : null;
+    if (source.length)
+        res["source"] = source;
+    list = null;
+    foreach (v; shown.locals ? shown.locals.variables : null) {
+        if (list.length >= MAX_ITEMS) {
+            cut = true;
+            break;
+        }
+        JSONValue item = ["name": v.name];
+        if (v.type.length)
+            item["type"] = v.type;
+        string value = validText(v.value);
+        if (value.length > MAX_VALUE) {
+            value = validText(value[0 .. MAX_VALUE]);
+            item["cut"] = true;
+        }
+        item["value"] = value;
+        list ~= item;
+    }
+    res["variables"] = list;
+    if (cut)
+        res["cut"] = true;
+    return res;
+}
+
+/// One entry of the answer of `debug_breakpoints`. `state`: null if no program is debugged or the debugger hasn't said
+/// anything about it
+JSONValue breakpointResult(const Breakpoint bp, const(BreakpointState)* state, bool debugging, string note = null) {
+    JSONValue res = ["file": JSONValue(bp.fullFilePath), "line": JSONValue(bp.line), "owner": JSONValue(bp.isTemporary ? "agent" : "user"),
+        "enabled": JSONValue(bp.enabled)];
+    if (bp.condition.length)
+        res["condition"] = bp.condition;
+    if (debugging) {
+        res["set"] = state && state.bound && bp.enabled;
+        if (state) {
+            res["hits"] = state.hitCount;
+            if (state.func.length)
+                res["function"] = state.func;
+        }
+    }
+    string message = note.length ? note : state ? state.message : null;
+    if (message.length)
+        res["message"] = message;
+    return res;
 }
 
 /// some lines of a file, with their numbers; null if it can't be read
@@ -611,7 +883,8 @@ unittest {
 }
 
 unittest {
-    foreach (schema; [DEBUG_SCHEMA, DEBUG_START_INPUT_SCHEMA, DEBUG_CONTROL_INPUT_SCHEMA])
+    foreach (schema; [DEBUG_SCHEMA, DEBUG_START_INPUT_SCHEMA, DEBUG_CONTROL_INPUT_SCHEMA, BREAKPOINTS_SCHEMA, BREAKPOINTS_INPUT_SCHEMA,
+            DEBUG_STATE_SCHEMA, DEBUG_STATE_INPUT_SCHEMA])
         assert(parseJSON(schema)["type"].str == "object");
     DebugRequest r;
     assert(!readDebugRequest(parseJSON(`{}`), r) && r.seconds == 30 && !r.tests && !r.hasArguments);
@@ -627,6 +900,19 @@ unittest {
             `{"tests": true, "configuration": "a"}`, `{"tests": true, "buildType": "release"}`])
         assert(readDebugRequest(parseJSON(wrong), r), wrong);
 
+    BreakpointCommand b;
+    assert(!readBreakpointCommand(parseJSON(`{}`), b) && b.action == BreakpointCommand.Action.list);
+    assert(!readBreakpointCommand(parseJSON(`{"action": "add", "file": "a.d", "line": 2, "condition": "x"}`), b)
+        && b.action == BreakpointCommand.Action.add && b.place == DebugRequest.Place("a.d", 2, "x"));
+    foreach (wrong; [`{"action": "x"}`, `{"action": 1}`, `{"action": "add"}`, `{"action": "remove", "file": "a.d"}`,
+            `{"action": "add", "file": "a.d", "line": 2, "condition": "$_shell()"}`])
+        assert(readBreakpointCommand(parseJSON(wrong), b), wrong);
+    DebugStateQuery q;
+    assert(!readDebugStateQuery(parseJSON(`{}`), q) && !q.thread && !q.frame);
+    assert(!readDebugStateQuery(parseJSON(`{"thread": 2, "frame": 3}`), q) && q.thread == 2 && q.frame == 3);
+    foreach (wrong; [`{"thread": 0}`, `{"thread": "1"}`, `{"frame": -1}`, `{"frame": 1.5}`])
+        assert(readDebugStateQuery(parseJSON(wrong), q), wrong);
+
     DebugCommand c;
     foreach (i, name; ACTION_NAMES)
         assert(!readDebugCommand(JSONValue(["action": JSONValue(name), "line": JSONValue(7)]), c) && c.action == cast(DebugAction)i && c.line == 7);
@@ -635,6 +921,7 @@ unittest {
 }
 
 unittest {
+    import std.array : replicate;
     import std.conv : to;
     import std.file : remove, tempDir, write;
     import std.path : buildPath;
@@ -752,6 +1039,29 @@ unittest {
     s.update(later);
     assert(answers.length == 7 && last["reason"].str == "step");
 
+    // a breakpoint is added: answered when the debugger has said something about it, or after some seconds
+    immutable size_t before = answers.length;
+    auto added = new Breakpoint();
+    added.isTemporary = true;
+    added.line = 3;
+    s.waitForBreakpoint(newCall(), added, null);
+    s.update(MonoTime.currTime);
+    assert(answers.length == before && s.isWaiting);
+    auto unanswered = BreakpointState(added.id);
+    unanswered.unanswered = true; // reported because of another breakpoint
+    s.onBreakpointStates([unanswered]);
+    s.update(MonoTime.currTime);
+    assert(answers.length == before && s.isWaiting);
+    s.onBreakpointStates([BreakpointState(added.id, 0, true, "app.f")]);
+    s.update(MonoTime.currTime);
+    assert(!s.isWaiting && last["breakpoints"][0]["set"].boolean && last["breakpoints"][0]["owner"].str == "agent"
+        && last["breakpoints"][0]["function"].str == "app.f");
+    s.waitForBreakpoint(newCall(), new Breakpoint(), null);
+    s.update(MonoTime.currTime + 6.seconds);
+    assert(!s.isWaiting && !last["breakpoints"][0]["set"].boolean && last["breakpoints"][0]["message"].str.length
+        && last["breakpoints"][0]["owner"].str == "user");
+    answers = answers[0 .. before];
+
     // a cancelled call isn't answered
     s.wait(newCall(), 30);
     server.receive(`{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": ` ~ to!string(id) ~ `}}`);
@@ -771,6 +1081,16 @@ unittest {
     s.wait(newCall(), 30);
     s.update(later);
     assert(answers.length == 9 && last["exitCode"].integer == 3 && "output" !in last);
+
+    // the program has ended, and the user stops the session before its exit code comes
+    s = new AgentDebugSession("/p", null);
+    s.wait(newCall(), 30, true);
+    s.onState(DebuggingState.stopped, StateChangeReason.exited, null);
+    s.onEnded(false, false, 0);
+    s.onEnded(true, false, 3);
+    s.update(later);
+    assert(last["reason"].str == "exited" && "exitCode" !in last);
+    answers = answers[0 .. $ - 1];
 
     // stopped by the user while it is paused; a debugger that doesn't start
     s = new AgentDebugSession("/p", null);
@@ -801,4 +1121,30 @@ unittest {
     s.update(later);
     assert(answers.length == 12 && last["reason"].str == "debugger_failed" && last["message"].str.length && "exitCode" !in last);
     server.close();
+
+    // debug_state: 150 frames, a long value
+    auto threads = new DebugThreadList();
+    auto thread = new DebugThread();
+    thread.id = 4;
+    thread.name = "T";
+    thread.stack = new DebugStack();
+    foreach (i; 0 .. 150)
+        thread.stack.frames ~= new DebugFrame(frame);
+    foreach (value; ["7", "\u00E4".replicate(600)]) {
+        auto v = new DebugVariable();
+        v.name = "v";
+        v.type = value.length > 1 ? null : "int";
+        v.value = value;
+        if (!thread.stack.frames[120].locals)
+            thread.stack.frames[120].locals = new DebugVariableList();
+        thread.stack.frames[120].locals.variables ~= v;
+    }
+    threads.threads ~= thread;
+    JSONValue state = debugStateResult(threads, 4, 120);
+    assert(state["thread"].integer == 4 && state["frame"].integer == 120 && state["cut"].boolean && "source" in state);
+    assert(state["stack"].array.length == 80 && state["stack"][0]["frame"].integer == 70 && state["stack"][0]["function"].str == "app.f");
+    assert(state["variables"][0]["type"].str == "int" && state["variables"][0]["value"].str == "7" && "cut" !in state["variables"][0]);
+    assert(state["variables"][1]["cut"].boolean && state["variables"][1]["value"].str.length <= 1003 && "type" !in state["variables"][1]);
+    state = debugStateResult(threads, 4, 0);
+    assert(state["stack"].array.length == 100 && !state["variables"].array.length && state["threads"][0]["line"].integer == 5);
 }

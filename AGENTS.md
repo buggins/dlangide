@@ -357,6 +357,7 @@ window opens as usual. Not in the console version.
   (`TerminalWidget.onOutput`), and answers the waiting calls shortly after a stop, as the output can come later than the stop. After the
   timeout the answer is "running". The agent's breakpoints (`Breakpoint.isTemporary`) aren't saved, and are removed when the session ends.
   A refused step or continue comes as `onResponse(ResponseCode.Fail)`. The test needs GDB on Linux.
+  `debug_state` reads through `Debugger.requestFrameInfo`, not `requestDebugContextInfo`: that would change the frame the user sees.
 - Compiler, configuration and build type (`buildoptions.d`): `build` takes them for one build, `run_tests` only the compiler (`BuildChoice`,
   given to `startBuild`), checked when the build starts, since calls wait in a queue. `set_build_options` changes the IDE's selection, all or
   nothing, and not during a build (also an automatic one) or with a dialog open. The configurations are read from the

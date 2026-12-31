@@ -39,6 +39,10 @@ interface McpHost {
     void mcpDebugStart(McpCall call, DebugRequest request);
     /// controls the session that `mcpDebugStart` has started, and answers the call then
     void mcpDebugControl(McpCall call, DebugCommand command);
+    /// lists the breakpoints, or adds or removes one of the agent's in its paused session
+    void mcpDebugBreakpoints(McpCall call, BreakpointCommand command);
+    /// answers with the threads, a stack and the variables of a frame, also of the user's session
+    void mcpDebugState(McpCall call, DebugStateQuery query);
     /// selects the options in the IDE, all or none, and answers the call
     void mcpSetBuildOptions(McpCall call, string projectName, BuildOptions options);
     /// answers the call with the dependencies of a project (null: the startup project)
@@ -236,6 +240,42 @@ final class McpSession {
                 _host.mcpDebugControl(call, command);
         };
         _server.addTool(debugControl);
+
+        McpTool debugBreakpoints = {
+            name: "debug_breakpoints",
+            title: "Breakpoints",
+            description: "Lists the breakpoints in DlangIDE, yours and those of the user, with the number of hits in this session; or adds or"
+                ~ " removes one of yours while the program that you debug is paused. For the start, give them to debug_start.",
+            inputSchema: BREAKPOINTS_INPUT_SCHEMA,
+            outputSchema: BREAKPOINTS_SCHEMA,
+            access: McpAccess.build
+        };
+        debugBreakpoints.run = (McpCall call) {
+            BreakpointCommand command;
+            if (string error = readBreakpointCommand(call.arguments, command))
+                call.fail(error);
+            else
+                _host.mcpDebugBreakpoints(call, command);
+        };
+        _server.addTool(debugBreakpoints);
+
+        McpTool debugState = {
+            name: "debug_state",
+            title: "State of the debugged program",
+            description: "Shows the threads, the stack, and the parameters and local variables of a frame while the debugged program is"
+                ~ " paused, also in a debug session of the user.",
+            inputSchema: DEBUG_STATE_INPUT_SCHEMA,
+            outputSchema: DEBUG_STATE_SCHEMA,
+            access: McpAccess.read
+        };
+        debugState.run = (McpCall call) {
+            DebugStateQuery query;
+            if (string error = readDebugStateQuery(call.arguments, query))
+                call.fail(error);
+            else
+                _host.mcpDebugState(call, query);
+        };
+        _server.addTool(debugState);
 
         McpTool compilers = {
             name: "list_compilers",

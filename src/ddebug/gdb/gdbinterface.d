@@ -508,7 +508,11 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
     /// step out
     int _stepOutRequestId;
     void execStepOut(ulong threadId) {
-        _stepOutRequestId = submitExec("-exec-finish".appendThreadParam(threadId));
+        string command = "-exec-finish".appendThreadParam(threadId);
+        // GDB leaves the selected frame. Before GDB 13 or so, that is the one whose variables were read last
+        if (threadId && !isMagoDebugger && !isLldbDebugger)
+            command ~= " --frame 0";
+        _stepOutRequestId = submitExec(command);
     }
     /// step one machine instruction, into calls (#652); GDB and mago-mi stop with reason end-stepping-range
     void execStepInstruction(ulong threadId) {
@@ -637,6 +641,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             // a condition's note or error first; else why it isn't bound yet (#745)
             if (!st.message.length && !st.bound)
                 st.message = gdbbp.pendingReason;
+            st.unanswered = !gdbbp.number.length && !gdbbp.refused;
             states ~= st;
         }
         if (_callback)
@@ -1842,6 +1847,91 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         }
     }
 
+    // For an AI agent (#807): nothing of the context shown changes, so it has its own requests
+
+    void requestFrameInfo(ulong threadId, int frame, ulong token) {
+        DebugThreadList threads;
+        void answer(string error) {
+            _callback.onFrameInfo(token, threads, threadId, frame, error);
+        }
+        string frameParams() {
+            return " --thread " ~ to!string(threadId) ~ " --frame " ~ to!string(frame);
+        }
+        void readTypes(DebugVariableList variables) {
+            // only types: these values leave out arrays and structs
+            submitRequest(new QueryRequest("-stack-list-variables" ~ frameParams ~ " --simple-values", delegate(MIValue res, string error) {
+                DebugVariableList types = error ? null : parseVariableList(res);
+                if (types && types.length == variables.length)
+                    foreach (i, v; variables.variables)
+                        if (types.variables[i].name == v.name)
+                            v.type = types.variables[i].type;
+                answer(null);
+            }));
+        }
+        void readLocals(DebugFrame target) {
+            // a debugger without -stack-list-variables, as in LocalVariableListRequest
+            submitRequest(new QueryRequest("-stack-list-locals" ~ frameParams ~ " 1", delegate(MIValue res, string error) {
+                target.locals = error ? null : parseVariableList(res, "locals");
+                answer(error);
+            }));
+        }
+        void readVariables(DebugFrame target) {
+            submitRequest(new QueryRequest("-stack-list-variables" ~ frameParams ~ " --all-values", delegate(MIValue res, string error) {
+                if (error) {
+                    readLocals(target);
+                    return;
+                }
+                target.locals = parseVariableList(res);
+                if (target.locals && target.locals.length)
+                    readTypes(target.locals);
+                else
+                    answer(null); // e.g. a function without debug information
+            }));
+        }
+        void readStack(DebugThread thread) {
+            submitRequest(new QueryRequest("-stack-list-frames --thread " ~ to!string(threadId), delegate(MIValue res, string error) {
+                thread.stack = error ? null : parseStack(res);
+                if (error || !thread.stack || !thread.stack.length)
+                    answer(error ? error : "The debugger knows no stack of this thread");
+                else if (frame < 0 || frame >= thread.stack.length)
+                    answer("There is no frame " ~ to!string(frame) ~ ": the thread has " ~ to!string(thread.stack.length));
+                else
+                    readVariables(thread.stack[frame]);
+            }));
+        }
+        submitRequest(new QueryRequest("-thread-info", delegate(MIValue res, string error) {
+            threads = error ? null : parseThreadList(res);
+            if (!threads) {
+                answer(error ? error : "The debugger knows no threads");
+                return;
+            }
+            if (!threads.currentThreadId)
+                threads.currentThreadId = _stoppedThreadId;
+            // not the debugger's current thread: that changes when the user looks at another one
+            if (!threadId)
+                threadId = threads.findThread(_stoppedThreadId) ? _stoppedThreadId : threads.currentThreadId;
+            if (DebugThread thread = threads.findThread(threadId))
+                readStack(thread);
+            else
+                answer("There is no thread " ~ to!string(threadId));
+        }));
+    }
+
+    /// gives the result, or the error (else null), to a delegate
+    private class QueryRequest : GDBRequest {
+        private void delegate(MIValue result, string error) _done;
+        this(string cmd, void delegate(MIValue result, string error) done) {
+            super(cmd);
+            _done = done;
+        }
+        override void onResult() { _done(params, null); }
+        override void onError() {
+            string msg = params ? params.getString("msg") : null;
+            _done(null, msg.length ? msg : command ~ " failed");
+        }
+        override void onOtherResult() { onError(); }
+    }
+
     /**
         The address of an expression (#653): of the memory it points to (`-data-read-memory-bytes` of one byte, which
         takes the expression as an address); where that memory can't be read, the address in its value
@@ -2661,6 +2751,7 @@ unittest {
             results ~= s ~ (hasOthers ? " others" : "") ~ (error is null ? "" : " error " ~ error);
         }
         void onAddress(ulong token, string expression, ulong address, string error) {}
+        void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
         void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
     }
@@ -2750,6 +2841,7 @@ unittest {
 unittest {
     static class Recorder : DebuggerCallback {
         string[] results;
+        DebugThreadList[] infos;
         void onProgramExecutionStatus(ProgramExecution process, ExecutionStatus status, int exitCode) {}
         void onDebuggerMessage(string msg) {}
         void onProgramLoaded(bool successful, bool debugInfoLoaded) {}
@@ -2764,6 +2856,10 @@ unittest {
         void onBreakpointStates(BreakpointState[] states) {}
         void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
+        void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {
+            infos ~= threads;
+            results ~= "frame " ~ to!string(token) ~ " " ~ to!string(threadId) ~ " " ~ to!string(frame) ~ " " ~ error;
+        }
         void onAddress(ulong token, string expression, ulong address, string error) {
             import std.format : format;
             results ~= format("%d %s 0x%x", token, expression, address) ~ (error is null ? "" : " error " ~ error);
@@ -2784,6 +2880,57 @@ unittest {
     auto recorder = new Recorder;
     gdb.setDebuggerCallback(recorder);
     GDBRequest pending(size_t i) { return gdb._requests._pendingRequests[i]; }
+
+    // threads, stack and variables of a frame (#807): one request after the other
+    void reply(string expected, string result, bool ok = true) {
+        GDBRequest r = pending(0);
+        assert(r.command == expected, r.command);
+        gdb._requests._pendingRequests = gdb._requests._pendingRequests[1 .. $];
+        r.params = parseMI(result);
+        if (ok)
+            r.onResult();
+        else
+            r.onError();
+    }
+    enum THREADS = `threads=[{id="2",target-id="T2",frame={level="0",addr="0x2",func="g",args=[]},state="stopped"},`
+        ~ `{id="1",target-id="T1",frame={level="0",addr="0x1",func="f",args=[]},state="stopped"}],current-thread-id="1"`;
+    enum STACK = `stack=[frame={level="0",addr="0x2",func="g",file="a.d",fullname="/a.d",line="7"},frame={level="1",addr="0x3",func="D main"}]`;
+    gdb._stoppedThreadId = 2; // the user looks at the thread 1
+    gdb.requestFrameInfo(0, 1, 5);
+    reply("-thread-info", THREADS);
+    reply("-stack-list-frames --thread 2", STACK);
+    reply("-stack-list-variables --thread 2 --frame 1 --all-values", `variables=[{name="a",arg="1",value="7"},{name="p",value="{x = 3}"}]`);
+    reply("-stack-list-variables --thread 2 --frame 1 --simple-values",
+        `variables=[{name="a",arg="1",type="int",value="7"},{name="p",type="a.P"}]`);
+    assert(recorder.results == ["frame 5 2 1 "] && !gdb._requests._pendingRequests.length);
+    DebugThread found = recorder.infos[0].findThread(2);
+    assert(found.stack.length == 2 && found.stack[1].locals[1].type == "a.P" && found.stack[1].locals[1].value == "{x = 3}");
+    // without -stack-list-variables, and without both
+    foreach (ok; [true, false]) {
+        gdb.requestFrameInfo(2, 0, 5);
+        reply("-thread-info", THREADS);
+        reply("-stack-list-frames --thread 2", STACK);
+        reply("-stack-list-variables --thread 2 --frame 0 --all-values", `msg="Undefined"`, false);
+        reply("-stack-list-locals --thread 2 --frame 0 1", ok ? `locals=[{name="b",value="8"}]` : `msg="No frame"`, ok);
+    }
+    assert(recorder.results[1 .. $] == ["frame 5 2 0 ", "frame 5 2 0 No frame"]);
+    assert(recorder.infos[1].findThread(2).stack[0].locals[0].value == "8");
+    recorder.results = recorder.results[0 .. 1];
+    gdb.execStepOut(2);
+    assert(pending(0).command == "-exec-finish --thread 2 --frame 0");
+    gdb._requests._pendingRequests = null;
+    // what doesn't exist
+    gdb.requestFrameInfo(1, 2, 6);
+    reply("-thread-info", THREADS);
+    reply("-stack-list-frames --thread 1", STACK);
+    gdb.requestFrameInfo(3, 0, 7);
+    reply("-thread-info", THREADS);
+    gdb.requestFrameInfo(1, 0, 8);
+    reply("-thread-info", `msg="broken"`, false);
+    assert(recorder.results[1 .. $] == ["frame 6 1 2 There is no frame 2: the thread has 2", "frame 7 3 0 There is no thread 3",
+        "frame 8 1 0 broken"]);
+    gdb._stoppedThreadId = 0;
+    recorder.results = null;
 
     // an expression whose memory can be read: the block's address
     gdb.requestAddress(1, 0, "&buf[2]", 1);
@@ -2945,6 +3092,7 @@ unittest {
         }
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
+        void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
         void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
     }
@@ -3021,6 +3169,7 @@ unittest {
         void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
+        void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
         void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
         void onVariableAssigned(ulong generation, string id, bool success, string message) {
@@ -3067,6 +3216,7 @@ unittest {
         void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
+        void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
         void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
         void onVariableValues(ulong generation, string[] ids, string[] values) {
@@ -3161,6 +3311,7 @@ unittest {
         void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
+        void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
         void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
     }
@@ -3366,6 +3517,7 @@ unittest {
         void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
+        void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
         void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
     }
@@ -3450,6 +3602,7 @@ unittest {
         void onDisassembly(ulong address, DisassemblyLine[] lines, string error) {}
         void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error) {}
         void onAddress(ulong token, string expression, ulong address, string error) {}
+        void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {}
         void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {}
         void onMemoryWritten(ulong token, ulong address, size_t length, string error) {}
     }

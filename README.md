@@ -311,6 +311,8 @@ Other programs have a configuration file, often in this form:
 | `run_tests` | runs a project's unit tests with `dub test`, also with another compiler; failures with file, line and message |
 | `debug_start` | builds a project and runs its program or its unit tests in the debugger, with breakpoints and other arguments if given, until it stops or ends: where, why, the source around it and what was printed |
 | `debug_control` | continues, steps, runs to a line, pauses or stops the program started with `debug_start`, and answers when it stops again |
+| `debug_breakpoints` | lists the breakpoints with their hits, and adds or removes the agent's own while its program is paused |
+| `debug_state` | the threads, the stack, and the variables of a frame while the program is paused, also in a debug session of yours |
 | `get_errors` | the messages of the last build, without building |
 | `find_definition`, `find_references`, `get_documentation` | for a symbol given by file, line and name |
 | `find_symbol` | types, functions, variables and enum members by name, also in libraries |

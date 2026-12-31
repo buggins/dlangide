@@ -80,6 +80,8 @@ struct BreakpointState {
     string func;
     /// the debugger's error (the breakpoint or its condition was refused) or a note about it, empty if none
     string message;
+    /// the debugger hasn't said yet if it has set it: `bound` is only false for now
+    bool unanswered;
 }
 
 /// a line of a disassembly (#652): an instruction, or the source line (`isSource`) of the instructions after it
@@ -432,6 +434,9 @@ interface Debugger : ProgramExecution {
     /// the address an expression gives in a frame (#653): of the memory it points to, as `-data-read-memory-bytes`
     /// takes it, or its value as a number; answered with `DebuggerCallback.onAddress()` with the same `token`
     void requestAddress(ulong threadId, int frame, string expression, ulong token);
+    /// reads the threads, and the stack and the variables of a frame (#807) without changing the frame shown; `threadId` 0:
+    /// the thread that has stopped. Answered with `DebuggerCallback.onFrameInfo()` with the same `token`
+    void requestFrameInfo(ulong threadId, int frame, ulong token);
     /// reads `length` bytes of memory from `address` (#653); answered with `DebuggerCallback.onMemory()` with the
     /// same `token`
     void requestMemory(ulong address, size_t length, ulong token);
@@ -480,6 +485,9 @@ interface DebuggerCallback : ProgramExecutionStatusListener {
     void onRegisters(ulong token, DebugRegister[] registers, bool hasOthers, string error);
     /// the address of an expression requested with `Debugger.requestAddress()` (#653), or the debugger's error
     void onAddress(ulong token, string expression, ulong address, string error);
+    /// what was requested with `Debugger.requestFrameInfo()` (#807): the thread `threadId` of `threads` has its stack, and the
+    /// frame `frame` its variables; or the debugger's error, null if there is none
+    void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error);
     /// the memory requested with `Debugger.requestMemory()` (#653): the readable parts of the range, in address
     /// order; bytes that aren't in a block can't be read. Empty and the debugger's error if none can be read
     void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error);
@@ -621,6 +629,10 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     void onAddress(ulong token, string expression, ulong address, string error) {
         _callbackDelegate( delegate() { _callback.onAddress(token, expression, address, error); } );
     }
+
+    void onFrameInfo(ulong token, DebugThreadList threads, ulong threadId, int frame, string error) {
+        _callbackDelegate( delegate() { _callback.onFrameInfo(token, threads, threadId, frame, error); } );
+    }
     /// memory (#653)
     void onMemory(ulong token, ulong address, size_t length, MemoryBlock[] blocks, string error) {
         _callbackDelegate( delegate() { _callback.onMemory(token, address, length, blocks, error); } );
@@ -724,6 +736,10 @@ class DebuggerProxy : Debugger, DebuggerCallback {
     /// an expression's address (#653)
     void requestAddress(ulong threadId, int frame, string expression, ulong token) {
         _debugger.postRequest(delegate() { _debugger.requestAddress(threadId, frame, expression, token); });
+    }
+
+    void requestFrameInfo(ulong threadId, int frame, ulong token) {
+        _debugger.postRequest(delegate() { _debugger.requestFrameInfo(threadId, frame, token); });
     }
     /// reads memory (#653)
     void requestMemory(ulong address, size_t length, ulong token) {
