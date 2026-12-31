@@ -396,5 +396,5 @@ Some icons are icons of the JetBrains IntelliJ Platform (Apache License 2.0), se
 [LICENSE_JetBrains_icons.txt](LICENSE_JetBrains_icons.txt).
 
 DlangIDE links [DCD](https://github.com/dlang-community/DCD), which is licensed under the GNU GPL v3, so DlangIDE binaries
-are distributed under the GPL v3 as a whole. For now it uses DCD from [a fork](https://github.com/buggins/DCD) with one more fix. The Windows packages include `GPL-3.0.txt` and `THIRD-PARTY.txt`, which lists all
+are distributed under the GPL v3 as a whole. For now it uses DCD from [a fork](https://github.com/buggins/DCD) with two more fixes. The Windows packages include `GPL-3.0.txt` and `THIRD-PARTY.txt`, which lists all
 included components with their licenses and sources.

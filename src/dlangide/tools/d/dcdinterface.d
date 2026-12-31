@@ -1433,7 +1433,8 @@ void testDCDFailAfterThreadCreation() {
     Log.d("testDCDFailAfterThreadCreation finished");
 }
 
-/// completion for a receiver whose type isn't known, or that is only typed in part, crashed in DCD, and with it the IDE (#929).
+/// completion for a receiver whose type isn't known, or that is only typed in part, crashed in DCD, and with it the IDE (#929);
+/// a space after a name in parentheses, or an import without a module, ended the thread (#934).
 /// If this test crashes: `dub.selections.json` selects an older DCD; `dub upgrade dcd` helps
 unittest {
     string head = "module m;\nstruct S { int x; }\nvoid take(S s) {}\nvoid main() {\n    S s; S* p;\n    ";
@@ -1443,7 +1444,7 @@ unittest {
             cursorPosition: head.length + code.length, kind: RequestKind.autocomplete};
         return complete(request, cache).completions.length;
     }
-    foreach (code; ["(*missing).", "(*missing).x", "cast(S*)p().take(", "s[.take("])
+    foreach (code; ["(*missing).", "(*missing).x", "cast(S*)p().take(", "s[.take(", "if (s ", "take(s ", "scope(exit ", "import :", "import : "])
         completions(code);
     assert(completions("(*p).") > 0 && completions("s.") > 0);
 }
