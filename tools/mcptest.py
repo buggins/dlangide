@@ -541,8 +541,8 @@ def test_debug_evaluate(program):
         big = value("big", maxChildren=8)
         assert big["children"][7]["value"] == "77" and len(big["children"]) == 8 and big["childrenCut"], big
         assert big.get("childCount", 2000) == 2000, big
-        if os.name == "nt":  # a parameter: a pointer to the array
-            assert value("(*big)[7]")["value"] == "77"
+        if os.name == "nt":  # in DMD's programs a parameter is a pointer to the array
+            assert value("(*big)[7]" if big["type"].endswith("*") else "big[7]")["value"] == "77", big
         else:
             assert value("big.ptr[7]")["value"] == "77" and "a.ptr[7]" in value("big[7]")
         for name in "app.sharedNumbers", "sharedNumbers":
@@ -556,21 +556,26 @@ def test_debug_evaluate(program):
         assert "children" not in value("none") and "children" not in value("nothing", depth=3)
         # texts
         assert "a " in value("text")["value"] and "children" not in value("text", depth=3)
+        for name in ["longText"] + (["*longText"] if os.name == "nt" and value("longText")["type"].endswith("*") else []):
+            assert "children" not in value(name) and "abcdef" in value(name)["value"], value(name)
         text = value("longText")
         assert len(text["value"]) >= 1500 or text["cut"], text
-        # parameters that are `ref` or `in`
+        # parameters that are `ref` or `in`; the debuggers don't find `ref` in LDC's programs
+        def missing(shown):
+            return "optimized out" in str(shown) or shown == "D0014: Symbol not found"
+
         assert call("debug_control", action="stop")["state"] == "ended"
         stop = call("debug_start", breakpoints=[{"file": "source/app.d", "line": 10}, {"file": "source/app.d", "line": 21}])
         assert stop["line"] == 10, stop
         for name in "refNumbers", "inNumbers":
             numbers = value(name)
-            if "optimized out" not in str(numbers):  # LDC, for `ref`
+            if name == "inNumbers" or not missing(numbers):
                 assert [e["value"] for e in numbers["children"]] == ["7", "8", "9"], numbers
         for name, text in ("inText", "const"), ("refText", "by ref"):
             shown = value(name)
-            assert "optimized out" in str(shown) or text in shown["value"] and "children" not in shown, shown
+            assert name == "refText" and missing(shown) or text in shown["value"] and "children" not in shown, shown
         point = value("*refPoint" if os.name == "nt" else "refPoint")  # a pointer for mago-mi
-        assert "optimized out" in str(point) or children(point)["y"]["value"] == "2", point
+        assert missing(point) or children(point)["y"]["value"] == "2", point
         assert call("debug_control", action="continue")["line"] == 21
         # the session goes on; then there is nothing to evaluate
         assert call("debug_state")["variables"]

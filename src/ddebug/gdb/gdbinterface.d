@@ -2102,7 +2102,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 return isDDynamicArrayType(unqualifiedType(obj.type)) ? -1 : shownChildCount(unqualifiedType(obj.type), obj.numChild);
             // Windows x64: a string parameter
             immutable string type = unqualifiedType(obj.type);
-            if (type.endsWith("*") && isDStringType(unqualifiedType(type[0 .. $ - 1])))
+            if (isDStringType(type) || (type.endsWith("*") && isDStringType(unqualifiedType(type[0 .. $ - 1]))))
                 return 0;
             // mago-mi counts only up to 1000 elements and one for the rest
             return obj.numChild > 1000 ? magoArrayLength(obj.type) : shownChildCount(obj.type, obj.numChild);
