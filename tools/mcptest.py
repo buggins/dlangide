@@ -490,12 +490,13 @@ def test_debug(program):
         # breakpoints: one more, the same one again, and without both
         marks = call("debug_breakpoints")["breakpoints"]
         assert [(b["line"], b["owner"], b["set"]) for b in marks][0] == (3, "agent", True) and marks[0]["hits"] == 1, marks
-        added = call("debug_breakpoints", action="add", file="source/calc.d", line=5)["breakpoints"]
-        assert len(added) == 1 and added[0]["set"] and added[0]["line"] == 5, added
-        assert "condition stays" in call("debug_breakpoints", action="add", file=lib, line=5, condition="x == 1")["breakpoints"][0]["message"]
+        # (line 11 of app.d: every compiler has code for it, unlike for the last line of a function)
+        added = call("debug_breakpoints", action="add", file="source/app.d", line=11)["breakpoints"]
+        assert len(added) == 1 and added[0]["set"] and added[0]["line"] == 11, added
+        assert "condition stays" in call("debug_breakpoints", action="add", file=source, line=11, condition="x == 1")["breakpoints"][0]["message"]
         assert "no breakpoint" in call("debug_breakpoints", action="remove", file=lib, line=2)
         assert "no file" in call("debug_breakpoints", action="add", file="none.d", line=2)
-        assert 5 not in [b["line"] for b in call("debug_breakpoints", action="remove", file=lib, line=5)["breakpoints"]]
+        assert 11 not in [b["line"] for b in call("debug_breakpoints", action="remove", file=source, line=11)["breakpoints"]]
         assert "still runs" in call("debug_start")
         assert "debug_control" in call("build")
         stop = call("debug_control", action="step_over")
