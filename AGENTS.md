@@ -15,9 +15,10 @@ live in the sibling directory `../dlangui` (see `../dlangui/AGENTS.md` for the D
 - Author: Vadim Lopatin (`buggins`). Repository: https://github.com/buggins/dlangide. License: Boost 1.0.
 - GitHub collaborators: `dmi7ry`, `shiche`, `GrimMaple`, `and3md` (plus owner `buggins`).
   GrimMaple did the most recent maintenance (2023: dlangui 0.10.3 port, DCD bump, logger fix).
-- Maintained again since Nov 2026 (releases v0.9.0 to v0.12.0); before that mostly dormant from early 2024.
+- Maintained again since Nov 2026 (releases since v0.9.0); before that mostly dormant from early 2024.
   Issue #437 (2026-08) asks about a new maintainer, or moving the repo to the `dlang-supplemental` org.
-- Current version: **v0.12.0** (tagged 2026-12-26 on f6eff97, annotated tag, release issue #795, PRs #796 and #798; v0.11.2 2026-11-27 on 60a6733, release issue #619, PR #620; v0.11.1 on 9da19c3; v0.11.0 2026-11-25 on 09ada5b; v0.10.0 2026-11-22, v0.9.0 2026-11-09).
+- Current version: **v0.16.0** (tagged 2026-12-30 on 80f53eae, annotated tag, release issue #912, PR #913; v0.15.0 2026-12-30 on 1ba46f44 (#898, PR #899);
+  v0.14.0 2026-12-29 on a092c615 (#867, PR #868); v0.13.0 2026-12-28 on d4ede6b8 (#832, PR #833); v0.12.0 2026-12-26 on f6eff97 (#795, PRs #796 and #798); v0.11.2 2026-11-27 on 60a6733, release issue #619, PR #620; v0.11.1 on 9da19c3; v0.11.0 2026-11-25 on 09ada5b; v0.10.0 2026-11-22, v0.9.0 2026-11-09).
   Old tag `v0.8.19` (`94ee171`, 2024-03-12) is not on `master` (only a dlangui dependency bump).
 - Release process: an issue with the notes and a PR bumping `views/VERSION` (no trailing newline); after the merge an
   annotated tag `vX.Y.Z` (message `vX.Y.Z`) on the merge commit, then `gh release create vX.Y.Z --verify-tag
@@ -31,7 +32,8 @@ Features:
 - DCD-based autocompletion, go-to-definition and doc comments on hover. DCD is embedded as a library, not run as a separate process.
 - GDB/MI-based debugger: breakpoints, stack, locals and watch panels. mago-mi on Windows.
 - New project, file and folder wizards
-- Search in files
+- Search in files, Rename Symbol, formatting with dfmt, Organize Imports
+- MCP server for AI agents (`--mcp`)
 - DMD `-profile` `trace.log` viewer
 - Settings dialogs and configurable keyboard shortcuts
 - Light, dark and console themes. Runs in text-mode consoles with the `console` config.
@@ -89,7 +91,7 @@ Baseline on 2026-11-28 with LDC 1.36.0 and DUB 1.36.0 on Linux (WSL2):
 | Command | Result |
 |---|---|
 | `dub build` | OK, no deprecation warnings (the DlangIDE sources have none since #439) |
-| `dub test` | OK, "12 modules passed unittests" |
+| `dub test` | OK, "90 modules passed unittests" (v0.16.0) |
 
 Dependencies (`dub.json`):
 - `dlangui`: a version dependency from code.dlang.org, `"~>0.33.0"` (#856, 2026-12-29: no crash without OpenGL; `~>0.32.0` since #824: two-step shortcuts, key codes, `SyntaxSupportBase`; `~>0.31.1` since #793: Save As after a rename; `~>0.31.0` since #767: atomic settings saves, empty-object crash; `~>0.30.1` since #719: vsync; `~>0.30.0` since #712: settings file fixes; `~>0.29.0` since #651: grid cell editing; `~>0.28.0` since #637; `~>0.27.0` since #633; `~>0.26.0` since #629, PR #631; `~>0.25.1` since #623, PR #624; `~>0.25.0` since #621; `~>0.24.0` since #617; `~>0.23.0` since #610, PR #612; `~>0.22.0` since #594, PR #595), also in
@@ -105,6 +107,11 @@ Dependencies (`dub.json`):
   `"dcd": "0.19.4"` wins without a warning: run `dub upgrade` once (the selection then names the repository and commit).
   dub needs `git` on the PATH to fetch it (#748), also for `dub run dlangide` since v0.12.0, which was released with
   this pin: the README says so (#797). When a DCD release replaces the pin, remove that from the README.
+- `dfmt` `~>0.15.2` as a library (#126). Workarounds for bugs in dfmt 0.15.2 and libdparse 0.25.1 are listed in #910, with the upstream
+  PRs: remove them when releases with the fixes are out.
+- D-Scanner and DUB are used as programs, not as libraries (checked in Dec 2026: #914, #228).
+- CI has no `dub.selections.json`, so it takes the newest dlangui of the range (0.33.1), which can differ from your local selection:
+  run `dub test` with that one too.
 - Version identifiers:
   - `EmbedStandardResources` (all platforms)
   - `freetype` configuration (#519): `USE_FREETYPE` on Windows. Until #519 it was set for every Windows build, but FreeType never loaded (dlangui #825, fixed by dlangui PR #826), so Windows always used Win32 GDI fonts.
@@ -136,6 +143,12 @@ or it points to a `../dlangui` next to the worktree.
 - Menus work with posted clicks: Workspace refresh is Project > Refresh workspace items (Ctrl+R can't be sent),
   save is File > Save file, close is Window > Close document; the close dialogs take Enter (Save) and Tab.
 
+**Tests of the MCP server** (`tools/mcptest.py <program> [tests]`, CI: Linux and Windows; all tests without names):
+- On Linux they take a few minutes; groups of tests can run at the same time. A new tool must be added to `test_allowed`, a new test to `main()`.
+- They need `dub` and a compiler; run them also with DMD 2.100.2 and the DUB that comes with it (1.29): it has fewer options.
+- Windows CI checks the sources out with CRLF line ends: test copies on Windows need them too. Programs there print `\r\n`.
+- macOS has a linked temporary folder: `TMPDIR` set to a symbolic link shows such problems of `dub test` on Linux.
+
 Runtime requirements:
 - SDL2, FreeType, fontconfig and OpenGL shared libraries (posix default config)
 - `dub` and a D compiler (dmd, ldc2 or gdc) on `PATH` to build projects
@@ -156,7 +169,7 @@ src/dlangide/
 src/ddebug/              debugger abstraction + GDB/MI implementation (independent of dlangide.*, uses dlangui logger)
 src/ddc/lexer/           old hand-written D tokenizer/lexer (used by syntax highlighting / smart indent)
 views/
-  VERSION                version string (`v0.11.2`), bumped by hand before tagging
+  VERSION                version string (`v0.16.0`, no newline), bumped by hand before tagging
   resources.list, console_resources.list   resources embedded in the executable
   res/                   ide_theme_default.xml, ide_theme_dark.xml, console_ide_theme_*.xml, mdpi/ + hdpi/ icons,
                          i18n/{en,ru,de,es,cs}.ini
@@ -202,12 +215,12 @@ Other modules:
 | `shortcutpresets.d` | Presets of shortcuts (#818): `views/res/shortcuts/*.json`, listed in `views/shortcut_presets.list` (a new one needs only these two), and the user's in `<settings>/shortcuts`. They list only what differs from the default; an action loses a default key that a preset uses for another one. A unittest in `frame.d` checks them all: after changing a default shortcut, look there. `DebugStartOrContinue` (F5 with the debugger) exists for them. |
 | `dsourceedit.d` | `DSourceEdit : SourceEdit`: D editor with breakpoints, bookmarks, completion popup (`CompletionPopupMenu`), tooltip docs, the preview of a definition while Ctrl is held with the mouse over a name (#112, `updateDefinitionPreview`; a tooltip, because a popup would take the click of Ctrl+click; the window hides tooltips at each key and mouse movement, so it is shown again) |
 | `wspanel.d` | `WorkspacePanel : DockWindow`: project tree (`TreeWidget`); expanded nodes (projects, folders, library groups) are saved in the workspace settings by file name or group id and restored after each reload (#762); `selectItem` expands the collapsed ancestors (`expandAncestors`) and saves their state |
-| `outputpanel.d` | `OutputPanel : DockWindow`: tabs with `CompilerLogWidget` (clickable errors), search results, and on posix only (`ENABLE_INTERNAL_TERMINAL`) the internal terminal |
+| `outputpanel.d` | `OutputPanel : DockWindow`: tabs with `CompilerLogWidget` (clickable errors), search results, and the internal terminal |
 | `autobrackets.d` | Automatic closing brackets (#271; setting `editors/textEditor/autoCloseBrackets`, on): the rules and edits without the widget, for the unittests: `isCodeBracket` (highlights the text up to the caret with a new syntax support: no closing in strings, character literals, comments, or files without syntax highlight), `canCloseBefore`, `AutoClosedBrackets` (the automatic pairs the caret is in, moved by `onContentChange`, dropped by `handleEditorStateChange` when the caret leaves them: typed over, deleted by Backspace in an empty pair), brackets around a selection, Enter in `{}`. Applied by `DSourceEdit.handleBracketKey` and its `InsertNewLine`/`DelPrevChar` actions, each as one undo step |
 | `errorspanel.d` | `ErrorsWidget`: the Errors tab (#27, View > Errors): the errors, warnings and deprecations of the last build (`parseBuildIssue`; `parseBuildLogMessage` reads the DMD/LDC and the GDC format, also for the compiler log's colors and clicks, #782; columns are bytes with DMD/LDC and as displayed with GDC, `columnToIndex`; a message in a string mixin at the line of its outermost `mixin` in the file), counts, `TreeGridWidget` (file > line:column, kind, message); filled when a build ends (`IDEFrame.updateBuildIssues`, with the Workspace Explorer's file marks), selected if it failed with errors, emptied when the next one starts. Messages of packages dub reports as up to date stay (`issuesStillValid`, `BuildIssue.targets`; if the build failed, also those of packages it didn't get to): the compiler doesn't repeat them; only if the project file, configuration, build type, compiler and dub parameters and `dub.selections.json` are the same (`_buildIssueSettings`). F8 / Shift+F8 go to the next/previous error (all messages if there are no errors). Editors mark the lines (`DSourceEdit.setBuildIssues`, dlangui's `LineIconType.error`): the marks move with edits, and an issue opens at its mark's line. An issue's line is the file's: the texts at the start of a build are kept in `BuildFileChanges`, and `lineAfterEdits` finds the line in the file and the editor's text when it ends; a save stores the marks' lines, a reload looks them up again (`lineDeleted`: the line is gone, no mark). A rename updates the issues' file names (`IDEFrame.buildIssuesMoved`). `DSourceEdit.drawIssueUnderlines` underlines their places (#783, `underlinedRange`; not in lines edited since the build, `BuildIssue.lineText`), after the text because only then all wraps are known; the tooltip over them and over the margin is the window's (`scheduleIssueTooltip`, `createTooltip`: dlangui's hover timer doesn't run in the margin, and a popup would take the next click) |
 | `buildchanges.d` | `BuildFileChanges` (#785, `IDEFrame._buildChanges`): files edited, renamed or removed while a build runs: the texts the compiler read, by the files' current names, and the renames and removals, applied to the messages when the build ends (`updateBuildIssues`) |
 | `frame.d`, automatic build | The setting `common/autoBuild` (#784, off by default): `IDEFrame.onTextSaved` starts `_autoBuildTimer`; `startAutoBuild` builds the startup project with its own `Builder` and timer, not as the frame's background operation (that disables Find, Run, Save All...). No tab switch, no jump to the first error; not while a program runs or is debugged. A manual build or run waits for it (`_afterAutoBuild`; the actions that start another are disabled meanwhile); closing the workspace or the window abandons it (`Builder.abandon`: killing dub would leave the compiler running) |
-| `terminal.d` | `TerminalWidget` + `TerminalDevice` (pty-based VT emulation for program/debuggee I/O, posix) |
+| `terminal.d` | `TerminalWidget` + `TerminalDevice` (VT emulation for program/debuggee I/O: a pty on posix, a pseudo console on Windows, `ddebug/common/conpty.d`) |
 | `searchPanel.d` | `SearchWidget`: find in files |
 | `referencespanel.d` | `ReferencesWidget`: the References tab of Find References (#747): status line, Stop, `TreeGridWidget` (file > line, code, enclosing function; unresolved candidates in their own group) |
 | `calltreepanel.d` | `CallTreeWidget`: the Call Tree tab (#757, Navigate menu and editor context menu, Ctrl+Alt+H): the callers of the symbol at the caret, one row per function (lines of its calls, code of the first), `TreeGridWidget` with lazy children (a row's callers are searched when it is first expanded); recursive calls, constructors, destructors, unittests and uses outside functions are leaves; Enter and a double click open the call (`CallTreeGrid`), also on rows with children |
@@ -215,6 +228,9 @@ Other modules:
 | `renamefile.d` | `FileRename`: Workspace Explorer's Rename for files (#761, file context menu, F2 while the explorer has the focus): a plain file is renamed at once; for a D module (`.d`/`.di` under a source folder, not `package.d`) the workspace's D files are scanned for its declaration and imports, the question gives the counts and warnings (qualified uses of a module without a package, mentions in strings, unreadable files, the project file naming the old file), every file is checked again, then the file is renamed on disk (an open editor is saved under the new name: tab, project item, breakpoints and bookmarks follow, `IDEFrame.editorFileChanged`, shared with Save As) and the other files are edited like Rename Symbol's. `moveAs` makes it a Move (#328, `IDEFrame.moveProjectItem`, file context menu of a D module under a source folder): the module's new full name is typed, the new path is that name under the same source folder (`modulePath`), its folders are created (removed again if the move fails); refused when the module declares a name that isn't its path, when another module's name clashes with the new one (`moduleNamesClash`: the same name, or a package of it, or it a package of the new one; a `package.d` only by the same name or a package of it), when a folder on the way exists in another letter case (`caseMismatch`), or when the new path is in a nested source folder (of any project: names and source folders come from all the workspace's source folders); an unreadable file's name for the clash check comes from its path; the question shows the paths in the source folder, on two lines |
 | `renamescope.d` | `projectsRelatedTo` (#778): the workspace projects a Rename or Move of a module or package scans, changes and checks for clashes: those that use its project (DUB dependencies named in the project file, also in configurations and subpackages, or in `dub.selections.json`; an import path or `-I` flag in the other's source folder; a source folder in common; the files are read from disk each time), directly or not, and the projects these use. `IDEFrame.renameSourceFiles` gives the other projects' files as `FileRename.otherFiles`: the question only counts their imports of the old name |
 | `renamefolder.d` | `FolderRename` (a `FileRename`): Rename for folders (#289, folder context menu, F2). A folder under a source folder is a package: the start of its modules' names changes in their declarations, imports and qualified uses (not for a top-level package); refused when the folder is or holds a source folder, when a module outside the folder belongs to the package, when a file in it declares another module or can't be read, when the new package name is taken, or when the new name is no identifier and the package is used. A failed editor save moves everything back. The folder is renamed on disk, open editors of its files are saved under the new paths; tabs, breakpoints, bookmarks, expanded folders and recently closed files follow (`IDEFrame.startFolderRename`). Other folders are renamed at once (asked if the project file names them). Move (#328, folder context menu of a package): a new full package name, the folder moves under the same source folder (created folders removed again on failure), clashes checked with `moduleNamesClash`, a package can't move into itself. `movableName` decides which items have Move (D modules except `package.d`, packages; path parts without dots, identifiers); `moduleNameOf` gives a file's module name |
+| `format.d` | Format document and Format selection (#126): `d/formatcode.d` on the editor's text |
+| `imports.d` | Organize imports, Add missing import, Sort imports (#902): the module is searched in the DCD thread (`d/importsearch.d`), the text is changed by `d/importedit.d`; a list at the caret if several modules have the name |
+| `dsourceedit.d`, `performEdits` | Several edits as one step for Undo and Redo (`UndoStep`); breakpoints, bookmarks and the caret stay at their code. `reloadChangedFile` does the same when an agent's tool has changed an open file |
 | `opentype.d` | `OpenTypeDialog`: Open Type (#750, Navigate menu, Ctrl+Shift+T): a filter and a `TreeGridWidget` of the matching types (kind icon, name, module, file:line; at most 500 rows), the types opened in this run while the filter is empty |
 | `quickoutline.d` | `QuickOutlineDialog`: Quick Outline (#128, Navigate menu, Ctrl+Shift+F12): a filter and a tree of the current D file's declarations (`d/outline.d`, parsed when it opens); the declaration at the caret is selected, the filter keeps matches with their parents and selects the best one; Enter (also on items with children) or a double click on a leaf moves the caret there. `OutlineTree` (also the panel's): a selection focuses its row only while the tree has the focus, so the editor and the filter keep it |
 | `outlinepanel.d` | `OutlinePanel : DockWindow`: the Outline panel (#266, View > Outline; right side, hidden by default; shown state and "Sort by name" saved in `uiState`): the current D file's declarations, collected on the DCD thread (`DCDInterface.outline`) when the tab changes and 500 ms after the last edit; follows the caret, a click moves the caret, Enter also focuses the editor; collapsed items stay collapsed across updates (per file, by keys of parent/label) |
@@ -286,7 +302,7 @@ Files changed by other programs (#621/#622, #623/#624; dlangui's external change
 - `extprocess.d`: `ExternalProcess` plus background reader threads. It is a custom process wrapper that predates `std.process.pipeProcess` use.
 
 Program execution without the debugger: `ddebug/common/nodebug.d`, `ProgramExecutionNoDebug`.
-It runs in the internal terminal on posix, or in an external terminal (`terminal/executable` setting, default `xterm`).
+It runs in the internal terminal (Windows: ConPTY, Windows 10 1809+), or in an external terminal (`terminal/executable` setting, default `xterm`).
 `tools/disowntty` helps with that.
 
 ### Debugger (`src/ddebug/`)
@@ -323,11 +339,10 @@ window opens as usual. Not in the console version.
   2025-11-25/2025-06-18 (`initialize`). A tool gets an `McpCall` and answers it with `succeed` or `fail`, at once or
   later; nothing is sent for a cancelled call. `progress` sends only if the client gave a progress token.
 - `session.d`: messages are handled in the UI thread; the tools are added here. The IDE side is `McpHost` (`IDEFrame`).
-- What the user allows (`McpAccess`: `read` or `build`): a tool names the one it needs, with `read` it's marked as read-only. The lowest one
+- What the user allows (`McpAccess`: `read`, `build` or `edit`): a tool names the one it needs, with `read` it's marked as read-only. The lowest one
   of the setting `mcp/allow`, `--mcp-allow` and, with `--settings-dir`, the user's own setting counts, for each request
   (`IDEFrame.mcpAllowed`). The setting is read from its file (`workspace/mcpallow.d`), as another IDE can change it; anything damaged
-  means `read`. A call that waits is checked again before it starts (`McpCall.refused`). A level for tools that change files comes
-  with the first such tool (#854).
+  means `read`. A call that waits is checked again before it starts (`McpCall.refused`).
 - `tools.d`: results and output schemas. `Workspace.projects` contains the DUB packages too (`isDependency`).
 - `build` (`IDEFrame.mcpBuild`): calls wait in `_mcpBuilds` until no other build or task runs, one at a time. It saves all
   files first (`saveAllForAgent`: no questions or message boxes) and fails if one was changed on disk too, or during a debug
@@ -353,6 +368,11 @@ window opens as usual. Not in the console version.
   `FileOutline`, not for the Outline panel.
   `overview` (`tools/d/overview.d`): the public declarations of modules, shortened in steps (`OverviewContent`) until the answer isn't longer than `MAX_SOURCE`.
   `readChangedFiles` in `DCDInterface`: DCD itself doesn't notice changes of modules that are imported only indirectly.
+- `check` (`builders/check.d`): `dub describe`, then the compiler without writing files. `lint` (`lint.d`): D-Scanner as a program.
+- Tools that change files (`edit`): `set_dependency` (`dependencies.d`), `add_import` and `sort_imports` (`imports.d`), `format` (`format.d`),
+  `rename_symbol` and `rename_module` (`rename.d`, on `d/renamesymbol.d`, `d/renamechecks.d`, `d/renamemodule.d`). Only files in the folders of the
+  workspace's projects that were there when it was opened (`folders.d`, #886), and none with unsaved changes. The renames show the places first
+  and then change all files or none. Files that aren't valid UTF-8 are refused, not damaged (#903).
 - `ui/mcpstatus.d`: the icon in the status line (#843), green while a call runs and for half a second after it. The tooltip has the
   client's name (`McpServer.onChange`) and the last tool.
 - When the client closes the connection, the IDE closes, but stays open with unsaved changes. It waits for an open modal
@@ -409,6 +429,12 @@ window opens as usual. Not in the console version.
   out. `symbolPathAt` gives the innermost declaration at a position, `filterOutline` the matches (ranked like Open
   Type) with their parents. libdparse tokens of keywords and operators have no text: their end comes from
   `str(type)`.
+- `d/parsecode.d` (#907): `codeTokens` and `parseCode`, to be used instead of libdparse's `getTokensForParser` and `parseModule` for text that can be
+  half-typed: libdparse 0.25.1 reads behind the end of code such as `alias f = delegate`. Tokens are added after the text, so ignore those from
+  `codeEnd()` on. DCD parses the text itself, without this.
+- `d/formatcode.d` (#126): dfmt with an own `.editorconfig` reader. The result is only used if nothing but spaces and line breaks differs.
+- `d/importedit.d`, `d/importsearch.d` (#854, #902): adds and sorts imports at module level as pure functions; finds the modules that have a name.
+- `d/classhierarchy.d` (#854): derived classes and overriding methods, for `find_derived`.
 - `d/typeindex.d`: Open Type (#750): `collectTypes` lists the classes, interfaces, structs, unions, named enums,
   templates (also eponymous `enum`/`alias` templates), mixin templates and aliases of a file, parsed with libdparse
   (not DCD's module cache: lines come straight from the tokens, no semantic step); declarations inside functions,
@@ -450,4 +476,5 @@ window opens as usual. Not in the console version.
 - `src/dlangide.d` has a lot of commented-out test code (`USE_WIN_DEBUG`, `USE_GDB_DEBUG`, lldb tests).
 - A debug build writes `dcd.log` to the current directory. It is gitignored as `*.log`.
 - The `ddc/lexer` tokenizer duplicates functionality now available in libdparse and dlangui (`dmlhighlight`).
-- The Mono-D, VisualD and Inno Setup project files are stale.
+- The Mono-D and VisualD project files are stale.
+- DMD 2.100.2 on Windows: the IDE crashed a few times in the MCP tests while closing (#871, open).
