@@ -1441,6 +1441,9 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         string varObj; // the variable object's name in GDB
         string expr;   // a D expression for its value, null if there is none (base class parts)
         string type;
+        string base;   // what the names of its fields are added to: for the part of a base class the object (#923)
+        /// for the part of a base class: the names in the derived classes. `c.name` is one of those, not a field of the part
+        string[] hiding;
     }
     /// variable objects of the current variables, by `DebugVariable.id`
     private VarObjInfo[string] _varObjects;
@@ -1560,7 +1563,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 return;
             }
             _rootVarObjects ~= obj.name; // deleted with the locals' ones
-            _varObjects[_var.id] = VarObjInfo(obj.name, _var.name, obj.type);
+            _varObjects[_var.id] = VarObjInfo(obj.name, _var.name, obj.type, fieldBase(_var.name));
             _var.value = obj.value;
             _var.type = obj.type;
             _var.numChildren = shownChildCount(obj.type, obj.numChild);
@@ -1581,9 +1584,10 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         override void onOtherResult() { onError(); }
     }
 
-    /// the number of children shown for a variable object: strings are shown as text
+    /// the number of children shown for a variable object: strings are shown as text, except `ref` parameters: GDB evaluates
+    /// them to an address, their text can be seen at the child `ptr`
     private static int shownChildCount(string type, int numChild) {
-        return isDStringType(type) ? 0 : numChild;
+        return !type.endsWith("&") && isDStringType(unqualifiedType(type)) ? 0 : numChild;
     }
 
     /// `-var-create` for a local of the frame
@@ -1602,7 +1606,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             if (obj.name.length) {
                 if (_generation == _varGeneration) {
                     _rootVarObjects ~= obj.name;
-                    _varObjects[_var.id] = VarObjInfo(obj.name, _var.name, obj.type);
+                    _varObjects[_var.id] = VarObjInfo(obj.name, _var.name, obj.type, fieldBase(_var.name));
                     _var.numChildren = shownChildCount(obj.type, obj.numChild);
                     _var.editable = isAssignableVarObj(obj.type, obj.numChild); // (#651)
                     if (_var.type.empty)
@@ -1633,10 +1637,10 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         }
         VarObjInfo info = *p;
         // GDB lists a dynamic array as its length and pointer; mago-mi lists its elements (#639)
-        if (isDDynamicArrayType(info.type) && !isMagoDebugger)
+        if (isDDynamicArrayType(unqualifiedType(info.type)) && !isMagoDebugger)
             submitRequest(new ArrayLengthRequest(threadId, frame, id, info));
         else
-            submitRequest(new VarListChildrenRequest(id, info.varObj, info.expr, false));
+            submitRequest(new VarListChildrenRequest(id, info, false));
     }
 
     /// assigns an expression to a variable with `-var-assign` (#651); the caller requests the context again after a
@@ -2326,7 +2330,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             string[] hiding = _hiding.get(v, null);
             foreach (c; objects) {
                 immutable bool isElement = elements || isIndex(c.exp);
-                DebugVariable child = childVariable(c, null, isElement ? v.expr : v.id, elements);
+                DebugVariable child = childVariable(c, null, isElement || isPointerTarget(c.exp) ? v.expr : v.id, elements);
                 child.numChildren = childCount(c);
                 child.id = child.expr.length ? fieldBase(child.expr) : isElement ? null : v.id;
                 if (isAccessGroup(child))
@@ -2357,11 +2361,6 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         /// GDB lists the fields of a C++ class below `public`, `protected` and `private`
         private bool isAccessGroup(DebugVariable v) {
             return !isMagoDebugger && !v.type.length && !v.value.length && (v.name == "public" || v.name == "protected" || v.name == "private");
-        }
-
-        /// `p` for `*p`: GDB rejects some field names after parentheses (`(*p).name`), and `p.name` is the same field
-        private static string fieldBase(string expr) {
-            return expr.length > 1 && expr[0] == '*' && operandExpr(expr[1 .. $]) == expr[1 .. $] ? expr[1 .. $] : expr;
         }
     }
 
@@ -2574,7 +2573,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
     /// true if GDB shows a value in a short form (`{...}` for a compound value, a D string as length and pointer, a
     /// dynamic array's elements in brackets): its full value is read with `-data-evaluate-expression`
     private static bool isShortValue(string value, string type, int numChild) {
-        return value == "{...}" || isDStringType(type) || (numChild > 0 && value.startsWith("["));
+        return value == "{...}" || isDStringType(unqualifiedType(type)) || (numChild > 0 && value.startsWith("["));
     }
 
     /// a child of `-var-list-children`; `elements`: the parent is an artificial array of a dynamic array's elements
@@ -2589,7 +2588,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         } else {
             v.name = c.exp;
             v.id = parentId ~ "." ~ c.exp;
-            if (parentExpr && c.exp.startsWith("*"))
+            if (parentExpr && isPointerTarget(c.exp))
                 v.expr = "*" ~ operandExpr(parentExpr);
             else if (parentExpr && isIdentifier(c.exp))
                 v.expr = operandExpr(parentExpr) ~ "." ~ c.exp;
@@ -2606,26 +2605,42 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
     class VarListChildrenRequest : GDBRequest {
         private ulong _generation;
         private string _id;
-        private string _expr;
+        private VarObjInfo _parent;
         private bool _elements;
         /// true if the array has more elements than listed (a dynamic array's artificial array is shortened)
         bool forceMore;
         /// `elements`: the children are the elements of an array (artificial for a dynamic array)
-        this(string id, string varObj, string expr, bool elements) {
+        this(string id, VarObjInfo parent, bool elements) {
             _generation = _varGeneration;
             _id = id;
-            _expr = expr;
+            _parent = parent;
             _elements = elements;
-            command = "-var-list-children --all-values " ~ varObj ~ " 0 " ~ to!string(MAX_VARIABLE_CHILDREN);
+            command = "-var-list-children --all-values " ~ parent.varObj ~ " 0 " ~ to!string(MAX_VARIABLE_CHILDREN);
         }
         override void onResult() {
             if (_generation != _varGeneration)
                 return;
             DebugVariable[] children;
-            foreach (c; parseVarChildren(params)) {
-                DebugVariable v = childVariable(c, _id, _expr, _elements);
+            MIVarObj[] objects = parseVarChildren(params);
+            foreach (c; objects) {
+                immutable bool isElement = _elements || isIndex(c.exp);
+                DebugVariable v = childVariable(c, _id, isElement || isPointerTarget(c.exp) ? _parent.expr : _parent.base, _elements);
                 v.editable = isAssignableVarObj(c.type, c.numChild); // (#651)
-                _varObjects[v.id] = VarObjInfo(c.name, v.expr, c.type);
+                auto info = VarObjInfo(c.name, null, c.type);
+                if (_parent.hiding.canFind(c.exp)) {
+                    v.expr = null; // the expression is a field of the derived class
+                } else if (v.expr.length) {
+                    info.expr = v.expr;
+                    info.base = fieldBase(v.expr);
+                } else if (!isElement && _parent.base.length) { // the part of a base class: its fields are read through the object
+                    info.base = _parent.base;
+                    info.hiding = _parent.hiding.dup;
+                    foreach (sibling; objects)
+                        info.hiding ~= sibling.exp;
+                }
+                if (!info.expr.length && !isMagoDebugger)
+                    v.numChildren = c.numChild; // a text that can't be read: at least its length and pointer
+                _varObjects[v.id] = info;
                 // mago-mi's values are complete (#639)
                 v.valueIncomplete = v.expr && !isMagoDebugger && isShortValue(c.value, c.type, c.numChild);
                 children ~= v;
@@ -2656,7 +2671,8 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         }
         override void onResult() {
             string value = params ? params.getString("value") : null;
-            if (value.length)
+            // for a `ref` parameter GDB may give only its address
+            if (value.length && !(value.startsWith("@0x") && !value.canFind(": ")))
                 _var.value = value;
             _done();
         }
@@ -2721,21 +2737,22 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             if (_generation != _varGeneration)
                 return;
             string path = params ? params.getString("path_expr") : null;
-            if (path.empty) {
-                _callback.onVariableChildren(_generation, _id, null);
+            string[] paths = path.length ? [path] : null;
+            foreach (p; cPaths(_info.expr))
+                if (!paths.canFind(p))
+                    paths ~= p;
+            if (!paths.length) {
+                submitRequest(new VarListChildrenRequest(_id, _info, false));
                 return;
             }
-            ulong count = _length < MAX_VARIABLE_CHILDREN ? _length : MAX_VARIABLE_CHILDREN;
-            auto create = new ArrayCreateRequest(_threadId, _frameId, _id, _info.expr,
-                "*(" ~ path ~ ").ptr@" ~ to!string(count), count < _length);
+            auto create = new ArrayCreateRequest(_threadId, _frameId, _id, _info, paths, _length);
             if (_gdbLanguage)
                 submitInCLanguage(create);
             else
                 submitRequest(new ShowLanguageRequest(create));
         }
         override void onError() {
-            if (_generation == _varGeneration)
-                _callback.onVariableChildren(_generation, _id, null);
+            onResult(); // without the debugger's path
         }
         override void onOtherResult() { onError(); }
     }
@@ -2770,18 +2787,26 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         override void onOtherResult() { onError(); }
     }
 
-    /// creates the artificial array of a dynamic array's elements, then lists them
+    /// creates the artificial array of a dynamic array's elements, then lists them; when none of the array's C expressions is
+    /// accepted, lists its length and pointer
     class ArrayCreateRequest : GDBRequest {
+        private ulong _threadId;
+        private int _frameId;
         private ulong _generation;
         private string _id;
-        private string _expr;
-        private bool _more;
-        this(ulong threadId, int frameId, string id, string expr, string arrayExpr, bool more) {
+        private VarObjInfo _info;
+        private string[] _paths;
+        private ulong _length;
+        this(ulong threadId, int frameId, string id, VarObjInfo info, string[] paths, ulong length) {
+            _threadId = threadId;
+            _frameId = frameId;
             _generation = _varGeneration;
             _id = id;
-            _expr = expr;
-            _more = more;
-            command = "-var-create" ~ threadFrameParams(threadId, frameId) ~ " - * " ~ quoteMIExpr(arrayExpr);
+            _info = info;
+            _paths = paths;
+            _length = length;
+            command = "-var-create" ~ threadFrameParams(threadId, frameId) ~ " - * "
+                ~ quoteMIExpr("*(" ~ paths[0] ~ ").ptr@" ~ to!string(length < MAX_VARIABLE_CHILDREN ? length : MAX_VARIABLE_CHILDREN));
         }
         override void onResult() {
             MIVarObj obj = parseVarObj(params);
@@ -2791,18 +2816,23 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
                 return;
             }
             if (obj.name.empty) {
-                _callback.onVariableChildren(_generation, _id, null);
+                onError();
                 return;
             }
             _rootVarObjects ~= obj.name;
-            auto list = new VarListChildrenRequest(_id, obj.name, _expr, true);
-            if (_more)
-                list.forceMore = true;
+            VarObjInfo elements = _info;
+            elements.varObj = obj.name;
+            auto list = new VarListChildrenRequest(_id, elements, true);
+            list.forceMore = _length > MAX_VARIABLE_CHILDREN;
             submitRequest(list);
         }
         override void onError() {
-            if (_generation == _varGeneration)
-                _callback.onVariableChildren(_generation, _id, null);
+            if (_generation != _varGeneration)
+                return;
+            if (_paths.length > 1)
+                submitInCLanguage(new ArrayCreateRequest(_threadId, _frameId, _id, _info, _paths[1 .. $], _length));
+            else
+                submitRequest(new VarListChildrenRequest(_id, _info, false));
         }
         override void onOtherResult() { onError(); }
     }
@@ -3121,6 +3151,36 @@ string operandExpr(string expr) {
     return expr;
 }
 
+/// true for GDB's child of a pointer, `*p`
+bool isPointerTarget(string exp) {
+    return exp.startsWith("*");
+}
+
+/// `p` for `*p`: GDB rejects some field names after parentheses (`(*p).name`), and `p.name` is the same field
+string fieldBase(string expr) {
+    return expr.length > 1 && expr[0] == '*' && operandExpr(expr[1 .. $]) == expr[1 .. $] ? expr[1 .. $] : expr;
+}
+
+/// D expressions that GDB may accept in C mode (#923): `c.nums` also for an inherited field; the variable of a module only
+/// with its full name in quotes, where it ends isn't known: `'app.shape'.points`, `'app.shape.points'`
+string[] cPaths(string expr) {
+    if (!expr.length)
+        return null;
+    string[] res = [expr];
+    size_t end = 0;
+    while (end < expr.length && (expr[end] == '.' || isIdentifier(expr[end .. end + 1]) || (expr[end] >= '0' && expr[end] <= '9')))
+        end++;
+    bool dot = false;
+    foreach (i; 0 .. end + 1) {
+        if (i < end && expr[i] != '.')
+            continue;
+        if (dot && i > 0 && expr[i - 1] != '.')
+            res ~= "'" ~ expr[0 .. i] ~ "'" ~ expr[i .. $];
+        dot = true;
+    }
+    return res;
+}
+
 /// the number at the start of a value ("3"), 0 if there is none
 /// the decimal number at the start of `value`; `ulong.max` if it doesn't fit (a garbage array length: "too many")
 ulong parseULong(string value) {
@@ -3210,6 +3270,10 @@ unittest {
     assert(unqualifiedType("const(string) &") == "string" && unqualifiedType("int [] &") == "int []" && unqualifiedType("const(int[])") == "int[]");
     assert(unqualifiedType("const string") == "string" && unqualifiedType("const const(int)[]") == "const(int)[]");
     assert(unqualifiedType("const(char)[]") == "const(char)[]" && unqualifiedType("shared(const(P))") == "P" && unqualifiedType("P") == "P");
+    assert(fieldBase("*p") == "p" && fieldBase("*(a + 1)") == "*(a + 1)" && fieldBase("a.b") == "a.b" && fieldBase(null) is null);
+    assert(cPaths(null) is null && cPaths("a") == ["a"] && cPaths("*p") == ["*p"]);
+    assert(cPaths("app.nums") == ["app.nums", "'app.nums'"]);
+    assert(cPaths("p1.app.s.ptr[2].nums") == ["p1.app.s.ptr[2].nums", "'p1.app'.s.ptr[2].nums", "'p1.app.s'.ptr[2].nums", "'p1.app.s.ptr'[2].nums"]);
     assert(magoArrayLength("int[] {length=2000}") == 2000 && magoArrayLength("int[]*") == -1);
     assert(isNullValue("0x0") && isNullValue("0x00000000") && isNullValue("null") && !isNullValue("0x") && !isNullValue("0x10")
         && !isNullValue("0") && !isNullValue("") && !isNullValue(`0x0 "a"`));
@@ -3565,6 +3629,14 @@ unittest {
     reply("-var-list-children --all-values v.g 0 3", `children=[child={name="v.g.n",exp="n",numchild="0",value="5",type="int"}]`);
     skip("-var-delete v");
     assert(recorder.value.children[0].children[0].value == "5");
+    // a pointer to a pointer
+    gdb.requestExpression(0, 1, "pp", 2, 3, 26);
+    evaluated(CREATE ~ "pp", `name="v",numchild="1",value="0x10",type="d.P **"`);
+    reply("-var-list-children --all-values v 0 3", `children=[child={name="v.p",exp="*pp",numchild="1",value="0x20",type="d.P *"}]`);
+    reply("-var-list-children --all-values v.p 0 3", `children=[child={name="v.p.p",exp="**pp",numchild="2",value="{...}",type="d.P"}]`);
+    evaluated(VALUE ~ `"*(*pp)"`, `value="{x = 1}"`);
+    skip("-var-delete v");
+    assert(recorder.value.children[0].children[0].value == "{x = 1}");
     // the program goes on meanwhile: no answer, nothing is left
     immutable size_t answers = recorder.results.length;
     gdb.requestExpression(0, 1, "c", 2, 3, 20);
@@ -3890,7 +3962,7 @@ unittest {
     auto recorder = new Recorder;
     gdb.setDebuggerCallback(recorder);
     gdb._varObjects["p"] = GDBInterface.VarObjInfo("var1", "p", "S");
-    auto list = gdb.new VarListChildrenRequest("p", "var1", "p", false);
+    auto list = gdb.new VarListChildrenRequest("p", GDBInterface.VarObjInfo("var1", "p", "S", "p"), false);
     list.params = parseMI(`numchild="3",children=[child={name="var1.a",exp="a",numchild="2",value="{...}",type="t.T"},`
         ~ `child={name="var1.x",exp="x",numchild="0",value="1",type="int"},`
         ~ `child={name="var1.s",exp="s",numchild="2",value="{length = 3, ptr = 0x1}",type="string"}],has_more="0"`);
@@ -3926,6 +3998,101 @@ unittest {
     assert(gdb._requests._pendingRequests.length == 4 && recorder.valueReplies == 1);
     gdb.requestVariableValues(1, 0, generation, ["p.a"]); // an old generation: nothing sent
     assert(gdb._requests._pendingRequests.length == 4);
+}
+
+// what GDB's children don't say themselves (#923): fields of a base class are read through the object, except hidden ones;
+// `const` arrays list their elements, also those whose path isn't a C expression
+unittest {
+    import std.typecons : BlackHole;
+    static class Recorder : BlackHole!DebuggerCallback {
+        DebugVariable[] children;
+        int replies;
+        override void onVariableChildren(ulong generation, string id, DebugVariable[] children) {
+            this.children = children;
+            replies++;
+        }
+    }
+    auto gdb = new GDBInterface();
+    auto recorder = new Recorder;
+    gdb.setDebuggerCallback(recorder);
+    void reply(string expected, string result, bool ok = true) {
+        GDBRequest r = gdb._requests._pendingRequests[0];
+        assert(r.command == expected, r.command);
+        gdb._requests._pendingRequests = gdb._requests._pendingRequests[1 .. $];
+        r.params = parseMI(result);
+        if (ok)
+            r.onResult();
+        else
+            r.onError();
+    }
+    void inC(string path, string result, bool ok) {
+        reply("-gdb-set language c", "");
+        reply(`-var-create --thread 1 --frame 0 - * "*(` ~ path ~ `).ptr@2"`, result, ok);
+        reply("-gdb-set language auto", "");
+    }
+    enum LENGTH2 = `children=[child={name="l",exp="length",numchild="0",value="2",type="ulong"},child={name="p",exp="ptr",numchild="1",value="0x1",type="int *"}]`;
+    enum ELEMENTS = `children=[child={name="e.0",exp="0",numchild="0",value="7",type="int"},child={name="e.1",exp="1",numchild="0",value="8",type="int"}]`;
+    void children(string id) { gdb.requestVariableChildren(1, 0, gdb._varGeneration, id); }
+
+    gdb._varObjects["c"] = GDBInterface.VarObjInfo("v", "c", "a.C *", "c");
+    children("c");
+    reply("-var-list-children --all-values v 0 1000", `children=[child={name="v.b",exp="a.B",numchild="3",value="{...}",type="a.B"},`
+        ~ `child={name="v.same",exp="same",numchild="2",value="{...}",type="string"}]`);
+    assert(recorder.children[0].expr is null && recorder.children[1].expr == "c.same");
+    children("c.a.B");
+    reply("-var-list-children --all-values v.b 0 1000", `children=[child={name="v.b.a",exp="a.A",numchild="1",value="{...}",type="a.A"},`
+        ~ `child={name="v.b.t",exp="title",numchild="2",value="{...}",type="string"},`
+        ~ `child={name="v.b.s",exp="same",numchild="2",value="{...}",type="string"},`
+        ~ `child={name="v.b.n",exp="nums",numchild="2",value="{...}",type="const(int[])"}]`);
+    DebugVariable[] fields = recorder.children;
+    assert(fields[1].id == "c.a.B.title" && fields[1].expr == "c.title" && fields[1].valueIncomplete && fields[1].numChildren == 0);
+    assert(fields[2].expr is null && !fields[2].valueIncomplete && fields[2].numChildren == 2 && fields[3].expr == "c.nums");
+    // the class above: hidden by both
+    children("c.a.B.a.A");
+    reply("-var-list-children --all-values v.b.a 0 1000", `children=[child={name="x",exp="title",numchild="2",value="{...}",type="string"},`
+        ~ `child={name="y",exp="same",numchild="2",value="{...}",type="string"},child={name="z",exp="own",numchild="2",value="{...}",type="string"}]`);
+    assert(recorder.children[0].expr is null && recorder.children[1].expr is null && recorder.children[2].expr == "c.own");
+    // GDB's path of the inherited array isn't valid in C mode
+    children("c.a.B.nums");
+    reply("-var-list-children --all-values v.b.n", LENGTH2);
+    reply("-var-info-path-expression v.b.n", `path_expr="((c)->a.B).nums"`);
+    reply("-gdb-show language", `value="auto; currently d"`);
+    inC("((c)->a.B).nums", `msg="-var-create: unable"`, false);
+    inC("c.nums", `name="e",numchild="2",value="[2]",type="int [2]"`, true);
+    reply("-var-list-children --all-values e 0 1000", ELEMENTS);
+    assert(recorder.children.length == 2 && recorder.children[1].name == "[1]" && recorder.children[1].expr == "c.nums.ptr[1]");
+    // the array of a module; none of the expressions is accepted: length and pointer
+    foreach (ok; [true, false]) {
+        gdb._varObjects["w"] = GDBInterface.VarObjInfo("w", "a.list", "int []", "a.list");
+        children("w");
+        reply("-var-list-children --all-values w", LENGTH2);
+        reply("-var-info-path-expression w", `path_expr="a.list"`);
+        inC("a.list", `msg="No symbol"`, false);
+        inC("'a.list'", ok ? `name="e",numchild="2",value="[2]",type="int [2]"` : `msg="No symbol"`, ok);
+        reply("-var-list-children --all-values " ~ (ok ? "e" : "w") ~ " 0 1000", ok ? ELEMENTS : LENGTH2);
+        assert(recorder.children.length == 2 && recorder.children[0].name == (ok ? "[0]" : "length"));
+    }
+    assert(recorder.replies == 6 && !gdb._requests._pendingRequests.length);
+
+    // a pointer to a pointer: `ps.x` is a field of `*ps`, but `*ps` isn't the target of `*ps`
+    gdb._varObjects["ps"] = GDBInterface.VarObjInfo("s", "ps", "a.P **", "ps");
+    children("ps");
+    reply("-var-list-children --all-values s 0 1000", `children=[child={name="s.p",exp="*ps",numchild="1",value="0x10",type="a.P *"}]`);
+    assert(recorder.children[0].expr == "*ps");
+    children("ps.*ps");
+    reply("-var-list-children --all-values s.p 0 1000", `children=[child={name="s.p.x",exp="x",numchild="0",value="1",type="int"},`
+        ~ `child={name="s.p.p",exp="**ps",numchild="0",value="42",type="int"}]`);
+    assert(recorder.children[0].expr == "ps.x" && recorder.children[1].expr == "*(*ps)");
+
+    // a `ref` text keeps its children, its value is only an address
+    assert(GDBInterface.shownChildCount("const(string)", 2) == 0 && GDBInterface.shownChildCount("const string", 2) == 0);
+    assert(GDBInterface.shownChildCount("string &", 2) == 2 && GDBInterface.shownChildCount("const(int[])", 2) == 2);
+    auto value = new DebugVariable();
+    value.value = "{...}";
+    auto evaluate = gdb.new EvaluateValueRequest(1, 0, "r", value, delegate() {});
+    evaluate.params = parseMI(`value="@0x7ff0"`);
+    evaluate.onResult();
+    assert(value.value == "{...}");
 }
 
 // a breakpoint removed in the IDE is deleted in GDB by its own number, also when it isn't the last one
