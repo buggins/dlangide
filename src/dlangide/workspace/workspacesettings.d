@@ -124,6 +124,8 @@ class WorkspaceSettings : SharedSettingsFile {
         obj.clear(SettingType.ARRAY);
         int index = 0;
         foreach(bp; bps) {
+            if (bp.isTemporary)
+                continue;
             Setting bpObj = new Setting();
             bpObj.setInteger("id", bp.id);
             bpObj.setString("file", bp.file);
@@ -302,6 +304,11 @@ unittest {
     assert(settings.getBreakpoints() == [b2]);
     Setting saved = settings.setting.settingByPath("breakpoints", SettingType.ARRAY);
     assert(saved.length == 1 && saved[0].getInteger("line") == 2 && saved[0].getBoolean("enabled"));
+    // those of an AI agent's debug session aren't saved (#807)
+    b1.isTemporary = true;
+    settings.setBreakpoints([b1, b2]);
+    assert(settings.getBreakpoints() == [b1, b2] && saved.length == 1 && saved[0].getInteger("line") == 2);
+    settings.removeBreakpoints([b1]);
     b2.enabled = false;
     settings.updateBreakpoints();
     assert(!settings.setting.settingByPath("breakpoints", SettingType.ARRAY)[0].getBoolean("enabled", true));

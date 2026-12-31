@@ -309,6 +309,8 @@ Other programs have a configuration file, often in this form:
 | `check` | finds errors and warnings in a project or in some of its files without building it, which is much faster; if asked for, also in the unit tests |
 | `lint` | the warnings of [D-Scanner](https://github.com/dlang-community/D-Scanner) for a project or some of its files, with the project's `dscanner.ini`. D-Scanner has to be installed: in a folder of `PATH`, or its path is set in the preferences (D, D-Scanner) |
 | `run_tests` | runs a project's unit tests with `dub test`, also with another compiler; failures with file, line and message |
+| `debug_start` | builds a project and runs its program or its unit tests in the debugger, with breakpoints and other arguments if given, until it stops or ends: where, why, the source around it and what was printed |
+| `debug_control` | continues, steps, runs to a line, pauses or stops the program started with `debug_start`, and answers when it stops again |
 | `get_errors` | the messages of the last build, without building |
 | `find_definition`, `find_references`, `get_documentation` | for a symbol given by file, line and name |
 | `find_symbol` | types, functions, variables and enum members by name, also in libraries |
@@ -333,9 +335,11 @@ An icon in the status line shows that an agent can use the IDE. It is green whil
 agent's name.
 
 Only `add_import`, `sort_imports`, `format`, `rename_symbol` and `rename_module` edit source files: those in the folders of the workspace's projects, not libraries, and no file with
-unsaved changes in the IDE. In an open editor, Undo brings the old text back. `build`, `check` and `run_tests` save all files that are open in the IDE first, unless one was changed on disk too, and
+unsaved changes in the IDE. In an open editor, Undo brings the old text back. `build`, `check`, `run_tests` and `debug_start` save all files that are open in the IDE first, unless one was changed on disk too, and
 run the commands in the project's `dub.json` (`check`: only the `preGenerateCommands`). `set_build_options` changes the selection in the menu and the toolbar.
 `set_dependency` changes `dub.selections.json`, and DUB then downloads what is missing; if that fails, the file is put back.
+You see a debug session of the agent in the IDE and can control it, too. Its breakpoints are removed at the end of the session, and
+the session ends with the agent. The agent can't control a session that you have started.
 The other tools change nothing. The IDE closes when the agent does, but stays open with
 unsaved changes or while a program runs.
 

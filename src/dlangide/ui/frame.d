@@ -71,6 +71,7 @@ import std.array : empty;
 import std.string : split;
 import std.path;
 import dlangide.mcp.buildoptions : BuildChoice, BuildOptions, CompilerInfo, resolve;
+import dlangide.mcp.debugsession : AgentDebugSession, DebugAction, DebugCommand, DebugObserver, DebugRequest;
 import dlangide.mcp.dependencies : changeDependency, changeFailedText, dependencyJson, DependencyArguments;
 import dlangide.mcp.server : emptyJsonObject, mcpAccessName, McpAccess, McpCall, readMcpAccess;
 import dlangide.mcp.session;
@@ -384,6 +385,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             _mcpBuildTimer = 0;
             return false;
         }
+        if (timerId == _agentDebugTimer) {
+            if (updateAgentDebug())
+                return true;
+            _agentDebugTimer = 0;
+            return false;
+        }
         if (timerId == _mcpChangeTimer) {
             if (updateMcpChange())
                 return true;
@@ -514,7 +521,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     /// starts the debug session; false if there is no debugger: a message box with the title `errorTitle` (an id) says so
-    private bool startDebugger(string executableFileName, ProgramOptions options, string errorTitle) {
+    private bool startDebugger(string executableFileName, ProgramOptions options, string errorTitle, DebugObserver observer = null) {
         string debuggerExecutable = _settings.debuggerExecutable;
         if (debuggerExecutable.empty) {
             window.showMessageBox(UIString.fromId(errorTitle), UIString.fromId("ERROR_NO_DEBUGGER"c));
@@ -529,7 +536,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _debugProject = null; // set by the callers
         _debugTests = Project.TestProgram.init;
         _debugProgram = DebuggedProgram.init;
-        _debugHandler = new DebuggerUIHandler(this, debuggerProxy);
+        _debugHandler = new DebuggerUIHandler(this, debuggerProxy, observer);
         _debugHandler.onBreakpointListUpdated(debugMarks.getBreakpoints());
         _debugHandler.setWatchExpressions(debugMarks.watchExpressions);
         _debugHandler.run();
@@ -5473,6 +5480,9 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         bool check;
         string[] files;
         bool withTests;
+        /// it debugs the project's program when it is built
+        bool debugs;
+        DebugRequest debugged;
     }
     /// in their order; `_mcpBuilder` builds the first one if it isn't null
     private McpBuild[] _mcpBuilds;
@@ -5494,6 +5504,203 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         build.files = files;
         build.withTests = tests;
         addMcpBuild(build);
+    }
+
+    void mcpDebugStart(McpCall call, DebugRequest request) {
+        auto build = McpBuild(call, request.project, false, false, 0, request.options);
+        build.debugs = true;
+        build.debugged = request;
+        addMcpBuild(build);
+    }
+
+    /// the last debug session that the agent has started, also after its end; null: there was none
+    private AgentDebugSession _agentDebug;
+    private ulong _agentDebugTimer;
+    /// the program of `_agentDebug`; a build waits until this time for its end
+    private string _agentProgram;
+    private MonoTime _agentProgramFree;
+
+    /// answers the calls that wait for the debugged program; false if there are none
+    private bool updateAgentDebug() {
+        import core.time : MonoTime;
+        _agentDebug.update(MonoTime.currTime);
+        return _agentDebug.isWaiting;
+    }
+
+    private void waitForAgentDebug(McpCall call, int seconds, bool first) {
+        _agentDebug.wait(call, seconds, first);
+        if (!_agentDebugTimer)
+            _agentDebugTimer = setTimer(50);
+    }
+
+    /// why no debug session can be started now, null if it can
+    private string mcpCannotDebug() {
+        if (_agentDebug && !_agentDebug.ended)
+            return "Not started: your last debug session still runs. End it first with debug_control and the action stop.";
+        if (isExecutionActive)
+            return "Not started: the user runs or debugs a program in DlangIDE. It has to end first.";
+        if (!_settings.debuggerExecutable.length || !toolPath(_settings.debuggerExecutable))
+            return "Not started: the debugger (" ~ _settings.debuggerExecutable ~ ") wasn't found. The user can install it, or choose another one"
+                ~ " in the preferences of DlangIDE (D, Debugger).";
+        return null;
+    }
+
+    /// makes the names of the files absolute; returns what is wrong, null if nothing is
+    private static string debugPlaces(string projectDir, ref DebugRequest.Place[] places) {
+        import std.file : exists, isFile;
+        places = places.dup;
+        foreach (ref place; places) {
+            place.file = buildNormalizedPath(absolutePath(place.file, absolutePath(projectDir)));
+            if (!exists(place.file) || !isFile(place.file))
+                return "Not started: there is no file " ~ place.file;
+        }
+        return null;
+    }
+
+    /// the project is built: starts its program for the agent, with its breakpoints
+    private void startAgentDebug(McpCall call, Project project, DebugRequest request, string configuration) {
+        import std.file : exists, isFile;
+        if (call.done || call.refused) // cancelled, or the user has changed the preferences meanwhile
+            return;
+        string error = mcpCannotDebug();
+        if (!error)
+            error = debugPlaces(project.dir, request.breakpoints);
+        auto tests = request.tests ? builtTests(project) : Project.TestProgram.init;
+        string program = request.tests ? tests.file : project.executableFileNameOf(configuration);
+        if (!error && (!program.length || !exists(program) || !isFile(program)))
+            error = "Not started: the project " ~ project.name8 ~ " was built, but there is no program" ~ (request.tests ? " with its tests."
+                : ". Is it a library? Its unit tests can be debugged with tests: true.");
+        if (error) {
+            call.fail(error);
+            return;
+        }
+        ProgramOptions options = programOptions(project, tests);
+        if (request.hasArguments)
+            options.args = request.arguments;
+        if (_logPanel.terminalDeviceName.length)
+            options.externalConsole = false; // its output couldn't be read
+        auto session = new AgentDebugSession(project.dir, request.breakpoints);
+        _agentDebug = session;
+        Workspace workspace = currentWorkspace;
+        session.pauseProgram = delegate() {
+            if (_debugHandler && _agentDebug is session)
+                _debugHandler.control(DebugAction.pause, null, 0);
+        };
+        _agentProgram = program;
+        session.whenEnded = delegate() {
+            _agentProgramFree = MonoTime.currTime + 6.seconds;
+            removeAgentBreakpoints(workspace, session);
+        };
+        foreach (i, place; request.breakpoints)
+            addAgentBreakpoint(session, i, place, project);
+        showBreakpointsInEditors();
+        waitForAgentDebug(call, request.seconds, true);
+        if (startDebugger(program, options, "ERROR_CANNOT_DEBUG_PROJECT", session)) {
+            _debugProject = project;
+            _debugTests = tests;
+            _logPanel.setTerminalOutputHandler(delegate(string data) { session.addOutput(data); });
+        } else
+            session.onEnded(false, true, 0);
+    }
+
+    private void addAgentBreakpoint(AgentDebugSession session, size_t index, DebugRequest.Place place, Project project) {
+        ProjectSourceFile file = currentWorkspace.findSourceFile(null, place.file);
+        Breakpoint[] present = currentWorkspace.getFileBreakpoints(place.file, file);
+        foreach (bp; present) {
+            if (bp.line != place.line)
+                continue;
+            if (bp.isTemporary) { // given twice
+                session.breakpoints[index] = bp;
+                if (bp.condition != place.condition)
+                    session.setNote(index, "It was given twice, and the first condition counts");
+                return;
+            }
+            // there can be only one in a line, and the user's stays as it is
+            if (bp.enabled)
+                session.breakpoints[index] = bp;
+            session.setNote(index, !bp.enabled ? "The user has a disabled breakpoint in this line, which stays disabled"
+                : bp.condition == place.condition ? "The user has the same breakpoint"
+                : bp.condition.length ? "The user has a breakpoint in this line, with another condition: " ~ bp.condition
+                : "The user has a breakpoint in this line, without a condition");
+            return;
+        }
+        auto bp = new Breakpoint();
+        bp.line = place.line;
+        bp.condition = place.condition;
+        bp.isTemporary = true;
+        // the user's keep their project, also if the agent writes the file's name in another case (Windows)
+        string name = present.length ? present[0].fullFilePath : place.file;
+        if (!file)
+            file = currentWorkspace.findSourceFile(null, name);
+        currentWorkspace.setFileBreakpoints(name, file, present ~ bp);
+        session.breakpoints[index] = bp;
+    }
+
+    private void removeAgentBreakpoints(Workspace workspace, AgentDebugSession session) {
+        import std.algorithm : filter;
+        import std.array : array;
+        workspace.removeBreakpoints(workspace.getBreakpoints().filter!(bp => bp.isTemporary).array);
+        if (currentWorkspace is workspace)
+            showBreakpointsInEditors();
+    }
+
+    /// after a change of the workspace's breakpoints: the editors and the panel show them
+    private void showBreakpointsInEditors() {
+        foreach (ed; allOpenedEditors()) {
+            ed.setBreakpointList(debugMarks.getFileBreakpoints(ed.filename, ed.projectSourceFile));
+            ed.invalidate();
+        }
+        updateBreakpointsPanel();
+    }
+
+    void mcpDebugControl(McpCall call, DebugCommand command) {
+        if (!_agentDebug) {
+            call.fail(_debugHandler ? "The user debugs a program in DlangIDE: only the user can control that session"
+                : "There is no debug session. Start one with debug_start");
+            return;
+        }
+        if (!_agentDebug.ended) {
+            immutable DebugAction action = command.action;
+            immutable bool paused = _agentDebug.paused;
+            final switch (action) {
+                case DebugAction.continue_:
+                case DebugAction.stepOver:
+                case DebugAction.stepInto:
+                case DebugAction.stepOut:
+                case DebugAction.runToLine:
+                    if (!paused) {
+                        call.fail("The program is running. Use the action wait or pause first");
+                        return;
+                    }
+                    if (action == DebugAction.runToLine) {
+                        const location = _agentDebug.location;
+                        string file = command.file.length ? command.file : location ? location.fullFilePath : null;
+                        auto places = [DebugRequest.Place(file, command.line)];
+                        string error = file.length ? debugPlaces(_agentDebug.projectDir, places) : "It isn't known in which file the program is: give the file";
+                        if (error) {
+                            call.fail(error);
+                            return;
+                        }
+                        command.file = places[0].file;
+                    }
+                    _agentDebug.resuming();
+                    break;
+                case DebugAction.pause:
+                    if (!paused)
+                        _agentDebug.pause();
+                    break;
+                case DebugAction.wait:
+                case DebugAction.stop:
+                    break;
+            }
+            waitForAgentDebug(call, command.seconds, false);
+            if (action == DebugAction.stop)
+                stopExecution();
+            else if (action != DebugAction.pause)
+                _debugHandler.control(action, command.file, command.line);
+            return;
+        }
+        waitForAgentDebug(call, command.seconds, false); // it's told how it ended
     }
 
     CompilerInfo[] mcpCompilers(out string selected) {
@@ -5698,6 +5905,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     /// starts the next build when nothing else runs; returns false if there are no more
     private bool updateMcpBuilds() {
         import std.algorithm : canFind;
+        import std.file : exists;
         if (_mcpBuilder) {
             if (_mcpBuilds[0].test && !_mcpBuilds[0].stopped) {
                 string reason;
@@ -5734,6 +5942,10 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         }
         if (build.call.refused) // the user has changed the preferences since
             return true;
+        // Windows ends the program of the last debug session a little after its debugger, and the build has to write the file
+        if (!build.check && _agentDebug && _agentDebug.ended && MonoTime.currTime < _agentProgramFree
+                && exists(_agentProgram) && !canWrite(_agentProgram))
+            return true;
         if (string error = startMcpBuild(build)) {
             _mcpBuilds = _mcpBuilds[1 .. $];
             build.call.fail(error);
@@ -5754,8 +5966,18 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         string[] files;
         if (build.check && !checkedFiles(project, build.files, files, error))
             return error;
+        if (build.debugs) {
+            error = mcpCannotDebug();
+            if (!error) {
+                auto places = build.debugged.breakpoints;
+                error = debugPlaces(project.dir, places);
+            }
+            if (error)
+                return error;
+        }
         if (_debugHandler) // a check would clear the log with the debugger's messages
-            return (build.check ? "Not checked" : "Not built") ~ ": a program is being debugged in DlangIDE. The user has to end the debug session first.";
+            return (build.check ? "Not checked" : "Not built") ~ ": a program is being debugged in DlangIDE. " ~ (_agentDebug && !_agentDebug.ended
+                ? "End your debug session first: debug_control with the action stop." : "The user has to end the debug session first.");
         if (string file = saveAllForAgent()) {
             _logPanel.logLine(trMsg("MSG_BUILD_NOT_SAVED", "file", file));
             return (build.check ? "Not checked: " : "Not built: ") ~ file ~ " has unsaved changes in DlangIDE that couldn't be saved. If the file was changed on"
@@ -5765,16 +5987,18 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             startMcpCheck(build, project, choice, files);
             return null;
         }
-        if (project is currentWorkspace.startupProject && !build.test && build.options.empty)
+        if (project is currentWorkspace.startupProject && !build.test && !(build.debugs && build.debugged.tests) && build.options.empty)
             dropAutoBuildRequest(); // this build has the saved changes
         _logPanel.activateLogTab();
         Workspace workspace = currentWorkspace;
-        bool started = startBuild(build.test ? BuildOperation.Test
+        int built = 1;
+        bool started = startBuild(build.test ? BuildOperation.Test : build.debugs && build.debugged.tests ? BuildOperation.BuildTests
                 : build.rebuild ? BuildOperation.Rebuild : BuildOperation.Build, project,
             delegate(int result) {
-                if (!result && !build.test)
+                built = result; // not the exit code: that isn't 0 for BuildTests
+                if (!result && !build.test && !(build.debugs && build.debugged.tests))
                     refreshProject(project); // as after the user's builds; a failed one doesn't move the user's caret
-            }, false, delegate(int exitCode) { mcpBuildEnded(workspace, project, exitCode); }, &choice);
+            }, false, delegate(int exitCode) { mcpBuildEnded(workspace, project, exitCode, built == 0, choice.configuration.name); }, &choice);
         if (!started)
             return "Not built: the program that would be built is running";
         _mcpBuilder = _currentBackgroundOperation;
@@ -5908,7 +6132,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         return "they printed more than " ~ to!string(Builder.MAX_TEST_OUTPUT) ~ " characters";
     }
 
-    private void mcpBuildEnded(Workspace workspace, Project project, int exitCode) {
+    private void mcpBuildEnded(Workspace workspace, Project project, int exitCode, bool built, string configuration) {
         McpBuild build = _mcpBuilds[0];
         McpCall call = build.call;
         Builder builder = cast(Builder)_mcpBuilder;
@@ -5931,6 +6155,13 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         }
         if (exitCode == int.min) {
             call.fail("The build was cancelled in DlangIDE, or DUB couldn't be started: " ~ lastLogLine());
+            return;
+        }
+        if (build.debugs) {
+            if (built)
+                startAgentDebug(call, project, build.debugged, configuration);
+            else
+                call.fail("The build failed. get_errors has the errors as data. The end of the log:\n" ~ endOfLog(to!string(_logPanel.compilerLogText)));
             return;
         }
         if (build.test) {
@@ -5962,6 +6193,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     /// the agent is gone: the IDE it started closes, but not with unsaved changes, and not while a program or task runs
     void onMcpClientGone() {
         _mcpStatus.visibility = Visibility.Gone;
+        if (_agentDebug && !_agentDebug.ended)
+            stopExecution();
         // also between the two sessions of Debug > Restart, and with a command that waits for the automatic build
         immutable bool running = isExecutionActive || _currentBackgroundOperation || _restartAfter || _restartProject
             || _afterAutoBuild;

@@ -69,7 +69,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y zlib1g-dev libx11-dev libgl-dev xvfb libsdl2-2.0-0 libfreetype6
+          sudo apt-get install -y zlib1g-dev libx11-dev libgl-dev xvfb libsdl2-2.0-0 libfreetype6 gdb
 
       # rare crashes can't be repeated elsewhere (#871): Windows writes a small dump (the stacks, no heap) if the IDE crashes in
       # the MCP server test

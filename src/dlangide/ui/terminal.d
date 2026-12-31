@@ -603,6 +603,8 @@ class TerminalWidget : WidgetGroup, OnScrollHandler {
                     //w.exe
                     w.executeInUiThread(delegate() {
                         if (w.isChild(_this)) {
+                            if (onOutput)
+                                onOutput(data);
                             write(data);
                             w.update(true);
                         }
@@ -621,6 +623,9 @@ class TerminalWidget : WidgetGroup, OnScrollHandler {
             };
         }
     }
+    /// gets what the program in the terminal prints; called in the UI thread
+    void delegate(string data) onOutput;
+
     ~this() {
         if (_device)
             destroy(_device);

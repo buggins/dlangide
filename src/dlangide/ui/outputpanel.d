@@ -308,8 +308,18 @@ class OutputPanel : DockWindow {
         return null;
     }
 
-    /// restores the mode of the Console tab's terminal (echo, line editing etc.) before a program starts
+    /// `handler` gets what programs print in the Console tab's terminal, in the UI thread; null: nothing does
+    void setTerminalOutputHandler(void delegate(string data) handler) {
+        static if (ENABLE_INTERNAL_TERMINAL) {
+            if (_terminalWidget)
+                _terminalWidget.onOutput = handler;
+        }
+    }
+
+    /// restores the mode of the Console tab's terminal (echo, line editing etc.) before a program starts; the output handler
+    /// was for the program before
     void resetTerminalMode() {
+        setTerminalOutputHandler(null);
         static if (ENABLE_INTERNAL_TERMINAL) {
             if (_terminalWidget)
                 _terminalWidget.resetMode();

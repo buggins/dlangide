@@ -49,6 +49,8 @@ class Breakpoint : LocationBase {
     /// in a file of a DUB package: its version when the breakpoint was set, and `projectName` is the package's name
     /// without a version (empty in other files) (#700)
     string dependencyVersion;
+    /// only for the debug session of an AI agent, which has set it (#807): isn't saved
+    bool isTemporary;
     this() {
         id = _nextBreakpointId++;
     }
@@ -59,6 +61,7 @@ class Breakpoint : LocationBase {
         projectName = v.projectName;
         condition = v.condition;
         dependencyVersion = v.dependencyVersion;
+        isTemporary = v.isTemporary;
     }
     override Breakpoint clone() {
         return new Breakpoint(this);
@@ -180,6 +183,8 @@ class DebugFrame : LocationBase {
     ulong address;
     string func;
     int level;
+    /// the signal that has stopped the program here, e.g. SIGSEGV; null if none did
+    string signal;
     DebugVariableList locals;
 
     @property string formattedAddress() {
@@ -196,6 +201,7 @@ class DebugFrame : LocationBase {
         address = v.address;
         func = v.func;
         level = v.level;
+        signal = v.signal;
         if (v.locals)
             locals = new DebugVariableList(v.locals);
     }
@@ -444,6 +450,7 @@ interface DebuggerCallback : ProgramExecutionStatusListener {
     /// state changed: running / paused / stopped
     void onDebugState(DebuggingState state, StateChangeReason reason, DebugFrame location, Breakpoint bp);
 
+    /// `ResponseCode.Fail`: the debugger refused to start or continue the program, or a step; `msg` is its error
     void onResponse(ResponseCode code, string msg);
 
     /// send debug context (threads, stack frames, local vars...)

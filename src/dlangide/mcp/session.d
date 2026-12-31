@@ -3,6 +3,7 @@ module dlangide.mcp.session;
 
 import dlangide.mcp.folders : McpSources;
 import dlangide.mcp.buildoptions;
+import dlangide.mcp.debugsession;
 import dlangide.mcp.dependencies;
 import dlangide.mcp.lint;
 import dlangide.mcp.server;
@@ -34,6 +35,10 @@ interface McpHost {
     bool mcpLint(string projectName, string[] files, out LintRequest request, out string error);
     /// runs the tests of a project (null: the startup project), at most `seconds` with their build
     void mcpTest(McpCall call, string projectName, int seconds, BuildOptions options);
+    /// builds a project and debugs its program or its tests; answers the call when that stops, ends or runs for long
+    void mcpDebugStart(McpCall call, DebugRequest request);
+    /// controls the session that `mcpDebugStart` has started, and answers the call then
+    void mcpDebugControl(McpCall call, DebugCommand command);
     /// selects the options in the IDE, all or none, and answers the call
     void mcpSetBuildOptions(McpCall call, string projectName, BuildOptions options);
     /// answers the call with the dependencies of a project (null: the startup project)
@@ -187,6 +192,50 @@ final class McpSession {
         };
         tests.run = &runTests;
         _server.addTool(tests);
+
+        McpTool debugStart = {
+            name: "debug_start",
+            title: "Start debugging",
+            description: "Builds a project of the workspace and runs its program or its unit tests in DlangIDE's debugger, until it stops at a"
+                ~ " breakpoint or by a signal, or ends. The answer says where it is and what it has printed; go on with debug_control."
+                ~ " Without breakpoints it runs to its end. The build type must have debug information, e.g. debug. Your breakpoints are removed"
+                ~ " when the session ends; it also stops at those of the user. The program can't get input from you. Unsaved changes of the"
+                ~ " user are saved first.",
+            inputSchema: DEBUG_START_INPUT_SCHEMA,
+            outputSchema: DEBUG_SCHEMA,
+            access: McpAccess.build
+        };
+        debugStart.run = (McpCall call) {
+            string project;
+            DebugRequest request;
+            if (!projectArgument(call, project))
+                return;
+            if (string error = readDebugRequest(call.arguments, request)) {
+                call.fail(error);
+                return;
+            }
+            request.project = project;
+            _host.mcpDebugStart(call, request);
+        };
+        _server.addTool(debugStart);
+
+        McpTool debugControl = {
+            name: "debug_control",
+            title: "Control the debugged program",
+            description: "Steps, continues, pauses or stops the program started with debug_start, and answers when it stops again or ends."
+                ~ " The user sees the session in DlangIDE and can control it, too.",
+            inputSchema: DEBUG_CONTROL_INPUT_SCHEMA,
+            outputSchema: DEBUG_SCHEMA,
+            access: McpAccess.build
+        };
+        debugControl.run = (McpCall call) {
+            DebugCommand command;
+            if (string error = readDebugCommand(call.arguments, command))
+                call.fail(error);
+            else
+                _host.mcpDebugControl(call, command);
+        };
+        _server.addTool(debugControl);
 
         McpTool compilers = {
             name: "list_compilers",
