@@ -401,6 +401,140 @@ def test_run_tests(program):
         assert os.path.getsize(beat) == size, "the test still runs"
 
 
+DEBUGGED_LIB = """module calc;
+int twice(int x) {
+    int y = x * 2;
+    return y;
+}
+unittest {
+    assert(twice(2) == 4);
+}
+"""
+DEBUGGED = """import calc;
+import core.thread;
+import std.stdio;
+
+// line 5
+int main(string[] args) {
+    writeln("args ", args[1 .. $]);
+    stdout.flush();
+    int a = twice(3);
+    int b = twice(a);
+    writeln("result ", b);
+    stdout.flush();
+    if (args.length > 1 && args[1] == "long")
+        foreach (i; 0 .. 600)
+            Thread.sleep(100.msecs);
+    if (args.length > 1 && args[1] == "crash")
+        *cast(int*)null = 1;
+    version (Other) enum code = 9; else enum code = 3;
+    return code;
+}
+"""
+
+
+def test_debug(program):
+    """debug_start and debug_control: breakpoints, steps, output, the end; needs a debugger"""
+    if os.name != "nt" and not shutil.which("gdb"):
+        assert "CI" not in os.environ, "GDB isn't installed"
+        print("(without GDB nothing is tested)")
+        return
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        make_project(directory)
+        source = os.path.join(directory, "source", "app.d")
+        lib = os.path.join(directory, "source", "calc.d")  # not app.d: DUB leaves it out of the tests
+        with open(source, "w") as f:
+            f.write(DEBUGGED)
+        with open(lib, "w") as f:
+            f.write(DEBUGGED_LIB)
+        with open(os.path.join(directory, "dub.json"), "w") as f:
+            json.dump({"name": "mcptest", "targetType": "executable", "mainSourceFile": "source/app.d", "configurations": [
+                {"name": "app"}, {"name": "other", "targetName": "other", "versions": ["Other"]}]}, f)
+        server = Server(program, "--mcp", directory)
+        initialize(server)
+
+        def call(name, /, **arguments):
+            result = server.request("tools/call", {"name": name, "arguments": arguments})["result"]
+            if result["isError"]:
+                return result["content"][0]["text"]
+            return result["structuredContent"]
+
+        assert "no debug session" in call("debug_control", action="continue")
+        for wrong in {"breakpoints": [{"file": "source/app.d"}]}, {"arguments": "x"}, {"timeout": 0}, {"project": "none"}, \
+                {"breakpoints": [{"file": "source/none.d", "line": 1}]}, {"arguments": ["a\nb"]}, \
+                {"tests": True, "configuration": "app"}:
+            assert isinstance(call("debug_start", **wrong), str), wrong
+
+        # a breakpoint, steps, the end
+        stop = call("debug_start", breakpoints=[{"file": "source/calc.d", "line": 3}, {"file": lib, "line": 900}], arguments=["a b", "c"])
+        assert isinstance(stop, dict), stop
+        assert (stop["state"], stop["reason"], stop["line"]) == ("paused", "breakpoint", 3), stop
+        assert os.path.samefile(stop["file"], lib) and "twice" in stop["function"], stop
+        assert ">     3      int y = x * 2;" in stop["source"], stop
+        assert 'args ["a b", "c"]' in stop["output"], stop
+        assert stop["breakpoints"][0]["set"], stop
+        assert "still runs" in call("debug_start")
+        assert "debug_control" in call("build")
+        stop = call("debug_control", action="step_over")
+        assert (stop["state"], stop["reason"], stop["line"]) == ("paused", "step", 5 if os.name == "nt" else 4) and "output" not in stop, stop  # DMD has no line 4
+        stop = call("debug_control", action="step_out")
+        assert stop["state"] == "paused" and stop["line"] in (9, 10) and "breakpoints" not in stop, stop
+        stop = call("debug_control", action="run_to_line", line=11)
+        # the breakpoint in twice() is on the way
+        assert (stop["reason"], stop["line"]) == ("breakpoint", 3), stop
+        stop = call("debug_control", action="run_to_line", line=11, file="source/app.d")
+        assert (stop["reason"], stop["line"]) == ("breakpoint", 11), stop
+        stop = call("debug_control", action="step_over")
+        assert stop["line"] == 12 and "result 12" in stop.get("output", "result 12"), stop
+        end = call("debug_control", action="continue")
+        assert (end["state"], end["reason"], end["exitCode"]) == ("ended", "exited", 3), end
+        assert call("debug_control", action="wait")["exitCode"] == 3
+        with open(os.path.join(directory, "test.dlangidews")) as f:
+            assert "app.d" not in f.read()
+
+        # it runs for long, is paused, goes on and is stopped; without its breakpoints of before
+        start = time.time()
+        running = call("debug_start", arguments=["long"], timeout=2)
+        assert running["state"] == "running" and "result 12" in running["output"], running
+        assert "is running" in call("debug_control", action="step_over")
+        paused = call("debug_control", action="pause")
+        assert (paused["state"], paused["reason"]) == ("paused", "pause"), paused
+        assert call("debug_control", action="wait")["state"] == "paused"
+        assert call("debug_control", action="continue", timeout=1)["state"] == "running"
+        end = call("debug_control", action="stop")
+        assert (end["state"], end["reason"]) == ("ended", "stopped"), end
+        assert time.time() - start < 50
+
+        # started again at once
+        assert call("debug_start", arguments=["long"], timeout=1)["state"] == "running"
+        assert call("debug_control", action="stop")["state"] == "ended"
+
+        # a crash
+        stop = call("debug_start", arguments=["crash"])
+        assert (stop["state"], stop["reason"]) == ("paused", "signal") and stop["line"] == 17, stop
+        end = call("debug_control", action="stop")
+        assert end["state"] == "ended", end
+
+        # another configuration than the selected one
+        end = call("debug_start", configuration="other", arguments=["x"])
+        assert (end["state"], end["exitCode"]) == ("ended", 9) and 'args ["x"]' in end["output"], end
+
+        # a build that fails
+        with open(source, "a") as f:
+            f.write("int x = nothing;\n")
+        assert "nothing" in call("debug_start")
+        with open(source, "w") as f:
+            f.write(DEBUGGED)
+
+        # the unit tests; the session ends with the agent
+        stop = call("debug_start", tests=True, breakpoints=[{"file": "source/calc.d", "line": 3}])
+        if isinstance(stop, str):
+            assert "DUB" in stop, stop  # the one that is too old
+        else:
+            assert (stop["state"], stop["line"]) == ("paused", 3), stop
+        server.close()
+
+
 def test_check(program):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         make_project(directory)
@@ -1508,7 +1642,7 @@ def test_allowed(program):
                 assert not changing and "doesn't allow build" in text, (changing, text)
             else:
                 edit = {"set_dependency", "add_import", "sort_imports", "format", "rename_symbol", "rename_module"} if allow == "edit" and option is None else set()
-                assert changing == {"build", "check", "lint", "run_tests", "set_build_options"} | edit and "No workspace" in text, (changing, text)
+                assert changing == {"build", "check", "lint", "run_tests", "set_build_options", "debug_start", "debug_control"} | edit and "No workspace" in text, (changing, text)
                 result = server.request("tools/call", {"name": "set_dependency", "arguments": {"name": "a", "reset": True}})["result"]
                 assert result["isError"] and ("No workspace" if edit else "that change no files") in result["content"][0]["text"], result
             server.close()
@@ -1742,7 +1876,7 @@ def test_same_workspace(program):
 def main():
     program = os.path.abspath(sys.argv[1])
     for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_additional_parameters, \
-            test_check, test_lint, test_dependencies, test_imports, test_format, test_rename, test_rename_module, test_rename_open_files, test_symbols, test_run_tests, test_command_line, \
+            test_debug, test_check, test_lint, test_dependencies, test_imports, test_format, test_rename, test_rename_module, test_rename_open_files, test_symbols, test_run_tests, test_command_line, \
             test_shared_settings, test_same_workspace:
         test(program)
         print(test.__name__, "ok", flush=True)

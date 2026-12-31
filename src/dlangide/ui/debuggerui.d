@@ -15,6 +15,7 @@ import dlangide.ui.disassemblyview;
 import dlangide.ui.memoryview;
 import dlangide.ui.stackpanel;
 import dlangide.ui.watchpanel;
+import dlangide.mcp.debugsession : DebugAction, DebugObserver;
 import dlangide.tools.d.dcdreferences : normalizedFileName, sameFile;
 import ddebug.common.execution;
 import ddebug.common.debugger;
@@ -43,7 +44,15 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     /// brings its source file to the front (#652)
     private bool _disassemblyAuto;
 
-    this(IDEFrame ide, Debugger debugger) {
+    /// the session was started by an AI agent (#807): it is told what happens; null otherwise
+    private DebugObserver _observer;
+    /// the program ended by itself
+    private bool _programExited;
+    /// `_debugInfo` and `_currentThreadId` are those of the last stop
+    private bool _contextKnown;
+
+    this(IDEFrame ide, Debugger debugger, DebugObserver observer = null) {
+        _observer = observer;
         _ide = ide;
         _debugger = debugger;
         _debugger.setDebuggerCallback(this);
@@ -52,6 +61,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     /// called when program execution is stopped
     void onProgramExecutionStatus(ProgramExecution process, ExecutionStatus status, int exitCode) {
         Log.d("Debugger exit status: ", status, " ", exitCode);
+        if (_observer)
+            _observer.onEnded(_programExited, status == ExecutionStatus.Error, exitCode);
         endSession();
         _ide.debugFinished(process, status, exitCode);
         //_callbackDelegate( delegate() { _callback.onProgramExecutionStatus(this, status, exitCode); } );
@@ -66,6 +77,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         if (_finished)
             return;
         _finished = true;
+        if (_observer)
+            _observer.onEnded(false, false, 0);
         updateLocation(null);
         if (_ide)
             _ide.closeDisassembly(); // its addresses are the session's (#652)
@@ -82,6 +95,7 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         if (_finished)
             return;
         _debugInfo = info;
+        _contextKnown = true;
         _currentThreadId = threadId;
         _currentFrame = frameId;
         // a context requested before the program exited can arrive after switchToDevelopPerspective()
@@ -102,6 +116,8 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
     void onBreakpointStates(BreakpointState[] states) {
         if (_ide && !_finished)
             _ide.setBreakpointStates(states);
+        if (_observer)
+            _observer.onBreakpointStates(states);
     }
 
     /// full values of variables shown in a short form (#641)
@@ -289,11 +305,21 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
 
     void onResponse(ResponseCode code, string msg) {
         Log.d("Debugger response: ", code, " ", msg);
+        if (!_observer || _finished || code != ResponseCode.Fail)
+            return;
+        if (_state == DebuggingState.loaded) { // the program wasn't started: there is nothing to debug
+            _observer.onMessage(msg);
+            _observer.onEnded(false, true, 0);
+            _debugger.stop();
+        } else
+            _observer.onRefused(msg);
         //_callbackDelegate( delegate() { _callback.onResponse(code, msg); } );
     }
 
     void onDebuggerMessage(string msg) {
         _ide.logPanel.logLine("DBG: " ~ msg);
+        if (_observer)
+            _observer.onMessage(msg);
     }
 
     /// debugger is started and loaded program, you can set breakpoints at this time
@@ -365,6 +391,12 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         if (_finished)
             return; // e.g. a stop reported before the exit: no execution line in the editors after the session
         _state = state;
+        if (state == DebuggingState.stopped)
+            _programExited = reason == StateChangeReason.exited;
+        if (state == DebuggingState.paused)
+            _contextKnown = false;
+        if (_observer)
+            _observer.onState(state, reason, location);
         if (_watchPanel)
             _watchPanel.paused = state == DebuggingState.paused; // values are edited while paused (#651)
         // the toolbar asks for the action states (Continue, steps, Stop) only when an update is requested (#647);
@@ -436,6 +468,44 @@ class DebuggerUIHandler : DebuggerCallback, StackFrameSelectedHandler {
         _currentThreadId = 0;
         _instructionStep = false;
         _debugger.execRunToLine(file, line);
+    }
+
+    /// what an AI agent wants (#807). As the actions of the user, but steps are always by line, also while the Disassembly tab is in front
+    void control(DebugAction action, string file, int line) {
+        if (!_contextKnown) { // the thread is that of the stop before: without one, the debugger takes the thread that has stopped
+            _currentThreadId = 0;
+            _debugInfo = null;
+        }
+        final switch (action) {
+            case DebugAction.continue_:
+                _currentThreadId = 0;
+                _instructionStep = false;
+                _debugger.execContinue();
+                break;
+            case DebugAction.stepOver:
+                stepLine(false);
+                break;
+            case DebugAction.stepInto:
+                stepLine(true);
+                break;
+            case DebugAction.stepOut:
+                _instructionStep = false;
+                _debugger.execStepOut(currentThreadId);
+                break;
+            case DebugAction.runToLine:
+                runToLine(file, line);
+                break;
+            case DebugAction.pause:
+                _currentThreadId = 0;
+                _debugger.execPause();
+                break;
+            case DebugAction.stop:
+                _currentThreadId = 0;
+                _debugger.stop();
+                break;
+            case DebugAction.wait:
+                break;
+        }
     }
 
     @property ulong currentThreadId() {

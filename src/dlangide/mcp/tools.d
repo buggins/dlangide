@@ -101,6 +101,9 @@ private enum string OTHER_OPTIONS = `
         "buildType": {"type": "string", "enum": ["debug", "release", "release-debug", "unittest", "profile", "profile-gc"],
             "description": "The selected one if it is missing"}`;
 
+/// the properties compiler, configuration and buildType of input schemas
+enum string BUILD_OPTION_PROPERTIES = COMPILER_OPTION ~ `,` ~ OTHER_OPTIONS;
+
 /// input schema of the tool `set_build_options`
 enum string BUILD_OPTIONS_INPUT_SCHEMA = `{
     "type": "object",

@@ -352,6 +352,11 @@ window opens as usual. Not in the console version.
 - `run_tests` (`IDEFrame.mcpTest`): `BuildOperation.Test` in the same queue as `build`. It leaves the Errors tab and `get_errors`
   alone. A test can hang: it has a timeout, and cancelling kills the test program too (`ExternalProcess.killsChildren`: a process
   group, on Windows a job object). Its output is limited (`Builder.MAX_TEST_OUTPUT`). `builders/testresults.d` reads the D runtime's output.
+- `debug_start`, `debug_control` (#807, `debugsession.d`): an entry with `debugs` in the queue of `build`; then `startAgentDebug` starts the
+  debugger. `AgentDebugSession` gets the events of `DebuggerUIHandler` (`DebugObserver`) and the Console tab's output
+  (`TerminalWidget.onOutput`), and answers the waiting calls shortly after a stop, as the output can come later than the stop. After the
+  timeout the answer is "running". The agent's breakpoints (`Breakpoint.isTemporary`) aren't saved, and are removed when the session ends.
+  A refused step or continue comes as `onResponse(ResponseCode.Fail)`. The test needs GDB on Linux.
 - Compiler, configuration and build type (`buildoptions.d`): `build` takes them for one build, `run_tests` only the compiler (`BuildChoice`,
   given to `startBuild`), checked when the build starts, since calls wait in a queue. `set_build_options` changes the IDE's selection, all or
   nothing, and not during a build (also an automatic one) or with a dialog open. The configurations are read from the

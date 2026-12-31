@@ -302,9 +302,10 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
     /// true once the end of the program was reported (`onDebugState(stopped)`)
     private bool _exitReported;
 
-    private void reportProgramExited() {
+    /// `reason`: `unknown` if it was the debugger that ended
+    private void reportProgramExited(StateChangeReason reason = StateChangeReason.exited) {
         _exitReported = true;
-        _callback.onDebugState(DebuggingState.stopped, StateChangeReason.exited, null, null);
+        _callback.onDebugState(DebuggingState.stopped, reason, null, null);
     }
 
     /// the debugger exited or crashed while the session went on (mago-mi crashes at the program's exit without
@@ -332,7 +333,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         Log.w(msg);
         _callback.onDebuggerMessage(msg);
         _exitCode = -1;
-        reportProgramExited();
+        reportProgramExited(StateChangeReason.unknown);
     }
 
     bool _threadJoined = false;
@@ -368,7 +369,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
     void execStart() {
         submitRequest("handle SIGUSR1 nostop noprint");
         submitRequest("handle SIGUSR2 nostop noprint");
-        _startRequestId = submitRequest("-exec-run");
+        _startRequestId = submitExec("-exec-run");
     }
 
     void execAbort() {
@@ -476,10 +477,22 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
         }
     }
 
-    /// a command that lets the program go on
+    /// a command that lets the program go on: its error is reported, e.g. of Step out in the outermost frame
+    private class ExecRequest : GDBRequest {
+        this(string cmd) { super(cmd); }
+        override void onError() { reportRefused(params); }
+    }
+
     private int submitExec(string command) {
         _lastExec = command;
-        return submitRequest(command);
+        auto request = new ExecRequest(command);
+        submitRequest(request);
+        return request.id;
+    }
+
+    private void reportRefused(MIValue error) {
+        string msg = error ? error.getString("msg") : null;
+        _callback.onResponse(ResponseCode.Fail, msg.length ? msg : "no reason given");
     }
 
     /// step over
@@ -548,6 +561,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             Log.d("Run to cursor: breakpoint refused: ", msg);
             if (msg.length)
                 _callback.onDebuggerMessage(msg);
+            reportRefused(params);
         }
     }
 
@@ -569,6 +583,7 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             // not continued (e.g. the program ended meanwhile)
             if (_runToNumber == _insert.number)
                 removeRunToBreakpoint();
+            reportRefused(params);
         }
     }
 
@@ -1021,6 +1036,8 @@ class GDBInterface : ConsoleDebuggerInterface, TextCommandTarget {
             } else if (reason.equal("signal-received") || reason.equal("exception-received")) {
                 // exception-received: lldb-mi's crash stop, without a frame (#725)
                 //_requests.targetIsReady();
+                if (location)
+                    location.signal = params.getString("signal-name");
                 updateState();
                 _callback.onDebugState(DebuggingState.paused, StateChangeReason.exception, location, bp);
             } else if (reason.equal("exited-normally")) {
