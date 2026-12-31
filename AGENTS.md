@@ -101,10 +101,12 @@ Dependencies (`dub.json`):
   2026-11-24. For the next dlangui release, raise the range in those four places once code.dlang.org lists it.
   A local `dub.selections.json` (gitignored) can point dlangui to `{"path": "../dlangui"}`, so the IDE builds against
   the dlangui checkout (the path selection wins over the version range); CI fetches the release from code.dlang.org.
-- `dcd` from git: DCD master 49dfb2b (0.19.4 + dlang-community/DCD#874 and DCD#877, base classes resolved in import
-  cycles, DCD#876; #748), until a DCD release has it; then back to a version range (`~>0.19.4` before). This brings in
+- `dcd` from git: commit 65752b1 of the fork buggins/DCD, branch `fix-ufcs-crash`: DCD master 48d671d (0.19.4 +
+  dlang-community/DCD#874 and DCD#877, base classes resolved in import cycles, DCD#876; #748) and the fix of a crash that ended
+  the IDE (#929, upstream PR dlang-community/DCD#881). Keep that branch: DUB fetches the commit from it. The source of `dcd` in
+  `windows/package.ps1` and the README must name the same repository (GPL). Until a DCD release has all of it; then back to a version range (`~>0.19.4` before). This brings in
   `dsymbol`, `libdparse` 0.25.1, `msgpack-d` and `emsi_containers`. An existing `dub.selections.json` that selects
-  `"dcd": "0.19.4"` wins without a warning: run `dub upgrade` once (the selection then names the repository and commit).
+  `"dcd": "0.19.4"` or an older commit wins without a warning (the unit test for #929 then crashes): run `dub upgrade` once (the selection then names the repository and commit).
   dub needs `git` on the PATH to fetch it (#748), also for `dub run dlangide` since v0.12.0, which was released with
   this pin: the README says so (#797). When a DCD release replaces the pin, remove that from the README.
 - `dfmt` `~>0.15.2` as a library (#126). Workarounds for bugs in dfmt 0.15.2 and libdparse 0.25.1 are listed in #910, with the upstream

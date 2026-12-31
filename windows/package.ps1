@@ -80,7 +80,7 @@ $packages = @(($describe | ConvertFrom-Json).packages | Where-Object { $_.active
 # source repositories (most recipes have no homepage); others: code.dlang.org
 $repos = @{
     "dlangide" = "https://github.com/buggins/dlangide"; "dlangui" = "https://github.com/buggins/dlangui";
-    "dcd" = "https://github.com/dlang-community/DCD"; "libdparse" = "https://github.com/dlang-community/libdparse";
+    "dcd" = "https://github.com/buggins/DCD"; "libdparse" = "https://github.com/dlang-community/libdparse";
     "emsi_containers" = "https://github.com/dlang-community/containers"; "msgpack-d" = "https://github.com/msgpack/msgpack-d";
     "inilike" = "https://github.com/FreeSlave/inilike"; "icontheme" = "https://github.com/FreeSlave/icontheme";
     "xdgpaths" = "https://github.com/FreeSlave/xdgpaths"; "isfreedesktop" = "https://github.com/FreeSlave/isfreedesktop";

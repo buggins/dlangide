@@ -13,7 +13,7 @@
 
     "dependencies": {
         "dlangui": "~>0.33.0",
-        "dcd": {"repository": "git+https://github.com/dlang-community/DCD.git", "version": "49dfb2bf0c25a9d3176088b1b0c333f95e8c1b41"},
+        "dcd": {"repository": "git+https://github.com/buggins/DCD.git", "version": "65752b1625c10935bd4dc5fb163313ac360e9605"},
         "dfmt": "~>0.15.2"
     },
 
