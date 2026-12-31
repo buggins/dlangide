@@ -550,7 +550,7 @@ class DCDInterface : Thread {
                 result.type = CompletionTypes.CallTips;
             } else {
                 result.type = CompletionTypes.IdentifierList;
-                postProcessCompletions(result.output);
+                postProcessCompletions(result.output, isAfterDot(_content[0 .. _index < $ ? _index : $]));
             }
             debug(DCD) Log.d("DCD response:\n", response, "\nCompletion result:\n", result.output);
         }
@@ -1352,31 +1352,72 @@ bool lessCompletionSymbol(ref CompletionSymbol v1, ref CompletionSymbol v2) {
     return compareCompletionSymbol(v1, v2) < 0;
 }
 
-void postProcessCompletions(ref CompletionSymbol[] completions) {
-    import std.algorithm.sorting : sort;
-    completions.sort!(lessCompletionSymbol);
-    CompletionSymbol[] res;
-    bool hasKeywords = false;
-    bool hasNonKeywords = false;
-    bool[dstring] found;
-    foreach(s; completions) {
-        if (s.kind == 'k')
-            hasKeywords = true;
-        else
-            hasNonKeywords = true;
+/// true if the code ends with a dot, or with a dot and the first letters of a member's name; not for a slice (`0 .. n`)
+/// or for the full stop of a comment above
+bool isAfterDot(string text) {
+    import dparse.lexer : getTokensForParser, LexerConfig, StringCache, tok;
+    import std.ascii : isAlphaNum;
+    while (text.length && (isAlphaNum(text[$ - 1]) || text[$ - 1] == '_' || text[$ - 1] >= 0x80))
+        text = text[0 .. $ - 1];
+    LexerConfig config;
+    auto cache = StringCache(StringCache.defaultBucketCount);
+    auto tokens = getTokensForParser(cast(ubyte[])text.dup, config, &cache);
+    return tokens.length && tokens[$ - 1] == tok!".";
+}
+
+/// sorts the names and leaves out those there are twice, and keywords if there is something else. `members`: what can follow a dot.
+/// DCD's kind of built-in properties like `length` is keyword, too: they come after the members, and before functions that can be
+/// called like a member (#927)
+void postProcessCompletions(ref CompletionSymbol[] completions, bool members = false) {
+    import std.algorithm : any, filter, sort;
+    import std.array : array;
+    immutable bool hasNames = completions.any!(s => s.kind != 'k');
+    if (!members && hasNames)
+        completions = completions.filter!(s => s.kind != 'k').array;
+    static int group(char kind) {
+        return kind == 'k' ? 1 : kind == 'F' ? 2 : 0;
     }
-    // remove duplicates; remove keywords if non-keyword items are found
-    foreach(s; completions) {
-        if (!(s.name in found)) {
-            found[s.name] = true;
-            if (s.kind != 'k' || !hasNonKeywords) {
-                res ~= s;
-            }
-        }
+    bool isLess(ref CompletionSymbol a, ref CompletionSymbol b) {
+        if (members && group(a.kind) != group(b.kind))
+            return group(a.kind) < group(b.kind);
+        return lessCompletionSymbol(a, b);
+    }
+    completions.sort!isLess;
+    CompletionSymbol[] res;
+    bool[dstring] found;
+    foreach (s; completions) {
+        if (s.name in found)
+            continue;
+        found[s.name] = true;
+        if (members && s.kind == 'k')
+            s.kind = 'm'; // the icon
+        res ~= s;
     }
     completions = res;
 }
 
+unittest {
+    import std.algorithm : map;
+    import std.array : array;
+    assert(isAfterDot("a.") && isAfterDot("a.le") && isAfterDot("f(). ") && isAfterDot("a.\u00E9"));
+    assert(!isAfterDot("a") && !isAfterDot("0 .. n") && !isAfterDot("0..") && !isAfterDot("a.f(") && !isAfterDot(""));
+    assert(!isAfterDot("// Text.\nre") && !isAfterDot("/* Text. */ re") && !isAfterDot("\"Text.") && isAfterDot("a. // Text\n  re"));
+
+    CompletionSymbol[] symbols() {
+        return [CompletionSymbol("sizeof"d, 'k'), CompletionSymbol("sort"d, 'F'), CompletionSymbol("size"d, 'v'), CompletionSymbol("length"d, 'k'),
+            CompletionSymbol("map"d, 'F'), CompletionSymbol("map"d, 'F'), CompletionSymbol("run"d, 'f')];
+    }
+    CompletionSymbol[] list = symbols;
+    postProcessCompletions(list, true);
+    assert(list.map!(s => s.name).array == ["run"d, "size"d, "length"d, "sizeof"d, "map"d, "sort"d]);
+    assert(list[2].kind == 'm');
+    list = symbols;
+    postProcessCompletions(list);
+    assert(list.map!(s => s.name).array == ["map"d, "run"d, "sort"d, "size"d]);
+    list = [CompletionSymbol("while"d, 'k'), CompletionSymbol("if"d, 'k')];
+    postProcessCompletions(list);
+    assert(list.map!(s => s.name).array == ["if"d, "while"d] && list[0].kind == 'k');
+}
 
 /// to test broken DCD after DUB invocation
 /// run it after DCD ModuleCache is instantiated
