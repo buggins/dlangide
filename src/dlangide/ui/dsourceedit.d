@@ -159,6 +159,8 @@ class DSourceEdit : SourceEdit, EditableContentMarksChangeListener {
         //showFolding = true;
         showWhiteSpaceMarks = true;
         showTabPositionMarks = true;
+        // ask whether to convert the line endings of a file that has different ones; they are kept otherwise
+        showMixedLineEndings = true;
         content.marksChanged = this;
     }
 

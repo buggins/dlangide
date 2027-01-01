@@ -247,7 +247,7 @@ struct LineIndex {
         _text = text;
         _starts ~= 0;
         foreach (i, char c; text)
-            if (c == '\n')
+            if (c == '\n' || (c == '\r' && (i + 1 == text.length || text[i + 1] != '\n'))) // also a single CR, as in the editor
                 _starts ~= i + 1;
     }
 
@@ -621,6 +621,22 @@ unittest {
     SymbolReference[] inCrlf = findReferencesInText(cache, crlfFile, crlfText, local);
     assert(inCrlf.length == 2 && inCrlf[1].line == 3 && inCrlf[1].column == 1, inCrlf.length.to!string);
     assert(inCrlf[1].lineText == "local++;" && inCrlf[1].enclosingFunction == "g");
+
+    // a file with CR, LF and CRLF line ends: the same lines and columns as in the editor
+    string crText = "module pkg.cr; // c\rvoid g() {\n\tint local = 1;\r\r\tlocal++;\r\n}\r";
+    string crFile = normalizedFileName(buildPath(dir, "pkg", "cr.d"));
+    write(crFile, crText);
+    LineIndex crLines = LineIndex(crText);
+    assert(crLines.lineCount == 7 && crLines.lineText(2) == "int local = 1;" && crLines.wholeLineText(3) == "");
+    assert(crLines.offsetOf(0, 100) == indexOf(crText, "\rvoid") && crLines.offsetOf(4, 100) == indexOf(crText, "\r\n}"));
+    assert(crLines.offsetOf(3, 0) == crLines.offsetOf(3, 9));
+    immutable size_t crLocal = crLines.offsetOf(4, 1);
+    assert(crLocal == indexOf(crText, "local++"));
+    ReferenceTarget localInCr;
+    assert(findReferenceTarget(cache, [dir], crFile, crText, crLocal, localInCr));
+    SymbolReference[] inCr = findReferencesInText(cache, crFile, crText, localInCr);
+    assert(inCr.length == 2 && inCr[0].line == 2 && inCr[1].line == 4 && inCr[1].column == 1, inCr.length.to!string);
+    assert(inCr[1].lineText == "local++;" && inCr[1].enclosingFunction == "g");
 
     // local declarations: their own file only
     assert(isLocalDeclaration(crlfText, crlfFile, localOffset));

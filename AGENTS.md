@@ -94,7 +94,7 @@ Baseline on 2026-11-28 with LDC 1.36.0 and DUB 1.36.0 on Linux (WSL2):
 | `dub test` | OK, "94 modules passed unittests" (v0.17.0) |
 
 Dependencies (`dub.json`):
-- `dlangui`: a version dependency from code.dlang.org, `"~>0.33.0"` (#856, 2026-12-29: no crash without OpenGL; `~>0.32.0` since #824: two-step shortcuts, key codes, `SyntaxSupportBase`; `~>0.31.1` since #793: Save As after a rename; `~>0.31.0` since #767: atomic settings saves, empty-object crash; `~>0.30.1` since #719: vsync; `~>0.30.0` since #712: settings file fixes; `~>0.29.0` since #651: grid cell editing; `~>0.28.0` since #637; `~>0.27.0` since #633; `~>0.26.0` since #629, PR #631; `~>0.25.1` since #623, PR #624; `~>0.25.0` since #621; `~>0.24.0` since #617; `~>0.23.0` since #610, PR #612; `~>0.22.0` since #594, PR #595), also in
+- `dlangui`: a version dependency from code.dlang.org, `"~>0.33.2"` (#940, 2027-01-01: mixed line endings, full paths in the file dialog, Alt+Enter in trees; `~>0.33.0` since #856: no crash without OpenGL; `~>0.32.0` since #824: two-step shortcuts, key codes, `SyntaxSupportBase`; `~>0.31.1` since #793: Save As after a rename; `~>0.31.0` since #767: atomic settings saves, empty-object crash; `~>0.30.1` since #719: vsync; `~>0.30.0` since #712: settings file fixes; `~>0.29.0` since #651: grid cell editing; `~>0.28.0` since #637; `~>0.27.0` since #633; `~>0.26.0` since #629, PR #631; `~>0.25.1` since #623, PR #624; `~>0.25.0` since #621; `~>0.24.0` since #617; `~>0.23.0` since #610, PR #612; `~>0.22.0` since #594, PR #595), also in
   `workspaces/tetris/dub.json`, `windows/makeicon.d` and the "DlangUI: hello world app" new-project template
   (`DUB_JSON_DLANGUI_HELLOWORLD` in `src/dlangide/ui/newproject.d`; it sat at `~>0.13.1` until PR #595). Before, it
   was a git dependency pinned to a release commit (#551 v0.19.0, #563 v0.20.0, #573 v0.21.0, #582 v0.21.1), because code.dlang.org listed only dlangui 0.13.1 until
@@ -113,7 +113,7 @@ Dependencies (`dub.json`):
 - `dfmt` `~>0.15.2` as a library (#126). Workarounds for bugs in dfmt 0.15.2 and libdparse 0.25.1 are listed in #910, with the upstream
   PRs: remove them when releases with the fixes are out.
 - D-Scanner and DUB are used as programs, not as libraries (checked in Dec 2026: #914, #228).
-- CI has no `dub.selections.json`, so it takes the newest dlangui of the range (0.33.1), which can differ from your local selection:
+- CI has no `dub.selections.json`, so it takes the newest dlangui of the range (0.33.2), which can differ from your local selection:
   run `dub test` with that one too.
 - Version identifiers:
   - `EmbedStandardResources` (all platforms)
@@ -261,6 +261,8 @@ Files changed by other programs (#621/#622, #623/#624; dlangui's external change
   unsaved changes, unless the user chose Keep (in `ignore` mode: whenever the file is missing).
 - Bar Save / Overwrite: `DSourceEdit.saveAfterExternalChange()` calls `SourceEdit.save(fn)`, so a failure shows the
   bar's error only (this class's `save(fn)` would add a message box).
+- Mixed line endings (#940): `DSourceEdit` sets `showMixedLineEndings`, so dlangui asks whether to convert them (to LF, CRLF or CR) or to
+  keep them. A conversion is the edit `EditAction.ConvertLineEndings`, with empty ranges: the text, the marks and the caret stay.
 
 ### Workspace model (`src/dlangide/workspace/`)
 
@@ -483,13 +485,13 @@ window opens as usual. Not in the console version.
   for leak reports ("Non-zero ... instance count") after closing the IDE.
 
 - i18n: `views/res/i18n/<lang>.ini` is loaded after dlangui's `std_<lang>.ini` and overrides the same keys. dlangui
-  ships en/ru/pl only, so es/cs/de here also carry translations of dlangui's external change strings and of
+  ships en/ru/pl only, so es/cs/de here also carry translations of dlangui's external change, mixed line endings and "File not found" strings and of
   `ACTION_SAVE`/`ACTION_CLOSE`/`ACTION_IGNORE`/`ACTION_CANCEL`; add new dlangui UI strings there when dlangui adds some.
   Every key of `en.ini` must be in all translations (ru, de, es, cs) with the same `{name}` placeholders; a
   unittest in `ui/messages.d` checks this, and also duplicate keys, byte order marks (dlangui reads one as part of
   the first key) and keys that are neither in `en.ini` nor in dlangui's `std_en.ini` (#669). The es/cs/de texts
   added in #669 are AI translations.
-- By default the IDE builds against the **dlangui release from code.dlang.org** (`~>0.33.0`, #856), not `../dlangui`. Use a path override when testing dlangui changes.
+- By default the IDE builds against the **dlangui release from code.dlang.org** (`~>0.33.2`, #940), not `../dlangui`. Use a path override when testing dlangui changes.
 - The `libs-windows` gdi32/user32 workaround (#439) is removed in #449: dlangui 0.11 links them itself (buggins/dlangui#711).
 - `src/dlangide.d` has a lot of commented-out test code (`USE_WIN_DEBUG`, `USE_GDB_DEBUG`, lldb tests).
 - A debug build writes `dcd.log` to the current directory. It is gitignored as `*.log`.
