@@ -56,7 +56,7 @@ struct AutoClosedBrackets {
 
     /// the text of the range `before` was replaced, and is the range `after` now
     void textChanged(EditAction action, TextRange before, TextRange after) {
-        if (action == EditAction.SaveContent)
+        if (action == EditAction.SaveContent || action == EditAction.ConvertLineEndings) // the text stays
             return;
         if (action == EditAction.ReplaceContent) {
             _pairs = null;
@@ -279,6 +279,7 @@ unittest {
     change(TextPosition(0, 0), TextPosition(0, 0), ["x"d, ""d]);
     assert(closed.contains(TextPosition(2, 3)));
     closed.textChanged(EditAction.SaveContent, TextRange.init, TextRange.init);
+    closed.textChanged(EditAction.ConvertLineEndings, TextRange.init, TextRange.init);
     assert(closed.contains(TextPosition(2, 3)));
     // replaced: it is normal text then
     change(TextPosition(2, 2), TextPosition(2, 4), [")"d]);
