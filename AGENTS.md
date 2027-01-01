@@ -17,7 +17,7 @@ live in the sibling directory `../dlangui` (see `../dlangui/AGENTS.md` for the D
   GrimMaple did the most recent maintenance (2023: dlangui 0.10.3 port, DCD bump, logger fix).
 - Maintained again since Nov 2026 (releases since v0.9.0); before that mostly dormant from early 2024.
   Issue #437 (2026-08) asks about a new maintainer, or moving the repo to the `dlang-supplemental` org.
-- Current version: **v0.16.0** (tagged 2026-12-30 on 80f53eae, annotated tag, release issue #912, PR #913; v0.15.0 2026-12-30 on 1ba46f44 (#898, PR #899);
+- Current version: **v0.17.0** (tagged 2027-01-01 on d71e5bb4, annotated tag, release issue #936, PR #937; v0.16.0 2026-12-30 on 80f53eae (#912, PR #913); v0.15.0 2026-12-30 on 1ba46f44 (#898, PR #899);
   v0.14.0 2026-12-29 on a092c615 (#867, PR #868); v0.13.0 2026-12-28 on d4ede6b8 (#832, PR #833); v0.12.0 2026-12-26 on f6eff97 (#795, PRs #796 and #798); v0.11.2 2026-11-27 on 60a6733, release issue #619, PR #620; v0.11.1 on 9da19c3; v0.11.0 2026-11-25 on 09ada5b; v0.10.0 2026-11-22, v0.9.0 2026-11-09).
   Old tag `v0.8.19` (`94ee171`, 2024-03-12) is not on `master` (only a dlangui dependency bump).
 - Release process: an issue with the notes and a PR bumping `views/VERSION` (no trailing newline); after the merge an
@@ -91,7 +91,7 @@ Baseline on 2026-11-28 with LDC 1.36.0 and DUB 1.36.0 on Linux (WSL2):
 | Command | Result |
 |---|---|
 | `dub build` | OK, no deprecation warnings (the DlangIDE sources have none since #439) |
-| `dub test` | OK, "90 modules passed unittests" (v0.16.0) |
+| `dub test` | OK, "94 modules passed unittests" (v0.17.0) |
 
 Dependencies (`dub.json`):
 - `dlangui`: a version dependency from code.dlang.org, `"~>0.33.0"` (#856, 2026-12-29: no crash without OpenGL; `~>0.32.0` since #824: two-step shortcuts, key codes, `SyntaxSupportBase`; `~>0.31.1` since #793: Save As after a rename; `~>0.31.0` since #767: atomic settings saves, empty-object crash; `~>0.30.1` since #719: vsync; `~>0.30.0` since #712: settings file fixes; `~>0.29.0` since #651: grid cell editing; `~>0.28.0` since #637; `~>0.27.0` since #633; `~>0.26.0` since #629, PR #631; `~>0.25.1` since #623, PR #624; `~>0.25.0` since #621; `~>0.24.0` since #617; `~>0.23.0` since #610, PR #612; `~>0.22.0` since #594, PR #595), also in
@@ -172,7 +172,7 @@ src/dlangide/
 src/ddebug/              debugger abstraction + GDB/MI implementation (independent of dlangide.*, uses dlangui logger)
 src/ddc/lexer/           old hand-written D tokenizer/lexer (used by syntax highlighting / smart indent)
 views/
-  VERSION                version string (`v0.16.0`, no newline), bumped by hand before tagging
+  VERSION                version string (`v0.17.0`, no newline), bumped by hand before tagging
   resources.list, console_resources.list   resources embedded in the executable
   res/                   ide_theme_default.xml, ide_theme_dark.xml, console_ide_theme_*.xml, mdpi/ + hdpi/ icons,
                          i18n/{en,ru,de,es,cs}.ini
