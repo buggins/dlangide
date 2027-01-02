@@ -31,7 +31,9 @@ string accessToken(string file) {
     import core.thread : Thread;
     import core.time : msecs;
     import std.exception : enforce;
-    import std.file : exists;
+    import std.file : exists, mkdirRecurse;
+    import std.path : dirName;
+    mkdirRecurse(file.dirName);
     foreach (attempt; 0 .. 20) {
         if (!file.exists && createPrivate(file, randomText()))
             continue; // read below, as any other one
@@ -42,6 +44,46 @@ string accessToken(string file) {
     }
     enforce(false, file ~ " has no valid token. Delete it to get a new one");
     assert(false);
+}
+
+/// The token in `file` now, null if there is none: the user can have made a new one, also in another IDE
+string currentToken(string file) {
+    import core.thread : Thread;
+    import core.time : msecs;
+    foreach (attempt; 0 .. 5) {
+        if (string token = readToken(file))
+            return token;
+        Thread.sleep(10.msecs); // Windows: also for a moment while the file is replaced
+    }
+    return null;
+}
+
+/// Puts a new token into `file` and returns it. Throws if that isn't possible
+string newToken(string file) {
+    import core.thread : Thread;
+    import core.time : msecs;
+    import std.conv : text;
+    import std.exception : enforce;
+    import std.file : exists, FileException, mkdirRecurse, remove, rename;
+    import std.path : dirName;
+    import std.process : thisProcessID;
+    mkdirRecurse(file.dirName);
+    string token = randomText();
+    string part = text(file, ".", thisProcessID, ".tmp");
+    if (part.exists) // of an IDE that ended in between
+        remove(part);
+    enforce(createPrivate(part, token), "Can't create " ~ part);
+    scope(failure) if (part.exists) remove(part);
+    for (int attempt; ; attempt++) {
+        try {
+            rename(part, file);
+            return token;
+        } catch (FileException e) { // Windows: another IDE reads the old one just now
+            if (attempt >= 20)
+                throw e;
+            Thread.sleep(20.msecs);
+        }
+    }
 }
 
 /// null if the file is missing or there is no token in it
@@ -108,6 +150,7 @@ unittest {
     import std.file;
     import std.path : buildPath;
     import std.process : thisProcessID;
+    import std.range : walkLength;
     string dir = buildPath(tempDir, "dlangide-token-" ~ to!string(thisProcessID));
     mkdirRecurse(dir);
     scope(exit) rmdirRecurse(dir);
@@ -121,9 +164,16 @@ unittest {
     }
     write(file, token ~ "\r\n"); // changed in an editor
     assert(accessToken(file) == token && !createPrivate(file, "x"));
+    assert(currentToken(file) == token);
+    string other = newToken(file);
+    assert(other != token && currentToken(file) == other && accessToken(file) == other && dirEntries(dir, SpanMode.shallow).walkLength == 1);
+    version (Posix)
+        assert((getAttributes(file) & octal!777) == octal!600);
+    token = other;
     write(file, "short");
     assert(readToken(file) is null);
     remove(file);
-    assert(readToken(file) is null && accessToken(file) != token);
-    assertThrown(accessToken(buildPath(dir, "missing", TOKEN_FILE)));
+    assert(currentToken(file) is null && accessToken(file) != token && newToken(buildPath(dir, "new", TOKEN_FILE)).length == 64
+        && accessToken(buildPath(dir, "other", TOKEN_FILE)).length == 64);
+    assertThrown(accessToken(buildPath(file, TOKEN_FILE))); // a file instead of the folder
 }

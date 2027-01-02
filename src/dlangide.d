@@ -234,7 +234,8 @@ extern (C) int UIAppMain(string[] args) {
 
         IDEFrame frame = new IDEFrame(window, commandLine.settingsDir);
         frame.startedByAgent = commandLine.mcp;
-        frame.servesAgents = commandLine.mcp || commandLine.mcpPort;
+        frame.mcpFixedPort = commandLine.mcpPort;
+        frame.mcpMostAllowed = commandLine.mcpAllow;
         static if (BACKEND_GUI) {
             // the smallest window size the IDE is usable at, without window scrollbars for the toolbar row (#573):
             // dlangui limits a resizable window to the main widget's min size; in points, so it scales with the DPI
@@ -278,9 +279,9 @@ extern (C) int UIAppMain(string[] args) {
         // restore window state, size, position
         frame.restoreUIStateOnStartup();
         if (commandLine.mcp)
-            frame.startMcpServer(mcpStreams, commandLine.mcpAllow);
-        else if (commandLine.mcpPort)
-            frame.startMcpServer(commandLine.mcpPort, commandLine.mcpAllow);
+            frame.startMcpServer(mcpStreams);
+        else
+            frame.updateMcpServer();
 
         //jsonTest();
 

@@ -302,19 +302,23 @@ Other programs have a configuration file, often in this form:
 }
 ```
 
-Agents can also use a DlangIDE window that you have open yourself, over HTTP. Start it with a port of your choice:
+Agents can also use a DlangIDE window that you have open yourself, over HTTP. It is off by default. To switch it on, go to the
+preferences, "AI agents (MCP)", tick "AI agents on this computer can connect" and choose Apply. For Claude Code, "Copy command for Claude Code"
+there gives you the command to run in a terminal in your project's folder:
 
-    dlangide --mcp=localhost:8765 /path/to/project
+    claude mcp add --transport http dlangide http://localhost:8765/mcp --header "Authorization: Bearer <access token>"
 
-Each agent needs the access token, which DlangIDE creates in the file `mcp-token` of your settings folder (`~/.dlangide`, on Windows
-`%APPDATA%\.dlangide`; the Compiler Log shows the full path). Who has it can build projects, and a build runs the commands in their
-`dub.json`: don't share it. Delete the file to get a new one at the next start. For Claude Code:
-
-    claude mcp add --transport http dlangide http://localhost:8765/mcp --header "Authorization: Bearer $(cat ~/.dlangide/mcp-token)"
-
-Only programs on the same computer can connect, and no web pages. Several agents can be connected at once. This window doesn't close
-when they leave, and a program that an agent debugs goes on then. An agent can only read the folders that belonged to your projects when you opened the
-workspace: after adding a dependency, open it again.
+- **Access token:** each agent needs it. It is in the file `mcp-token` of your settings folder (`~/.dlangide`, on Windows `%APPDATA%\.dlangide`).
+  Who has it can build projects, and a build runs the commands in their `dub.json`: don't share it. "New access token" in the
+  preferences replaces it at once in all windows, but calls that already run go on; your agents then need the new one. For Claude Code, also after a change of the port, run
+  `claude mcp remove dlangide` first and then the new command.
+- **Switching off:** counts for all open windows, except for those with their own port on the command line.
+- **Who can connect:** only programs on the same computer, and no web pages. Several agents can be connected at once.
+- **Several windows:** a port can be used by one window only, the first one that is open. Give another one its own port on the command line, which
+  counts instead of the preferences: `dlangide --mcp=localhost:8766 /path/to/project`.
+- **Your window stays yours:** it doesn't close when the agents leave, and a program that an agent debugs goes on then.
+- **New dependencies:** an agent can only read the folders that belonged to your projects when you opened the workspace. After adding a dependency,
+  open it again.
 
 | Tool | What it does |
 |---|---|

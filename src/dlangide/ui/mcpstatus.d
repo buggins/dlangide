@@ -2,6 +2,7 @@
 module dlangide.ui.mcpstatus;
 
 import core.time : Duration, MonoTime, msecs;
+import std.conv : to;
 import dlangide.ui.messages : trMsg;
 import dlangui.core.types;
 import dlangui.widgets.controls : ImageWidget;
@@ -12,12 +13,14 @@ import dlangui.widgets.widget;
 private enum Duration SHOWN_TIME = 500.msecs;
 
 /// Shows that an AI agent uses the IDE; another icon while a call of the agent is handled. The tooltip has the agent's name
-/// and its last tool. (The console version has no MCP server)
+/// and its last tool, or where agents can connect. (The console version has no MCP server)
 class McpStatusPanel : HorizontalLayout {
     private ImageWidget _icon;
     private Activity _activity;
     private bool _shown;
     private ulong _timer;
+    /// where agents can connect; null if an agent has started the IDE
+    string address;
 
     this() {
         super("MCP_STATUS");
@@ -32,7 +35,7 @@ class McpStatusPanel : HorizontalLayout {
 
     /// `client`, `tool`: null if they aren't known
     void setState(string client, string tool, bool busy) {
-        tooltipText = tooltip(client, tool);
+        tooltipText = tooltip(client, tool, address);
         _activity.set(busy, MonoTime.currTime);
         update();
     }
@@ -78,10 +81,14 @@ private struct Activity {
     }
 }
 
-private dstring tooltip(string client, string tool) {
+private dstring tooltip(string client, string tool, string address) {
+    if (address.length && !client.length && !tool.length)
+        return trMsg("MCP_STATUS_ADDRESS", "address", address);
     dstring text = trMsg("MCP_STATUS_CLIENT", "client", client.length ? shortName(client)
         : UIString.fromId("MCP_STATUS_UNKNOWN_CLIENT"c).value);
-    return tool.length ? text ~ ", "d ~ trMsg("MCP_STATUS_LAST_TOOL", "tool", tool) : text;
+    if (tool.length)
+        text ~= ", "d ~ trMsg("MCP_STATUS_LAST_TOOL", "tool", tool);
+    return address.length ? text ~ " ("d ~ address.to!dstring ~ ")"d : text;
 }
 
 /// the name comes from another program

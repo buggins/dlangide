@@ -725,10 +725,12 @@ class Project : WorkspaceItem {
                 dst ~= item;
         }
     }
+    /// `ideSettings`: null: without the compiler's own ones, which take some ms to find
     @property string[] importPaths(IDESettings ideSettings) {
         string[] res;
         addUnique(res, sourcePaths);
-        addUnique(res, builderSourcePaths(ideSettings));
+        if (ideSettings)
+            addUnique(res, builderSourcePaths(ideSettings));
         foreach(dep; _dependencies) {
             addUnique(res, dep.sourcePaths);
         }

@@ -340,13 +340,15 @@ window opens as usual. Not in the console version.
   the protocol. `McpStdio`: a reader and a writer thread; a client that is gone is a write error, not a `SIGPIPE` (a handler:
   child processes would inherit `SIG_IGN`). `leaveClientsStderr()`: the IDE can outlive the client, whose stderr pipe would then make
   each log line throw. `surviveTermination()`: while it stays open for unsaved changes, the client's SIGTERM is ignored.
-- `--mcp=localhost:<port>` (`http.d`, `httpclients.d`, `token.d`): agents use an IDE that the user has open. Our own small HTTP server, one request
+- `--mcp=localhost:<port>`, or the settings `mcp/http` and `mcp/port` (`http.d`, `httpclients.d`, `token.d`): agents use an IDE that the user
+  has open. `IDEFrame.updateMcpServer()` starts and stops it as `mcpWantedPort` says; the page is `ui/mcppage.d`. Our own small HTTP server, one request
   per connection, a fixed number of threads (the stack of a thread that has ended stays until the GC finds it). Socket functions with a
   time limit fail with `EINTR` when the GC stops the threads (`wasInterrupted`). `checkClient`: only localhost as the host, no `Origin`,
-  the token of the file `mcp-token` (in the user's own settings folder, also with `--settings-dir`). With handshake, clients have a session and an `McpServer` each; each message of 2026-07-28 has a server
+  the token of the file `mcp-token` (in the user's own settings folder, also with `--settings-dir`), which is read for each request. With handshake, clients have a session and an `McpServer` each; each message of 2026-07-28 has a server
   of its own, and the client cancels by closing the connection. An answer that takes longer, or with progress, is an event stream, but not before `HttpExchange.started()`: until then it can be an
   HTTP status or start a session.
-  `IDEFrame.servesAgents`: any agent can use the IDE; `startedByAgent`: only with stdio, what makes the IDE the agent's own (it closes with
+  The folders an agent may read are recorded when a workspace is opened, also without agents (`addKnownFolders()`): don't do it again when the
+  server starts. `IDEFrame.startedByAgent`: only with stdio, what makes the IDE the agent's own (it closes with
   the agent, saves before all builds, yields in shared settings).
 - `server.d`: the protocol without threads or IDE: 2026-07-28 (no handshake, version in each request's `_meta`) and
   2025-11-25/2025-06-18 (`initialize`). A tool gets an `McpCall` and answers it with `succeed` or `fail`, at once or

@@ -18,6 +18,12 @@ import std.socket;
 /// the path of the address that agents use
 enum string MCP_PATH = "/mcp";
 
+/// the address that agents use
+string mcpAddress(ushort port) {
+    import std.conv : to;
+    return "http://localhost:" ~ to!string(port) ~ MCP_PATH;
+}
+
 /// a longer request line with headers is refused
 private enum size_t MAX_HEAD = 16 * 1024;
 /// a longer message is refused
@@ -229,7 +235,7 @@ private bool sameSecret(const(char)[] a, const(char)[] b) {
 }
 
 /// Who may connect: only programs on this computer that know the token, and no web page. Throws if it isn't one
-void checkClient(ref const HttpRequest request, string token) {
+void checkClient(ref const HttpRequest request, lazy string currentToken) {
     import std.string : strip;
     import std.uni : icmp;
     // a web page can use its own name for this computer's address (DNS rebinding), and then read the answers
@@ -242,6 +248,7 @@ void checkClient(ref const HttpRequest request, string token) {
         throw new HttpException(404, "The address of the MCP server ends with " ~ MCP_PATH);
     string given = request.header("authorization");
     enum SCHEME = "bearer ";
+    string token = currentToken;
     if (!token.length || given.length < SCHEME.length || icmp(given[0 .. SCHEME.length], SCHEME) != 0
             || !sameSecret(given[SCHEME.length .. $].strip, token))
         throw new HttpException(401, "The access token is missing or wrong. DlangIDE's log panel says where it is");
@@ -421,7 +428,7 @@ private string decodedHeader(string value) {
 /// Accepts connections from this computer
 final class HttpListener {
     private Socket[] _sockets;
-    private string _token;
+    private string delegate() _token;
     private void delegate(HttpExchange) _onExchange;
     private void delegate(HttpExchange) _onGone;
     private Thread _thread;
@@ -432,9 +439,9 @@ final class HttpListener {
     private Connection[] _waiting;
     private Condition _hasWaiting;
 
-    /// `onExchange` gets the messages, `onGone` those whose clients didn't wait for the answer. Both are called in the connections'
+    /// `token` returns the one that is valid now, null if there is none. `onExchange` gets the messages, `onGone` those whose clients didn't wait for the answer. All are called in the connections'
     /// threads. Throws a SocketException if the port can't be used
-    this(ushort port, string token, void delegate(HttpExchange) onExchange, void delegate(HttpExchange) onGone) {
+    this(ushort port, string delegate() token, void delegate(HttpExchange) onExchange, void delegate(HttpExchange) onGone) {
         _token = token;
         _onExchange = onExchange;
         _onGone = onGone;
@@ -605,7 +612,7 @@ private bool wasInterrupted() {
 }
 
 private final class Connection {
-    private string _token;
+    private string delegate() _token;
     private void delegate(HttpExchange) _onExchange;
     private void delegate(HttpExchange) _onGone;
     private Socket _socket;
@@ -621,7 +628,7 @@ private final class Connection {
     /// then again after this time
     private enum Duration ALIVE_TIME = 15.seconds;
 
-    this(string token, void delegate(HttpExchange) onExchange, void delegate(HttpExchange) onGone, Socket socket) {
+    this(string delegate() token, void delegate(HttpExchange) onExchange, void delegate(HttpExchange) onGone, Socket socket) {
         _token = token;
         _onExchange = onExchange;
         _onGone = onGone;
@@ -698,7 +705,7 @@ private final class Connection {
         MonoTime until = MonoTime.currTime + HEAD_TIME;
         auto reader = HttpReader((ubyte[] buffer) => receive(buffer, until));
         HttpRequest request = reader.readHead();
-        checkClient(request, _token);
+        checkClient(request, _token());
         auto exchange = new HttpExchange();
         if (request.method == "DELETE") {
             exchange.isDelete = true;
@@ -1040,7 +1047,7 @@ unittest {
         port = to!ushort(probe.localAddress.toPortString);
         probe.close();
         try {
-            listener = new HttpListener(port, "secret", &onExchange, (HttpExchange e) { atomicOp!"+="(gone, 1); });
+            listener = new HttpListener(port, () => "secret", &onExchange, (HttpExchange e) { atomicOp!"+="(gone, 1); });
             break;
         } catch (SocketException e) { // tried again
             continue;
@@ -1106,7 +1113,7 @@ unittest {
 
     bool taken;
     try
-        new HttpListener(port, "secret", null, null);
+        new HttpListener(port, null, null, null);
     catch (SocketException e)
         taken = true;
     assert(taken);
@@ -1120,6 +1127,6 @@ unittest {
     listener = null;
     char[10] nothing;
     assert(waits.receive(nothing[]) <= 0);
-    auto again = new HttpListener(port, "secret", null, null);
+    auto again = new HttpListener(port, null, null, null);
     again.stop();
 }

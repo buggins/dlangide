@@ -89,7 +89,7 @@ abstract class McpSession {
     private McpHost _host;
     private McpTool[] _tools;
     private string _version;
-    /// null when the window closes
+    /// null when the session has ended
     private CustomEventTarget _uiThread;
 
     private this(McpHost host, CustomEventTarget uiThread, string ideVersion) {
@@ -105,7 +105,7 @@ abstract class McpSession {
     void checkAllowed() {
     }
 
-    /// the window closes: to be called in the UI thread
+    /// the window closes, or agents can't connect any more: to be called in the UI thread. What waits for it doesn't run then
     void stop() {
         synchronized (this)
             _uiThread = null;
@@ -114,8 +114,16 @@ abstract class McpSession {
     private void post(void delegate() dg) {
         synchronized (this) {
             if (_uiThread)
-                _uiThread.executeInUiThread(dg);
+                _uiThread.executeInUiThread(() {
+                    if (!isStopped)
+                        dg();
+                });
         }
+    }
+
+    private bool isStopped() {
+        synchronized (this)
+            return _uiThread is null;
     }
 
     /// for a client; `send`: see McpServer
@@ -575,8 +583,8 @@ final class McpHttpSession : McpSession {
     /// those with a running call
     private bool[McpServer] _busy;
 
-    /// Throws if the port can't be used
-    this(ushort port, string token, McpHost host, CustomEventTarget uiThread, string ideVersion) {
+    /// `token`: see HttpListener. Throws if the port can't be used
+    this(ushort port, string delegate() token, McpHost host, CustomEventTarget uiThread, string ideVersion) {
         super(host, uiThread, ideVersion);
         _clients = new McpHttpClients(&newClient, () => randomText());
         _listener = new HttpListener(port, token, (HttpExchange e) { post(() => _clients.receive(e)); },
@@ -604,4 +612,33 @@ final class McpHttpSession : McpSession {
         };
         return server;
     }
+}
+
+// a message that waits for the UI thread when the session ends isn't handled any more
+unittest {
+    import std.typecons : BlackHole;
+    static class Queue : BlackHole!CustomEventTarget {
+        void delegate()[] waiting;
+        override void executeInUiThread(void delegate() runnable) {
+            waiting ~= runnable;
+        }
+    }
+    static class TestSession : McpSession {
+        this(CustomEventTarget uiThread) {
+            super(new BlackHole!McpHost, uiThread, "1");
+        }
+        override void start() {
+        }
+    }
+    auto queue = new Queue;
+    auto session = new TestSession(queue);
+    int handled;
+    session.post(() { handled++; });
+    queue.waiting[0]();
+    assert(handled == 1);
+    session.post(() { handled++; });
+    session.stop();
+    queue.waiting[1]();
+    session.post(() { handled++; });
+    assert(handled == 1 && queue.waiting.length == 2);
 }
