@@ -5,7 +5,8 @@ import core.time : Duration, MonoTime, msecs;
 import std.conv : to;
 import dlangide.ui.messages : trMsg;
 import dlangui.core.types;
-import dlangui.widgets.controls : ImageWidget;
+import dlangui.core.config : BACKEND_GUI;
+import dlangui.widgets.controls : ImageWidget, TextWidget;
 import dlangui.widgets.layouts : HorizontalLayout;
 import dlangui.widgets.widget;
 
@@ -13,9 +14,12 @@ import dlangui.widgets.widget;
 private enum Duration SHOWN_TIME = 500.msecs;
 
 /// Shows that an AI agent uses the IDE; another icon while a call of the agent is handled. The tooltip has the agent's name
-/// and its last tool, or where agents can connect. (The console version has no MCP server)
+/// and its last tool, or where agents can connect.
 class McpStatusPanel : HorizontalLayout {
-    private ImageWidget _icon;
+    static if (BACKEND_GUI)
+        private ImageWidget _icon;
+    else
+        private TextWidget _icon;
     private Activity _activity;
     private bool _shown;
     private ulong _timer;
@@ -24,9 +28,13 @@ class McpStatusPanel : HorizontalLayout {
 
     this() {
         super("MCP_STATUS");
-        _icon = new ImageWidget();
-        _icon.minWidth = makePointSize(15); // 20 px at 100%, as the status line's other icon
-        _icon.minHeight = makePointSize(15);
+        static if (BACKEND_GUI) {
+            _icon = new ImageWidget();
+            _icon.minWidth = makePointSize(15); // 20 px at 100%, as the status line's other icon
+            _icon.minHeight = makePointSize(15);
+        } else {
+            _icon = new TextWidget();
+        }
         _icon.alignment = Align.Center;
         addChild(_icon);
         showIcon();
@@ -51,7 +59,10 @@ class McpStatusPanel : HorizontalLayout {
     }
 
     private void showIcon() {
-        _icon.drawableId = _shown ? "mcp-active" : "mcp";
+        static if (BACKEND_GUI)
+            _icon.drawableId = _shown ? "mcp-active" : "mcp";
+        else
+            _icon.text = _shown ? "MCP*"d : "MCP "d;
     }
 
     override bool onTimer(ulong id) {

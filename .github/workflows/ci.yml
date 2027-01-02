@@ -100,6 +100,10 @@ jobs:
       - name: Build (console configuration)
         run: dub build -c console
 
+      - name: MCP server test (console configuration)
+        if: runner.os != 'macOS'
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} tools/mcptest.py --console bin/dlangide${{ runner.os == 'Windows' && '.exe' || '' }}
+
       - name: Build (freetype configuration)
         if: runner.os == 'Windows'
         run: dub build -c freetype

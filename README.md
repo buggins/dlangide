@@ -259,6 +259,7 @@ Command line
 |---|---|
 | `--mcp` | serves an AI agent, see below |
 | `--mcp=localhost:<port>` | AI agents can use this window over HTTP, see below |
+| `--mcp=<IP address>:<port>` | also agents on other computers, without encryption, see below |
 | `--mcp-allow=read` | with `--mcp`: the agent can't build or run anything, whatever the preferences say; `build`: it can't change files |
 | `--settings-dir=<folder>` | uses the settings in this folder instead of yours; a folder without settings gets a copy of them |
 | `--log-file=<file>` | writes the log to this file |
@@ -279,7 +280,7 @@ Use with AI coding agents
 
 DlangIDE can be an [MCP](https://modelcontextprotocol.io) server: an AI agent such as Claude Code starts it and uses what the IDE
 knows about a D workspace. It is the normal IDE with its window, so you see the builds the agent starts. The console version
-doesn't have it.
+can't be started by the agent, but agents can connect to it, see below.
 
 Give the agent's program this command, with the full path if `dlangide` isn't in the `PATH`:
 
@@ -306,7 +307,7 @@ Agents can also use a DlangIDE window that you have open yourself, over HTTP. It
 preferences, "AI agents (MCP)", tick "AI agents on this computer can connect" and choose Apply. For Claude Code, "Copy command for Claude Code"
 there gives you the command to run in a terminal in your project's folder:
 
-    claude mcp add --transport http dlangide http://localhost:8765/mcp --header "Authorization: Bearer <access token>"
+    claude mcp add --transport http dlangide "http://localhost:8765/mcp" --header "Authorization: Bearer <access token>"
 
 - **Access token:** each agent needs it. It is in the file `mcp-token` of your settings folder (`~/.dlangide`, on Windows `%APPDATA%\.dlangide`).
   Who has it can build projects, and a build runs the commands in their `dub.json`: don't share it. "New access token" in the
@@ -314,6 +315,11 @@ there gives you the command to run in a terminal in your project's folder:
   `claude mcp remove dlangide` first and then the new command.
 - **Switching off:** counts for all open windows, except for those with their own port on the command line.
 - **Who can connect:** only programs on the same computer, and no web pages. Several agents can be connected at once.
+- **Agents on another computer:** best through an SSH tunnel, which is encrypted. Run this on the agent's computer and use `http://localhost:8765/mcp` there:
+  `ssh -N -L 8765:localhost:8765 user@your-computer`. In a network that you trust, or for a virtual machine or container,
+  `dlangide --mcp=0.0.0.0:8765 /path/to/project` lets others connect directly (`0.0.0.0` stands for all IPv4 addresses of your computer, `[::]` for all
+  IPv6 ones; one of them is possible, too). There is no encryption then: others in the network may be able to read your code and the access token.
+- **In a terminal:** the console version can be used over HTTP, too. It has no button that copies the command.
 - **Several windows:** a port can be used by one window only, the first one that is open. Give another one its own port on the command line, which
   counts instead of the preferences: `dlangide --mcp=localhost:8766 /path/to/project`.
 - **Your window stays yours:** it doesn't close when the agents leave, and a program that an agent debugs goes on then.

@@ -74,7 +74,7 @@ import dlangide.mcp.buildoptions : BuildChoice, BuildOptions, CompilerInfo, reso
 import dlangide.mcp.debugsession : AgentDebugSession, BreakpointCommand, breakpointResult, DebugAction, DebugCommand,
     DebugExpression, DebugObserver, DebugRequest, DebugStateQuery, debugStateResult, expressionError, expressionResult;
 import dlangide.mcp.dependencies : changeDependency, changeFailedText, dependencyJson, DependencyArguments;
-import dlangide.mcp.http : mcpAddress;
+import dlangide.mcp.address : McpAddress;
 import dlangide.mcp.server : emptyJsonObject, mcpAccessName, McpAccess, McpCall, readMcpAccess, validText;
 import dlangide.mcp.session;
 import dlangide.ui.mcpstatus : McpStatusPanel;
@@ -3413,7 +3413,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         ShortcutModel shortcuts = createShortcutModel(mainMenuItems);
         SettingsDialog dlg = new SettingsDialog(UIString.fromId("HEADER_SETTINGS"c), window, s,
             createSettingsPages(shortcuts, buildNormalizedPath(settingsDir, "shortcuts"),
-                mcpTokenFile, mcpFixedPort));
+                mcpTokenFile, mcpFixedAddress));
         dlg.dialogResult = delegate(Dialog dlg, const Action result) {
             if (result.id == ACTION_APPLY.id) {
                 //Log.d("settings after edit:\n", s.toJSON(true));
@@ -4961,8 +4961,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     private McpAllowFile[] _mcpAllowFiles;
     private ulong _mcpAllowTimer;
 
-    /// the port of the command line for AI agents, whatever the preferences say; 0 if there is none
-    ushort mcpFixedPort;
+    /// the address of the command line for AI agents, whatever the preferences say; port 0 if there is none
+    McpAddress mcpFixedAddress;
     /// the port where agents can connect now, 0 if they can't
     private ushort _mcpPort;
     /// the preference as another IDE may have changed it
@@ -4972,10 +4972,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /// the port where agents should be able to connect, 0: they shouldn't
     @property ushort mcpWantedPort() {
-        static if (BACKEND_CONSOLE)
-            return 0;
-        else
-            return startedByAgent ? 0 : mcpFixedPort ? mcpFixedPort : _settings.mcpPort;
+        return startedByAgent ? 0 : mcpFixedAddress.port ? mcpFixedAddress.port : _settings.mcpPort;
     }
 
     /// not in the folder of --settings-dir, which others may be able to read
@@ -5015,29 +5012,34 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     private bool switchedOffElsewhere() {
         if (_mcpHttpNotSaved && _mcpPort && _mcpHttpFile.on && _mcpHttpFile.port == _mcpPort)
             _mcpHttpNotSaved = false; // it was, with another change
-        return _mcpPort && !mcpFixedPort && !_mcpHttpNotSaved && !_mcpHttpFile.on;
+        return _mcpPort && !mcpFixedAddress.port && !_mcpHttpNotSaved && !_mcpHttpFile.on;
     }
 
     /// the log panel says where agents can connect, or why they can't
     private void startMcpServer(ushort port) {
         import std.socket : SocketException;
         string file = mcpTokenFile;
+        immutable address = mcpFixedAddress.port ? mcpFixedAddress : McpAddress("localhost", port);
         try {
             accessToken(file);
-            startMcpServer(new McpHttpSession(port, () => currentToken(file), this, window, to!string(DLANGIDE_VERSION)), mcpAddress(port));
+            startMcpServer(new McpHttpSession(address, () => currentToken(file), this, window, to!string(DLANGIDE_VERSION)), address.url);
         } catch (SocketException e) {
-            Log.e("MCP: port ", port, " can't be used: ", e.msg);
-            _logPanel.logLine(trMsg("MSG_MCP_PORT_NOT_USABLE", "port", to!string(port)));
+            Log.e("MCP: ", address.toString, " can't be used: ", e.msg);
+            _logPanel.logLine(trMsg("MSG_MCP_ADDRESS_NOT_USABLE", "address", address.toString));
             return;
         } catch (Exception e) { // e.g. the settings folder can't be written
+            if (_mcpSession)
+                stopMcpServer(); // never open without saying so
             Log.e("MCP: no access token: ", e.msg);
             _logPanel.logLine(trMsg("MSG_MCP_NO_TOKEN", "error", validText(e.msg)));
             return;
         }
         _mcpPort = port;
         _mcpHttpFile = savedMcpHttp(_settings.setting);
-        Log.i("MCP: port ", port);
-        _logPanel.logLine(trMsg("MSG_MCP_HTTP_STARTED", "address", mcpAddress(port), "file", file));
+        Log.i("MCP: ", address.toString);
+        _logPanel.logLine(trMsg(address.isLocal ? "MSG_MCP_HTTP_STARTED" : "MSG_MCP_NETWORK_STARTED", "address", address.url, "file", file));
+        if (!address.isLocal)
+            _logPanel.logLine(trMsg("MSG_MCP_NETWORK_WARNING"));
     }
 
     /// `address`: see McpStatusPanel
@@ -5066,7 +5068,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _mcpSession.stop();
         _mcpSession = null;
         _mcpPort = 0;
-        _mcpStatus.visibility = Visibility.Gone;
+        if (_mcpStatus)
+            _mcpStatus.visibility = Visibility.Gone;
         Log.i("MCP: stopped");
         _logPanel.logLine(trMsg("MSG_MCP_HTTP_STOPPED"));
     }

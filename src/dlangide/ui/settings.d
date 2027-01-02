@@ -1,12 +1,13 @@
 module dlangide.ui.settings;
 
-import dlangui.core.config : BACKEND_GUI;
 import dlangui.core.settings;
 import dlangui.core.i18n;
 import dlangui.graphics.fonts;
 import dlangui.widgets.lists;
 import dlangui.dialogs.settingsdialog;
 import dlangide.ui.environmentitem : EnvironmentItem;
+import dlangide.mcp.address : McpAddress;
+import dlangide.ui.mcppage : McpPage;
 import dlangide.ui.shortcutmodel : ShortcutModel;
 import dlangide.ui.shortcutspage : ShortcutsPage;
 
@@ -64,8 +65,8 @@ StringListValue[] createIntValueList(int[] values, dstring suffix = ""d) {
     return res;
 }
 
-/// create DlangIDE settings pages tree; `shortcuts`: the shortcuts to edit; `mcpTokenFile`, `mcpFixedPort`: see McpPage
-SettingsPage createSettingsPages(ShortcutModel shortcuts, string shortcutPresetDir, string mcpTokenFile, ushort mcpFixedPort) {
+/// create DlangIDE settings pages tree; `shortcuts`: the shortcuts to edit; `mcpTokenFile`, `mcpFixedAddress`: see McpPage
+SettingsPage createSettingsPages(ShortcutModel shortcuts, string shortcutPresetDir, string mcpTokenFile, McpAddress mcpFixedAddress) {
     import std.conv : to;
     // Root page
     SettingsPage res = new SettingsPage("", UIString.fromRaw(""d));
@@ -169,10 +170,7 @@ SettingsPage createSettingsPages(ShortcutModel shortcuts, string shortcutPresetD
     common.addNumberEdit("common/closedFilesCount", UIString.fromId("OPTION_CLOSED_FILES_COUNT"c), 0,
         MAX_CLOSED_FILES_COUNT, DEFAULT_CLOSED_FILES_COUNT);
 
-    static if (BACKEND_GUI) { // the console version has no MCP server
-        import dlangide.ui.mcppage : McpPage;
-        res.addChild(new McpPage("mcp", UIString.fromId("OPTION_MCP"c), mcpTokenFile, mcpFixedPort));
-    }
+    res.addChild(new McpPage("mcp", UIString.fromId("OPTION_MCP"c), mcpTokenFile, mcpFixedAddress));
 
     res.addChild(new ShortcutsPage("shortcuts", UIString.fromId("OPTION_SHORTCUTS"c), shortcuts, shortcutPresetDir));
 

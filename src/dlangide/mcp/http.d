@@ -7,22 +7,15 @@
 */
 module dlangide.mcp.http;
 
+import core.atomic : atomicLoad, atomicStore;
 import core.sync.condition : Condition;
 import core.sync.mutex : Mutex;
 import core.thread : Thread;
 import core.time : Duration, MonoTime, msecs, seconds;
+import dlangide.mcp.address : isIPv4, MCP_PATH, McpAddress;
 import dlangide.mcp.server;
 import std.json;
 import std.socket;
-
-/// the path of the address that agents use
-enum string MCP_PATH = "/mcp";
-
-/// the address that agents use
-string mcpAddress(ushort port) {
-    import std.conv : to;
-    return "http://localhost:" ~ to!string(port) ~ MCP_PATH;
-}
 
 /// a longer request line with headers is refused
 private enum size_t MAX_HEAD = 16 * 1024;
@@ -32,6 +25,10 @@ private enum size_t MAX_BODY = 4 * 1024 * 1024;
 private enum size_t MAX_CONNECTIONS = 64;
 /// each serves one connection after the other; if all are busy, the next connections wait
 private enum size_t THREADS = 24;
+
+/// if other computers can connect: so many connections from one of them that haven't shown the token yet. Otherwise it could take all
+/// threads without knowing it
+private enum size_t MAX_UNKNOWN = 8;
 /// the time for the whole request line with headers, and the whole message
 private enum Duration HEAD_TIME = 10.seconds;
 /// ditto
@@ -234,12 +231,13 @@ private bool sameSecret(const(char)[] a, const(char)[] b) {
     return difference == 0;
 }
 
-/// Who may connect: only programs on this computer that know the token, and no web page. Throws if it isn't one
-void checkClient(ref const HttpRequest request, lazy string currentToken) {
+/// Who may connect: only programs that know the token, and no web page. `isLocal`: only from this computer. Throws if it isn't one
+void checkClient(ref const HttpRequest request, bool isLocal, lazy string currentToken) {
     import std.string : strip;
     import std.uni : icmp;
-    // a web page can use its own name for this computer's address (DNS rebinding), and then read the answers
-    if (!isLocalHost(request.header("host")))
+    // a web page can use its own name for this computer's address (DNS rebinding), and then read the answers. From elsewhere the
+    // computer can have any name; the token and the check below are left then
+    if (isLocal && !isLocalHost(request.header("host")))
         throw new HttpException(403, "Only localhost is allowed as the host");
     // browsers add it to the requests of web pages
     if (request.has("origin"))
@@ -256,17 +254,14 @@ void checkClient(ref const HttpRequest request, lazy string currentToken) {
 
 /// `host`: with any port, as a tunnel can have another one
 private bool isLocalHost(string host) {
-    import std.algorithm : all;
+    import std.algorithm : all, startsWith;
     import std.ascii : isDigit;
+    import std.string : lastIndexOf;
     import std.uni : icmp;
-    foreach (name; ["localhost", "127.0.0.1", "[::1]"]) {
-        if (host.length >= name.length && icmp(host[0 .. name.length], name) == 0) {
-            string rest = host[name.length .. $];
-            if (!rest.length || (rest[0] == ':' && rest[1 .. $].all!isDigit))
-                return true;
-        }
-    }
-    return false;
+    immutable ptrdiff_t colon = host.lastIndexOf(':');
+    if (colon >= 0 && host[colon + 1 .. $].all!isDigit)
+        host = host[0 .. colon];
+    return icmp(host, "localhost") == 0 || host == "[::1]" || (host.startsWith("127.") && isIPv4(host)); // digits only: no name
 }
 
 /// A message of an agent, and its answer. The connection's thread waits for it, the UI thread gives it
@@ -428,6 +423,7 @@ private string decodedHeader(string value) {
 /// Accepts connections from this computer
 final class HttpListener {
     private Socket[] _sockets;
+    private bool _isLocal;
     private string delegate() _token;
     private void delegate(HttpExchange) _onExchange;
     private void delegate(HttpExchange) _onGone;
@@ -441,17 +437,26 @@ final class HttpListener {
 
     /// `token` returns the one that is valid now, null if there is none. `onExchange` gets the messages, `onGone` those whose clients didn't wait for the answer. All are called in the connections'
     /// threads. Throws a SocketException if the port can't be used
-    this(ushort port, string delegate() token, void delegate(HttpExchange) onExchange, void delegate(HttpExchange) onGone) {
+    this(McpAddress address, string delegate() token, void delegate(HttpExchange) onExchange, void delegate(HttpExchange) onGone) {
+        _isLocal = address.isLocal;
         _token = token;
         _onExchange = onExchange;
         _onGone = onGone;
         _mutex = new Mutex();
         _hasWaiting = new Condition(_mutex);
         scope(failure) closeSockets();
+        version (OSX) { // there, a port can be used for one address and by another program for all: agents would get the wrong one
+            if (!address.isIPv6 && answers(new InternetAddress("127.0.0.1", address.port)))
+                throw new SocketException("The port is used already");
+        }
+        if (address.host != "localhost") {
+            _sockets ~= listen(address.isIPv6 ? new Internet6Address(address.host, address.port) : new InternetAddress(address.host, address.port));
+            return;
+        }
         // both: programs use the one or the other for localhost, and another program could wait at the second one for the token
-        _sockets ~= listen(new InternetAddress("127.0.0.1", port));
+        _sockets ~= listen(new InternetAddress("127.0.0.1", address.port));
         try
-            _sockets ~= listen(new Internet6Address("::1", port));
+            _sockets ~= listen(new Internet6Address("::1", address.port));
         catch (SocketOSException e) {
             if (!isMissingAddress(e.errorCode))
                 throw e;
@@ -469,6 +474,17 @@ final class HttpListener {
         }
     }
 
+    version (OSX)
+    private static bool answers(Address address) {
+        try {
+            auto socket = new TcpSocket(address);
+            socket.close();
+            return true;
+        } catch (SocketException e) { // nobody is there
+            return false;
+        }
+    }
+
     private static Socket listen(Address address) {
         auto socket = new TcpSocket(address.addressFamily);
         scope(failure) socket.close();
@@ -477,6 +493,8 @@ final class HttpListener {
             socket.setOption(SocketOptionLevel.SOCKET, cast(SocketOption)~4, 1); // SO_EXCLUSIVEADDRUSE
         else // the port can be used again right after the last IDE has closed
             socket.setOption(SocketOptionLevel.SOCKET, SocketOption.REUSEADDR, 1);
+        if (address.addressFamily == AddressFamily.INET6) // the same on all systems: `::` is without IPv4
+            socket.setOption(SocketOptionLevel.IPV6, SocketOption.IPV6_V6ONLY, 1);
         socket.bind(address);
         socket.listen(16);
         socket.blocking = false; // a client can leave before it is accepted
@@ -546,12 +564,15 @@ final class HttpListener {
     }
 
     private void accept(Socket client) {
+        import std.algorithm.searching : count;
+        scope(failure) client.close();
         keepForThisProcess(client);
         client.blocking = true;
-        auto connection = new Connection(_token, _onExchange, _onGone, client);
+        auto connection = new Connection(_isLocal, _token, _onExchange, _onGone, client);
         bool refused;
         synchronized (_mutex) {
-            refused = _stopped || _connections.length >= MAX_CONNECTIONS;
+            refused = _stopped || _connections.length >= MAX_CONNECTIONS
+                || (!_isLocal && _connections.count!(c => !atomicLoad(c._isKnown) && c._from == connection._from) >= MAX_UNKNOWN);
             if (!refused) {
                 _connections ~= connection;
                 _waiting ~= connection;
@@ -612,6 +633,7 @@ private bool wasInterrupted() {
 }
 
 private final class Connection {
+    private bool _isLocal;
     private string delegate() _token;
     private void delegate(HttpExchange) _onExchange;
     private void delegate(HttpExchange) _onGone;
@@ -619,6 +641,10 @@ private final class Connection {
     private Mutex _mutex;
     private bool _stopped;
     private bool _closed;
+    /// the client's computer
+    private string _from;
+    /// the client has shown the token
+    private shared bool _isKnown;
 
     /// how often a client that waits is looked after, and how long an answer may take until the client gets a sign of life
     version (unittest)
@@ -628,12 +654,22 @@ private final class Connection {
     /// then again after this time
     private enum Duration ALIVE_TIME = 15.seconds;
 
-    this(string delegate() token, void delegate(HttpExchange) onExchange, void delegate(HttpExchange) onGone, Socket socket) {
+    this(bool isLocal, string delegate() token, void delegate(HttpExchange) onExchange, void delegate(HttpExchange) onGone, Socket socket) {
+        _isLocal = isLocal;
         _token = token;
         _onExchange = onExchange;
         _onGone = onGone;
         _socket = socket;
+        _from = computerOf(socket.remoteAddress);
         _mutex = new Mutex();
+    }
+
+    /// without the port; of an IPv6 address only the network, in which a computer can have any number of addresses
+    private static string computerOf(Address address) {
+        import std.conv : to;
+        if (auto a = cast(Internet6Address)address)
+            return to!string(a.addr[0 .. 8]);
+        return address.toAddrString;
     }
 
     /// from another thread: reading and writing end
@@ -705,7 +741,8 @@ private final class Connection {
         MonoTime until = MonoTime.currTime + HEAD_TIME;
         auto reader = HttpReader((ubyte[] buffer) => receive(buffer, until));
         HttpRequest request = reader.readHead();
-        checkClient(request, _token());
+        checkClient(request, _isLocal, _token());
+        atomicStore(_isKnown, true);
         auto exchange = new HttpExchange();
         if (request.method == "DELETE") {
             exchange.isDelete = true;
@@ -920,23 +957,32 @@ unittest {
 
 /// who may connect
 unittest {
-    static int status(string path, string[] headers...) {
+    static int statusAt(bool isLocal, string path, string[] headers...) {
         string text = "POST " ~ path ~ " HTTP/1.1\r\n";
         foreach (h; headers)
             text ~= h ~ "\r\n";
         HttpRequest request = readerOf(text ~ "\r\n", 4096).readHead();
         try
-            checkClient(request, "secret");
+            checkClient(request, isLocal, "secret");
         catch (HttpException e)
             return e.status;
         return 200;
     }
+    static int status(string path, string[] headers...) {
+        return statusAt(true, path, headers);
+    }
     enum TOKEN = "Authorization: Bearer secret";
-    foreach (host; ["localhost", "LocalHost:8765", "127.0.0.1:1", "[::1]:1", "[::1]"])
+    foreach (host; ["localhost", "LocalHost:8765", "127.0.0.1:1", "127.0.0.2:8765", "127.0.0.1", "[::1]:1", "[::1]"])
         assert(status("/mcp", "Host: " ~ host, TOKEN) == 200, host);
-    foreach (host; ["example.com", "localhost.example.com", "127.0.0.1.example.com", "localhost:1@example.com", "", "192.168.0.1:8765", "localhost:x"])
+    foreach (host; ["example.com", "localhost.example.com", "127.0.0.1.example.com", "127.example.com", "127.0.0.example:1", "[::1", "::1", "[::2]", ":1", "localhost:1@example.com", "", "192.168.0.1:8765", "localhost:x"])
         assert(status("/mcp", "Host: " ~ host, TOKEN) == 403, host);
     assert(status("/mcp", TOKEN) == 403);
+    // other computers can connect: under any name, but the rest is checked
+    foreach (host; ["pc.example.com:1", "192.168.0.1:8765", "localhost"]) {
+        assert(statusAt(false, "/mcp", "Host: " ~ host, TOKEN) == 200, host);
+        assert(statusAt(false, "/mcp", "Host: " ~ host) == 401 && statusAt(false, "/mcp", "Host: " ~ host, "Authorization: Bearer x") == 401);
+        assert(statusAt(false, "/mcp", "Host: " ~ host, TOKEN, "Origin: http://" ~ host) == 403);
+    }
     enum HOST = "Host: localhost:1";
     foreach (origin; ["http://localhost:1", "https://example.com", "null", ""])
         assert(status("/mcp", HOST, TOKEN, "Origin: " ~ origin) == 403);
@@ -947,7 +993,7 @@ unittest {
     assert(status("/mcp", HOST) == 401 && status("/mcp", HOST, TOKEN, TOKEN) == 400 && status("/mcp", HOST, HOST, TOKEN) == 400);
     HttpRequest empty = readerOf("POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer \r\n\r\n", 9).readHead();
     try {
-        checkClient(empty, ""); // the IDE has no token
+        checkClient(empty, true, ""); // the IDE has no token
         assert(false);
     } catch (HttpException e) {
         assert(e.status == 401);
@@ -1047,7 +1093,7 @@ unittest {
         port = to!ushort(probe.localAddress.toPortString);
         probe.close();
         try {
-            listener = new HttpListener(port, () => "secret", &onExchange, (HttpExchange e) { atomicOp!"+="(gone, 1); });
+            listener = new HttpListener(McpAddress("localhost", port), () => "secret", &onExchange, (HttpExchange e) { atomicOp!"+="(gone, 1); });
             break;
         } catch (SocketException e) { // tried again
             continue;
@@ -1111,9 +1157,25 @@ unittest {
         Thread.sleep(10.msecs);
     assert(atomicLoad(gone) == 1);
 
+    // other computers can connect: one of them can't take all threads without the token
+    listener._isLocal = false;
+    Socket[] silent;
+    scope(exit) foreach (s; silent) s.close();
+    foreach (i; 0 .. MAX_UNKNOWN)
+        silent ~= connect();
+    Socket refused = connect();
+    scope(exit) refused.close();
+    char[10] buffer;
+    assert(refused.receive(buffer[]) <= 0);
+    silent[0].send(post(`{"id": 1, "method": "never"}`)); // has the token: doesn't count any more
+    immutable MonoTime known = MonoTime.currTime + 20.seconds;
+    while (!ask(post(`{"method": "x"}`)).startsWith("HTTP/1.1 202 "))
+        assert(MonoTime.currTime < known);
+    listener._isLocal = true;
+
     bool taken;
     try
-        new HttpListener(port, null, null, null);
+        new HttpListener(McpAddress("localhost", port), null, null, null);
     catch (SocketException e)
         taken = true;
     assert(taken);
@@ -1127,6 +1189,11 @@ unittest {
     listener = null;
     char[10] nothing;
     assert(waits.receive(nothing[]) <= 0);
-    auto again = new HttpListener(port, null, null, null);
+    foreach (host; ["127.0.0.1", "::1"]) // one address only
+        try
+            new HttpListener(McpAddress(host, port), null, null, null).stop();
+        catch (SocketException e) // no IPv6 on this computer
+            assert(host == "::1", e.msg);
+    auto again = new HttpListener(McpAddress("localhost", port), null, null, null);
     again.stop();
 }
