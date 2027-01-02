@@ -1,11 +1,12 @@
 /// The page "AI agents (MCP)" of the preferences (#807)
 module dlangide.ui.mcppage;
 
-import dlangide.mcp.http : mcpAddress;
+import dlangide.mcp.address : McpAddress;
 import dlangide.mcp.token : accessToken, newToken;
 import dlangide.mcp.server : validText;
 import dlangide.ui.messages : trMsg;
 import dlangide.workspace.idesettings : DEFAULT_MCP_PORT;
+import dlangui.core.config : BACKEND_GUI;
 import dlangui.core.i18n : StringListValue, UIString;
 import dlangui.core.settings : Setting;
 import dlangui.core.stdaction : ACTION_NO, ACTION_YES;
@@ -19,15 +20,15 @@ import dlangui.widgets.widget : FILL_PARENT, Widget;
 ///
 class McpPage : SettingsPage {
     private string _tokenFile;
-    private ushort _fixedPort;
+    private McpAddress _fixedAddress;
     /// says what a button has done
     private TextWidget _result;
 
-    /// `fixedPort`: the one of the command line, which this window uses whatever the preferences say; 0 if there is none
-    this(string id, UIString label, string tokenFile, ushort fixedPort) {
+    /// `fixedAddress`: the one of the command line, which this window uses whatever the preferences say; port 0 if there is none
+    this(string id, UIString label, string tokenFile, McpAddress fixedAddress) {
         super(id, label);
         _tokenFile = tokenFile;
-        _fixedPort = fixedPort;
+        _fixedAddress = fixedAddress;
         addStringComboBox("mcp/allow", UIString.fromId("OPTION_MCP_ALLOW"c), [
                 StringListValue("read", "OPTION_MCP_ALLOW_READ"c),
                 StringListValue("build", "OPTION_MCP_ALLOW_BUILD"c),
@@ -37,10 +38,9 @@ class McpPage : SettingsPage {
     }
 
     override Widget createWidget(Setting settings) {
-        import std.conv : to;
         Widget res = super.createWidget(settings);
-        if (_fixedPort)
-            res.addChild(textWidget("mcp-fixed-port", trMsg("MCP_PORT_FIXED", "port", to!string(_fixedPort))));
+        if (_fixedAddress.port)
+            res.addChild(textWidget("mcp-fixed-address", trMsg("MCP_ADDRESS_FIXED", "address", _fixedAddress.toString)));
         auto buttons = new HorizontalLayout();
         void addButton(string id, string label, void delegate() clicked) {
             auto button = new Button(id, UIString.fromId(label));
@@ -50,7 +50,10 @@ class McpPage : SettingsPage {
             };
             buttons.addChild(button);
         }
-        addButton("mcp-copy-command", "MCP_COPY_COMMAND", () { copyCommand(settings); });
+        static if (BACKEND_GUI)
+            addButton("mcp-copy-command", "MCP_COPY_COMMAND", () { copyCommand(settings); });
+        else // dlangui's console version doesn't know the system's clipboard
+            res.addChild(textWidget("mcp-token-file", trMsg("MCP_TOKEN_FILE", "file", _tokenFile)));
         addButton("mcp-new-token", "MCP_NEW_TOKEN", &askForNewToken);
         res.addChild(buttons);
         _result = textWidget("mcp-result", ""d);
@@ -65,6 +68,7 @@ class McpPage : SettingsPage {
         return res;
     }
 
+    static if (BACKEND_GUI)
     private void copyCommand(Setting settings) {
         import std.utf : toUTF32;
         string token;
@@ -74,8 +78,10 @@ class McpPage : SettingsPage {
             showNoToken(e);
             return;
         }
-        immutable ushort port = _fixedPort ? _fixedPort : cast(ushort)settings.objectByPath("mcp", true).getInteger("port", DEFAULT_MCP_PORT);
-        Platform.instance.setClipboardText(claudeCommand(port, token).toUTF32);
+        McpAddress address = _fixedAddress;
+        if (!address.port)
+            address.port = cast(ushort)settings.objectByPath("mcp", true).getInteger("port", DEFAULT_MCP_PORT);
+        Platform.instance.setClipboardText(claudeCommand(address, token).toUTF32);
         _result.text = UIString.fromId("MCP_COMMAND_COPIED"c);
     }
 
@@ -100,10 +106,12 @@ class McpPage : SettingsPage {
 }
 
 /// for a terminal on any system: the token has only letters, digits, `-` and `_`
-private string claudeCommand(ushort port, string token) {
-    return "claude mcp add --transport http dlangide " ~ mcpAddress(port) ~ ` --header "Authorization: Bearer ` ~ token ~ `"`;
+private string claudeCommand(McpAddress address, string token) {
+    return "claude mcp add --transport http dlangide " ~ `"` ~ address.url ~ `"` ~ ` --header "Authorization: Bearer ` ~ token ~ `"`;
 }
 
 unittest {
-    assert(claudeCommand(8765, "a1") == `claude mcp add --transport http dlangide http://localhost:8765/mcp --header "Authorization: Bearer a1"`);
+    import std.algorithm : canFind;
+    assert(claudeCommand(McpAddress("localhost", 8765), "a1") == `claude mcp add --transport http dlangide "http://localhost:8765/mcp" --header "Authorization: Bearer a1"`);
+    assert(claudeCommand(McpAddress("::1", 1), "a1").canFind(` "http://[::1]:1/mcp" `)); // for zsh in quotes
 }

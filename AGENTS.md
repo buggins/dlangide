@@ -333,17 +333,17 @@ It runs in the internal terminal (Windows: ConPTY, Windows 10 1809+), or in an e
 ### MCP server (`src/dlangide/mcp/`, #807)
 
 `dlangide --mcp [workspace]` (`commandline.d`, with the other options): an AI agent starts the IDE and talks to it over stdin and stdout; the
-window opens as usual. Not in the console version.
+window opens as usual. The console version has only HTTP.
 
 - `stdio.d`: `takeStdio()` runs first in `UIAppMain`: it keeps the real stdin and stdout for the server and gives the
   program and its child processes an empty stdin and stderr as stdout (Windows: `NUL`). So a stray `writeln` can't break
   the protocol. `McpStdio`: a reader and a writer thread; a client that is gone is a write error, not a `SIGPIPE` (a handler:
   child processes would inherit `SIG_IGN`). `leaveClientsStderr()`: the IDE can outlive the client, whose stderr pipe would then make
   each log line throw. `surviveTermination()`: while it stays open for unsaved changes, the client's SIGTERM is ignored.
-- `--mcp=localhost:<port>`, or the settings `mcp/http` and `mcp/port` (`http.d`, `httpclients.d`, `token.d`): agents use an IDE that the user
+- `--mcp=<address>:<port>` (`address.d`), or for localhost the settings `mcp/http` and `mcp/port` (`http.d`, `httpclients.d`, `token.d`): agents use an IDE that the user
   has open. `IDEFrame.updateMcpServer()` starts and stops it as `mcpWantedPort` says; the page is `ui/mcppage.d`. Our own small HTTP server, one request
   per connection, a fixed number of threads (the stack of a thread that has ended stays until the GC finds it). Socket functions with a
-  time limit fail with `EINTR` when the GC stops the threads (`wasInterrupted`). `checkClient`: only localhost as the host, no `Origin`,
+  time limit fail with `EINTR` when the GC stops the threads (`wasInterrupted`). `checkClient`: only localhost as the host (not checked if other computers can connect), no `Origin`,
   the token of the file `mcp-token` (in the user's own settings folder, also with `--settings-dir`), which is read for each request. With handshake, clients have a session and an `McpServer` each; each message of 2026-07-28 has a server
   of its own, and the client cancels by closing the connection. An answer that takes longer, or with progress, is an event stream, but not before `HttpExchange.started()`: until then it can be an
   HTTP status or start a session.
@@ -407,6 +407,8 @@ window opens as usual. Not in the console version.
   client's name (`McpServer.onChange`) and the last tool.
 - When the client closes the connection, the IDE closes, but stays open with unsaved changes. It waits for an open modal
   dialog, a running program or debug session, and a background operation such as a build.
+- Console version: only over HTTP (its user interface is on stdout). Test: `tools/mcptest.py --console <program>`, which runs it in a pseudo-terminal.
+- Don't listen at `0.0.0.0` in tests on Windows and macOS: the system can ask the user about the firewall.
 - Test: `tools/mcptest.py bin/dlangide` (own home directory; on Linux without a display with `xvfb-run -a`).
 
 ### D language tooling (`src/dlangide/tools/`)

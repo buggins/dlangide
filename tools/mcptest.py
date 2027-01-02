@@ -9,6 +9,7 @@ DlangIDE opens its window: on Linux without a display, run it with xvfb-run."""
 import atexit
 import glob
 import http.client
+import io
 import json
 import os
 import queue
@@ -36,15 +37,18 @@ class Server:
         self.log = tempfile.TemporaryFile()
         self.log_files = [os.path.join(self.home.name, "ui.log")]  # debug builds on Windows
         self.log_files += [a[len("--log-file="):] for a in args if a.startswith("--log-file=")]
-        # GitHub's shell turns off error reports for the programs it starts: then Windows writes no crash dump (#871)
-        flags = subprocess.CREATE_DEFAULT_ERROR_MODE if os.name == "nt" and "CI" in os.environ else 0
-        self.process = subprocess.Popen([program, *args] if args else program, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=self.log, env=env, cwd=self.home.name, creationflags=flags)
+        self.start_program([program, *args] if args else program, env)
         self.lines = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
         self.last_id = 0
         self.progress = []
         self.tools_changed = 0
+
+    def start_program(self, command, env):
+        # GitHub's shell turns off error reports for the programs it starts: then Windows writes no crash dump (#871)
+        flags = subprocess.CREATE_DEFAULT_ERROR_MODE if os.name == "nt" and "CI" in os.environ else 0
+        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=self.log, env=env, cwd=self.home.name, creationflags=flags)
 
     def _read(self):
         for line in self.process.stdout:
@@ -117,8 +121,10 @@ class HttpServer(Server):
     """the same over HTTP: an IDE of the user, which doesn't end when the agent goes away"""
 
     def __init__(self, program, *args, home=None, port=None):
-        """`port`: the one in the settings; None: it is on the command line"""
+        """`port`: the one in the settings; None: it is on the command line, after "--mcp" or "--mcp=<IP address>" """
         self.port = port or free_port()
+        if "--mcp=0.0.0.0" in args:
+            args = [a + ":%d" % self.port if a == "--mcp=0.0.0.0" else a for a in args]
         self.session = None
         self.token = None
         super().__init__(program, *["--mcp=localhost:%d" % self.port if a in ("--mcp", "--mcp=stdio") else a for a in args], home=home)
@@ -220,6 +226,51 @@ class HttpServer(Server):
                     log += f.read()
         for text in "Resource leak", "instance count", "destroyed by the GC", self.token:
             assert text not in log, "a token in the log" if text == self.token else text
+
+
+class ConsoleServer(HttpServer):
+    """the console version, in a terminal of its own"""
+
+    def start_program(self, command, env):
+        self.screen = b""
+        self.terminal = None
+        if os.name == "nt":  # a console without a window. Nothing is redirected: the IDE needs the console's own handles
+            self.process = subprocess.Popen(command, env=env, cwd=self.home.name, creationflags=subprocess.CREATE_NO_WINDOW)
+            self.process.stdin = io.BytesIO()  # for close() of the other servers
+            return
+        import fcntl
+        import pty
+        import struct
+        import termios
+        self.terminal, other = pty.openpty()
+        fcntl.ioctl(other, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
+        self.process = subprocess.Popen(command, env=dict(env, TERM="xterm"), cwd=self.home.name, start_new_session=True,
+                                        stdin=other, stdout=other, stderr=self.log)
+        self.process.stdin = open(os.dup(other), "wb")  # for close() of the other servers
+        os.close(other)
+        self.log_files.append(os.path.join(self.home.name, "ui.log"))
+
+    def _read(self):
+        """what the IDE draws"""
+        try:
+            while self.terminal:
+                self.screen += os.read(self.terminal, 65536)
+        except OSError:  # the terminal is closed
+            pass
+
+    def close_window(self):
+        if self.terminal:
+            os.write(self.terminal, b"\x1bx")  # Alt+X
+        else:
+            self.process.kill()
+
+    def close(self):
+        if self.terminal:
+            super().close()
+            assert self.token.encode() not in self.screen, "the token on the screen"
+        else:  # there is no window for a message, and no keyboard
+            self.close_window()
+            self.process.wait(timeout=TIMEOUT)
 
 
 def make_project(directory):
@@ -2234,6 +2285,43 @@ def test_http_settings(program):
         server.close()
 
 
+def test_http_network(program):
+    """also for other computers"""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        make_project(directory)
+        server = HttpServer(program, "--mcp=0.0.0.0", directory)
+        initialize(server)
+        allowed = {"Authorization": "Bearer " + server.token, "Host": "pc.example.com"}
+        for headers, status in (allowed, 400), ({"Host": "pc.example.com"}, 401), (dict(allowed, Origin="http://pc.example.com"), 403):
+            connection, response = server.http(body="{", headers=headers, host="127.0.0.2")
+            assert response.status == status, (response.status, status)
+            connection.close()
+        server.close()
+
+
+def test_console(program):
+    """the console version: nobody presses a key while the agent works"""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        make_project(directory)
+        server = ConsoleServer(program, "--mcp", directory)
+        initialize(server)
+
+        def call(name, **arguments):
+            result = server.request("tools/call", {"name": name, "arguments": arguments, "_meta": {"progressToken": "p"}})["result"]
+            assert not result["isError"], result
+            return result["structuredContent"]
+
+        start = time.monotonic()
+        for _ in range(10):
+            assert call("workspace_info")["startupProject"] == "mcptest"
+        assert time.monotonic() - start < 10, "slow: %s s" % (time.monotonic() - start)
+        built = call("build")
+        assert built["success"] and server.progress, built
+        source = os.path.join(directory, "source", "app.d")
+        assert call("file_outline", file=source)["count"] == 1
+        server.close()
+
+
 def test_allowed(program):
     """the tools offered: the lower one of `--mcp-allow` and the settings"""
     def tools(server):
@@ -2495,12 +2583,19 @@ def test_same_workspace(program):
 
 
 def main():
-    program = os.path.abspath(sys.argv[1])
+    program = os.path.abspath(sys.argv[-1])
+    if sys.argv[1] == "--console":  # `program` is the console version
+        test_console(program)
+        print("test_console ok")
+        return
     for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_additional_parameters, \
             test_debug, test_debug_evaluate, test_check, test_lint, test_dependencies, test_imports, test_format, test_rename, test_rename_module, test_rename_open_files, test_symbols, test_call_tree, test_complete, test_run_tests, test_command_line, \
             test_shared_settings, test_same_workspace, test_http, test_http_settings, test_http_tools, test_http_debug:
         test(program)
         print(test.__name__, "ok", flush=True)
+    if sys.platform == "linux":  # elsewhere the system can ask the user about the firewall
+        test_http_network(program)
+        print("test_http_network ok")
 
 
 main()

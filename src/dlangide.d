@@ -126,12 +126,9 @@ extern (C) int UIAppMain(string[] args) {
     }
     IDECommandLine commandLine = parseCommandLine(args.length ? args[1 .. $] : null);
     McpStreams mcpStreams;
-    static if (BACKEND_CONSOLE)
-        if (!commandLine.error && commandLine.mcpPort)
-            commandLine.error = "--mcp isn't supported by the console version yet";
     if (!commandLine.error && commandLine.mcp) {
         static if (BACKEND_CONSOLE) {
-            commandLine.error = "--mcp isn't supported by the console version: its user interface is on stdout";
+            commandLine.error = "The console version can't use --mcp, as its user interface is on stdout. Use --mcp=localhost:<port>";
         } else {
             try {
                 mcpStreams = takeStdio(); // first of all: nothing else may write to stdout (#807)
@@ -234,7 +231,7 @@ extern (C) int UIAppMain(string[] args) {
 
         IDEFrame frame = new IDEFrame(window, commandLine.settingsDir);
         frame.startedByAgent = commandLine.mcp;
-        frame.mcpFixedPort = commandLine.mcpPort;
+        frame.mcpFixedAddress = commandLine.mcpAddress;
         frame.mcpMostAllowed = commandLine.mcpAllow;
         static if (BACKEND_GUI) {
             // the smallest window size the IDE is usable at, without window scrollbars for the toolbar row (#573):

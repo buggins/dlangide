@@ -1,6 +1,7 @@
 /// The MCP server of a running IDE (#807): connects the transport, the protocol and the IDE
 module dlangide.mcp.session;
 
+import dlangide.mcp.address : McpAddress;
 import dlangide.mcp.folders : McpSources;
 import dlangide.mcp.buildoptions;
 import dlangide.mcp.calltree : McpCallTreeTool;
@@ -584,10 +585,10 @@ final class McpHttpSession : McpSession {
     private bool[McpServer] _busy;
 
     /// `token`: see HttpListener. Throws if the port can't be used
-    this(ushort port, string delegate() token, McpHost host, CustomEventTarget uiThread, string ideVersion) {
+    this(McpAddress address, string delegate() token, McpHost host, CustomEventTarget uiThread, string ideVersion) {
         super(host, uiThread, ideVersion);
         _clients = new McpHttpClients(&newClient, () => randomText());
-        _listener = new HttpListener(port, token, (HttpExchange e) { post(() => _clients.receive(e)); },
+        _listener = new HttpListener(address, token, (HttpExchange e) { post(() => _clients.receive(e)); },
             (HttpExchange e) { post(() => _clients.gone(e)); });
     }
 

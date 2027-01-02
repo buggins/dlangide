@@ -1,6 +1,7 @@
 /// The command line of DlangIDE, see COMMAND_LINE_HELP
 module dlangide.commandline;
 
+import dlangide.mcp.address : McpAddress, parseMcpAddress;
 import dlangide.mcp.server : McpAccess, readMcpAccess;
 import dlangui.core.logger : LogLevel;
 
@@ -8,6 +9,7 @@ import dlangui.core.logger : LogLevel;
 immutable string COMMAND_LINE_HELP = "Usage: dlangide [options] [workspace, project file or folder]\n"
     ~ "  --mcp               serve an AI agent on stdin and stdout\n"
     ~ "  --mcp=localhost:<port>  serve AI agents of this computer over HTTP\n"
+    ~ "  --mcp=<IP address>:<port>  also those of other computers, without encryption; 0.0.0.0: at all addresses of this computer\n"
     ~ "  --mcp-allow=<what>  read: the agent can't build or run anything; build: it can't change files; edit: as the preferences allow\n"
     ~ "  --log-file=<file>   write the log to this file\n"
     ~ "  --log-level=<level> error, warn, info, debug or trace\n"
@@ -20,8 +22,8 @@ struct IDECommandLine {
     string workspace;
     /// serve an AI agent on stdin and stdout (#807)
     bool mcp;
-    /// serve AI agents over HTTP at this port of localhost; 0: don't
-    ushort mcpPort;
+    /// serve AI agents over HTTP here; port 0: don't
+    McpAddress mcpAddress;
     /// the most the agent can do, also if the preferences allow more
     McpAccess mcpAllow = McpAccess.max;
     /// null: the user's settings
@@ -85,10 +87,10 @@ IDECommandLine parseCommandLine(const(string)[] args) {
             case "--mcp":
                 if (!parts[1].length || value == "stdio")
                     res.mcp = true;
-                else if (!readLocalPort(value, res.mcpPort))
-                    res.error = "Unknown option " ~ arg ~ ". Supported: --mcp, --mcp=stdio, --mcp=localhost:<port>";
-                if (res.mcp && res.mcpPort)
-                    res.error = "Only one of --mcp and --mcp=localhost:<port> is possible";
+                else if (!parseMcpAddress(value, res.mcpAddress))
+                    res.error = "Unknown option " ~ arg ~ ". Supported: --mcp, --mcp=stdio, --mcp=localhost:<port>, --mcp=<IP address>:<port>";
+                if (res.mcp && res.mcpAddress.port)
+                    res.error = "--mcp and --mcp=<address>:<port> are only possible one at a time";
                 break;
             case "--mcp-allow":
                 hasAllow = true;
@@ -121,22 +123,9 @@ IDECommandLine parseCommandLine(const(string)[] args) {
         if (res.error)
             return res;
     }
-    if (hasAllow && !res.mcp && !res.mcpPort)
+    if (hasAllow && !res.mcp && !res.mcpAddress.port)
         res.error = "--mcp-allow is for --mcp";
     return res;
-}
-
-/// `localhost:` and a number from 1 to 65535
-private bool readLocalPort(string address, ref ushort port) {
-    import std.algorithm : all, startsWith;
-    import std.ascii : isDigit;
-    import std.conv : to;
-    enum HOST = "localhost:";
-    string number = address.startsWith(HOST) ? address[HOST.length .. $] : null;
-    if (!number.length || number.length > 5 || !number.all!isDigit || number.to!uint == 0 || number.to!uint > ushort.max)
-        return false;
-    port = number.to!ushort;
-    return true;
 }
 
 private bool readLogLevel(string name, out LogLevel level) {
@@ -165,11 +154,11 @@ unittest {
     assert(parseCommandLine(["dir", "--mcp"]) == line("dir", true));
     assert(parseCommandLine(["-psn_0_12345", "dir"]) == line("dir"));
     IDECommandLine http = parseCommandLine(["dir", "--mcp=localhost:8765", "--mcp-allow=read"]);
-    assert(!http.error && !http.mcp && http.mcpPort == 8765 && http.mcpAllow == McpAccess.read);
-    assert(parseCommandLine(["--mcp=localhost:65535"]).mcpPort == 65_535);
+    assert(!http.error && !http.mcp && http.mcpAddress == McpAddress("localhost", 8765) && http.mcpAllow == McpAccess.read);
+    assert(parseCommandLine(["--mcp=0.0.0.0:65535"]).mcpAddress == McpAddress("0.0.0.0", 65_535));
     foreach (both; [["--mcp", "--mcp=localhost:1"], ["--mcp=localhost:1", "--mcp=stdio"]])
         assert(parseCommandLine(both).error);
-    foreach (wrong; ["--mcp=localhost", "--mcp=localhost:", "--mcp=localhost:0", "--mcp=localhost:65536", "--mcp=localhost:1x", "--mcp=localhost:-1", "--mcp=0.0.0.0:1", "--mcp=1",
+    foreach (wrong; ["--mcp=localhost", "--mcp=localhost:", "--mcp=localhost:0", "--mcp=localhost:65536", "--mcp=localhost:1x", "--mcp=localhost:-1", "--mcp=pc:1", "--mcp=1",
             "--mcp=http", "--mcp=", "--mcpx", "--mcp-allow", "--mcp-allow=all", "--mcp-allow=read", "--log-file", "--log-file=", "--log-level", "--log-level=loud", "--settings-dir=", "-x", "--help"]) {
         IDECommandLine res = parseCommandLine([wrong, "dir"]);
         assert(res.error.length && !res.mcp && !res.hasLogLevel, wrong);
