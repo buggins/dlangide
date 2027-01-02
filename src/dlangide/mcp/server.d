@@ -22,6 +22,8 @@ enum McpError : int {
     MethodNotFound = -32601,
     InvalidParams = -32602,
     Internal = -32603,
+    /// HTTP only: a header and the message don't say the same
+    HeaderMismatch = -32020,
     UnsupportedProtocolVersion = -32022,
 }
 
@@ -60,6 +62,16 @@ string mcpAccessName(McpAccess access) {
     }
 }
 
+/// a message to the client, for a transport that has to know to which one of its messages it belongs
+struct McpReply {
+    /// one line without the line end; null: no answer will come, as the call was cancelled
+    string line;
+    /// false: others follow, e.g. after a progress notification
+    bool last;
+    /// an McpError, 0 for anything else
+    int error;
+}
+
 /// a tool offered to the agent
 struct McpTool {
     string name;
@@ -84,6 +96,7 @@ final class McpCall {
     private int _progress;
     private string _tool;
     private McpAccess _access;
+    private void delegate(McpReply) _reply;
     /// always an object
     JSONValue arguments;
     /// called when the client cancels the call or is gone
@@ -93,6 +106,7 @@ final class McpCall {
         _progressToken = progressToken;
         _tool = tool.name;
         _access = tool.access;
+        _reply = server._reply;
         _server = server;
         _id = id;
         _modern = modern;
@@ -139,13 +153,15 @@ final class McpCall {
         JSONValue params = ["progressToken": _progressToken, "progress": JSONValue(_progress),
             "message": JSONValue(validText(message))];
         _server.send(JSONValue(["jsonrpc": JSONValue("2.0"), "method": JSONValue("notifications/progress"),
-            "params": params]));
+            "params": params]), _reply, false);
     }
 
     private void cancel() {
         _done = true;
         if (onCancel)
             onCancel();
+        if (_reply)
+            _reply(McpReply(null, true));
     }
 
     private void finish(string text, bool isError, JSONValue* structured) {
@@ -158,7 +174,7 @@ final class McpCall {
         result["isError"] = JSONValue(isError);
         if (structured)
             result["structuredContent"] = *structured;
-        _server.sendResult(_id, _modern, result);
+        _server.sendResult(_id, _modern, result, _reply);
     }
 }
 
@@ -202,6 +218,10 @@ final class McpServer {
     private bool _listed;
     private McpAccess _listedAccess;
     private McpCall[] _calls;
+    /// where the answer to the message that is being handled goes; null: to `_send`
+    private void delegate(McpReply) _reply;
+    /// the client can be told that the tools changed: messages that answer nothing reach it
+    bool canNotify = true;
     /// `initialize` was answered: requests without a protocol version are fine
     private bool _initialized;
     private string _clientName;
@@ -255,7 +275,7 @@ final class McpServer {
 
     /// to be called now and then: tells the client if the user allows more or less than when it asked for the tools
     void checkAllowed() {
-        if (!_listed || !allowed)
+        if (!_listed || !allowed || !canNotify)
             return; // a client without handshake asks again by itself, see addCacheHints()
         McpAccess now = allowed();
         if (now == _listedAccess)
@@ -264,10 +284,12 @@ final class McpServer {
         send(JSONValue(["jsonrpc": JSONValue("2.0"), "method": JSONValue("notifications/tools/list_changed")]));
     }
 
-    /// handles a line received from the client
-    void receive(string line) {
+    /// handles a line received from the client. `reply` gets what belongs to it, also later; null: `send` gets it
+    void receive(string line, void delegate(McpReply) reply = null) {
         import std.string : strip;
         import std.utf : UTFException, validate;
+        _reply = reply;
+        scope(exit) _reply = null;
         JSONValue message;
         try {
             validate(line);
@@ -393,7 +415,7 @@ final class McpServer {
         _initialized = true;
         readClientInfo("clientInfo" in params);
         sendResult(id, false, JSONValue(["protocolVersion": JSONValue(protocol),
-            "capabilities": JSONValue(["tools": JSONValue(["listChanged": JSONValue(true)])]),
+            "capabilities": JSONValue(["tools": JSONValue(["listChanged": JSONValue(canNotify)])]),
             "serverInfo": serverInfoJson(), "instructions": JSONValue(_instructions)]));
     }
 
@@ -477,6 +499,10 @@ final class McpServer {
     }
 
     private void sendResult(JSONValue id, bool modern, JSONValue result) {
+        sendResult(id, modern, result, _reply);
+    }
+
+    private void sendResult(JSONValue id, bool modern, JSONValue result, void delegate(McpReply) reply) {
         if (modern) {
             result["resultType"] = JSONValue("complete");
             result["_meta"] = JSONValue(["io.modelcontextprotocol/serverInfo": serverInfoJson()]);
@@ -484,23 +510,37 @@ final class McpServer {
         JSONValue message = ["jsonrpc": JSONValue("2.0")];
         message["id"] = id;
         message["result"] = result;
-        send(message);
+        send(message, reply, true);
     }
 
     private void sendError(JSONValue id, McpError code, string text, JSONValue* data = null) {
-        JSONValue error = ["code": JSONValue(cast(int)code), "message": JSONValue(text)];
-        if (data)
-            error["data"] = *data;
-        JSONValue message = ["jsonrpc": JSONValue("2.0")];
-        message["id"] = id;
-        message["error"] = error;
-        send(message);
+        send(errorJson(&id, code, text, data), _reply, true, code);
+    }
+
+    private void send(JSONValue message) {
+        send(message, null, false);
     }
 
     /// line ends inside strings are escaped: the text is one line
-    private void send(JSONValue message) {
-        _send(message.toString(JSONOptions.doNotEscapeSlashes));
+    private void send(JSONValue message, void delegate(McpReply) reply, bool last, int error = 0) {
+        string line = message.toString(JSONOptions.doNotEscapeSlashes);
+        if (reply)
+            reply(McpReply(line, last, error));
+        else
+            _send(line);
     }
+}
+
+/// an error message; `id`: null if it answers no certain request
+JSONValue errorJson(const(JSONValue)* id, McpError code, string text, const(JSONValue)* data = null) {
+    JSONValue error = ["code": JSONValue(cast(int)code), "message": JSONValue(validText(text))];
+    if (data)
+        error["data"] = *data;
+    JSONValue message = ["jsonrpc": JSONValue("2.0")];
+    if (id)
+        message["id"] = *id;
+    message["error"] = error;
+    return message;
 }
 
 version (unittest) private struct TestClient {
@@ -711,6 +751,46 @@ unittest {
     foreach (level; [McpAccess.edit, McpAccess.build, McpAccess.read])
         assert(readMcpAccess(mcpAccessName(level), access) && access == level);
     assert(!readMcpAccess("", access) && !readMcpAccess("all", access) && access == McpAccess.read);
+}
+
+/// answers that belong to their message, as for HTTP
+unittest {
+    TestClient client;
+    client.start();
+    client.server.canNotify = false;
+    McpReply[] replies, others;
+    void ask(string line, ref McpReply[] to) {
+        client.server.receive(line, (McpReply r) { to ~= r; });
+    }
+    ask(`{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}`, replies);
+    assert(replies.length == 1 && replies[0].last && !replies[0].error);
+    assert(!parseJSON(replies[0].line)["result"]["capabilities"]["tools"]["listChanged"].boolean);
+    enum LATER = `, "method": "tools/call", "params": {"name": "later", "_meta": {"progressToken": 1}}}`;
+    replies = null;
+    ask(`{"jsonrpc": "2.0", "id": 2` ~ LATER, replies);
+    McpCall first = client.lastCall;
+    ask(`{"jsonrpc": "2.0", "id": 3` ~ LATER, others);
+    assert(!replies.length && !others.length);
+    client.lastCall.succeed(emptyJsonObject());
+    first.progress("half");
+    first.succeed(emptyJsonObject());
+    assert(others.length == 1 && others[0].last && parseJSON(others[0].line)["id"].integer == 3);
+    assert(replies.length == 2 && !replies[0].last && replies[1].last && parseJSON(replies[1].line)["id"].integer == 2);
+
+    // cancelled: the one who waits for an answer has to know
+    replies = others = null;
+    ask(`{"jsonrpc": "2.0", "id": 4` ~ LATER, replies);
+    ask(`{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 4}}`, others);
+    assert(!others.length && replies.length == 1 && replies[0].last && replies[0].line is null);
+    ask(`{"jsonrpc": "2.0", "id": 5, "method": "nonsense"}`, others);
+    assert(others.length == 1 && others[0].last && others[0].error == McpError.MethodNotFound);
+
+    McpAccess access = McpAccess.read;
+    client.server.allowed = () => access;
+    ask(`{"jsonrpc": "2.0", "id": 6, "method": "tools/list"}`, others);
+    access = McpAccess.build;
+    client.server.checkAllowed(); // it can't be told
+    assert(!client.lines.length);
 }
 
 /// messages that aren't valid

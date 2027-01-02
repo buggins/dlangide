@@ -126,6 +126,9 @@ extern (C) int UIAppMain(string[] args) {
     }
     IDECommandLine commandLine = parseCommandLine(args.length ? args[1 .. $] : null);
     McpStreams mcpStreams;
+    static if (BACKEND_CONSOLE)
+        if (!commandLine.error && commandLine.mcpPort)
+            commandLine.error = "--mcp isn't supported by the console version yet";
     if (!commandLine.error && commandLine.mcp) {
         static if (BACKEND_CONSOLE) {
             commandLine.error = "--mcp isn't supported by the console version: its user interface is on stdout";
@@ -231,6 +234,7 @@ extern (C) int UIAppMain(string[] args) {
 
         IDEFrame frame = new IDEFrame(window, commandLine.settingsDir);
         frame.startedByAgent = commandLine.mcp;
+        frame.servesAgents = commandLine.mcp || commandLine.mcpPort;
         static if (BACKEND_GUI) {
             // the smallest window size the IDE is usable at, without window scrollbars for the toolbar row (#573):
             // dlangui limits a resizable window to the main widget's min size; in points, so it scales with the DPI
@@ -275,6 +279,8 @@ extern (C) int UIAppMain(string[] args) {
         frame.restoreUIStateOnStartup();
         if (commandLine.mcp)
             frame.startMcpServer(mcpStreams, commandLine.mcpAllow);
+        else if (commandLine.mcpPort)
+            frame.startMcpServer(commandLine.mcpPort, commandLine.mcpAllow);
 
         //jsonTest();
 
