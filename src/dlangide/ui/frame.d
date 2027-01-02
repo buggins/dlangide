@@ -74,13 +74,13 @@ import dlangide.mcp.buildoptions : BuildChoice, BuildOptions, CompilerInfo, reso
 import dlangide.mcp.debugsession : AgentDebugSession, BreakpointCommand, breakpointResult, DebugAction, DebugCommand,
     DebugExpression, DebugObserver, DebugRequest, DebugStateQuery, debugStateResult, expressionError, expressionResult;
 import dlangide.mcp.dependencies : changeDependency, changeFailedText, dependencyJson, DependencyArguments;
-import dlangide.mcp.http : MCP_PATH;
+import dlangide.mcp.http : mcpAddress;
 import dlangide.mcp.server : emptyJsonObject, mcpAccessName, McpAccess, McpCall, readMcpAccess, validText;
 import dlangide.mcp.session;
 import dlangide.ui.mcpstatus : McpStatusPanel;
-import dlangide.workspace.mcpallow : McpAllowFile, mcpAllowValue;
+import dlangide.workspace.mcpallow : McpAllowFile, mcpAllowValue, McpHttpFile;
 import dlangide.mcp.stdio : McpStreams, surviveTermination;
-import dlangide.mcp.token : accessToken, TOKEN_FILE;
+import dlangide.mcp.token : accessToken, currentToken, TOKEN_FILE;
 import dlangide.mcp.tools : buildResult, endOfLog, testResult;
 import std.json : JSONValue;
 import core.time : MonoTime, msecs, seconds;
@@ -379,6 +379,12 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             return false;
         }
         if (timerId == _mcpAllowTimer) {
+            if (switchedOffElsewhere) {
+                _mcpAllowTimer = 0;
+                _settings.mcpHttpSwitchedOff();
+                updateMcpServer();
+                return false;
+            }
             _mcpSession.checkAllowed();
             return true;
         }
@@ -1486,7 +1492,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         and Open Type); `ed`'s import paths and file first, if given; with `projects`, only of these projects
     */
     protected void workspaceSourceFiles(DSourceEdit ed, out string[] files, out string[] importPaths,
-            Project[] projects = null) {
+            Project[] projects = null, bool compilers = true) {
         import std.algorithm : canFind;
         import dlangide.tools.d.dcdreferences : normalizedFileName, fileKey;
         bool[string] seenFiles;
@@ -1522,7 +1528,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         }
         if (currentWorkspace) {
             foreach (project; projects.length ? projects : currentWorkspace.projects) {
-                addPaths(project.importPaths(settings));
+                addPaths(project.importPaths(compilers ? settings : null));
                 foreach (i; 0 .. project.items.childCount)
                     if (!project.stringImportPaths.canFind(project.items.child(i).filename)) // no modules (#348)
                         addSourceFiles(project.items.child(i));
@@ -3399,9 +3405,15 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         auto allowFile = McpAllowFile(_settings.filename, mcpAllowValue(_settings.setting));
         immutable string shownAllow = _mcpNotSaved < allowFile.access ? mcpAccessName(_mcpNotSaved) : allowFile.value;
         s.objectByPath("mcp", true).setString("allow", shownAllow);
+        auto httpFile = savedMcpHttp(s);
+        if (!_mcpHttpNotSaved)
+            setMcpHttp(s, httpFile);
+        immutable bool shownHttp = s.objectByPath("mcp", true).getBoolean("http", false);
+        immutable long shownPort = s.objectByPath("mcp", true).getInteger("port", DEFAULT_MCP_PORT);
         ShortcutModel shortcuts = createShortcutModel(mainMenuItems);
         SettingsDialog dlg = new SettingsDialog(UIString.fromId("HEADER_SETTINGS"c), window, s,
-            createSettingsPages(shortcuts, buildNormalizedPath(settingsDir, "shortcuts")));
+            createSettingsPages(shortcuts, buildNormalizedPath(settingsDir, "shortcuts"),
+                mcpTokenFile, mcpFixedPort));
         dlg.dialogResult = delegate(Dialog dlg, const Action result) {
             if (result.id == ACTION_APPLY.id) {
                 //Log.d("settings after edit:\n", s.toJSON(true));
@@ -3409,11 +3421,18 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                 immutable bool allowChosen = mcpAllowValue(s) != shownAllow || _mcpNotSaved != McpAccess.max;
                 if (!allowChosen) // another IDE can have changed it while the dialog was open
                     s.objectByPath("mcp", true).setString("allow", allowFile.value);
+                immutable bool httpChosen = s.objectByPath("mcp", true).getBoolean("http", false) != shownHttp
+                    || s.objectByPath("mcp", true).getInteger("port", DEFAULT_MCP_PORT) != shownPort || _mcpHttpNotSaved;
+                if (!httpChosen)
+                    setMcpHttp(s, httpFile);
                 _settings.applySettings(s);
                 applySettings(_settings);
                 if (allowChosen)
                     _settings.mcpAllowChosen();
+                if (httpChosen)
+                    _settings.mcpHttpChosen();
                 immutable bool saved = _settings.save();
+                _mcpHttpNotSaved = httpChosen && !saved;
                 McpAccess allow;
                 if (allowChosen)
                     _mcpNotSaved = saved ? McpAccess.max : readMcpAccess(mcpAllowValue(s), allow) ? allow : McpAccess.read;
@@ -3432,6 +3451,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
                     }
                     shortcutSettings.replaceSetting(file.setting);
                 }
+                updateMcpServer();
                 updateTools(before); // last: it can take some seconds
             }
         };
@@ -3831,8 +3851,6 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /// the IDE was started by an AI agent (`--mcp`); set before a workspace is opened
     bool startedByAgent;
-    /// agents can use the IDE, also one of the user's own (`--mcp=localhost:<port>`); set before a workspace is opened
-    bool servesAgents;
 
     /// see lockOpenWorkspace()
     private imported!"std.stdio".File _workspaceLock;
@@ -4935,46 +4953,95 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     }
 
     private ulong _mcpCloseTimer;
-    /// `--mcp-allow`
-    private McpAccess _mcpMostAllowed;
+    /// `--mcp-allow`: the most an agent can do, also if the preferences allow more
+    McpAccess mcpMostAllowed = McpAccess.max;
     /// lower than that if the user has chosen it in the preferences, and it couldn't be saved
     private McpAccess _mcpNotSaved = McpAccess.max;
     /// the preferences of this IDE, and with `--settings-dir` also the user's own ones
     private McpAllowFile[] _mcpAllowFiles;
     private ulong _mcpAllowTimer;
 
-    /// serves an AI agent on the program's stdin and stdout (#807); `mostAllowed`: also if the preferences allow more
-    void startMcpServer(McpStreams streams, McpAccess mostAllowed) {
-        startMcpServer(new McpStdioSession(streams, this, window, to!string(DLANGIDE_VERSION)), mostAllowed);
+    /// the port of the command line for AI agents, whatever the preferences say; 0 if there is none
+    ushort mcpFixedPort;
+    /// the port where agents can connect now, 0 if they can't
+    private ushort _mcpPort;
+    /// the preference as another IDE may have changed it
+    private McpHttpFile _mcpHttpFile;
+    /// the user has chosen the preference here, but it couldn't be saved
+    private bool _mcpHttpNotSaved;
+
+    /// the port where agents should be able to connect, 0: they shouldn't
+    @property ushort mcpWantedPort() {
+        static if (BACKEND_CONSOLE)
+            return 0;
+        else
+            return startedByAgent ? 0 : mcpFixedPort ? mcpFixedPort : _settings.mcpPort;
+    }
+
+    /// not in the folder of --settings-dir, which others may be able to read
+    private static @property string mcpTokenFile() {
+        return buildNormalizedPath(appDataPath(".dlangide"), TOKEN_FILE);
+    }
+
+    /// serves an AI agent on the program's stdin and stdout (#807)
+    void startMcpServer(McpStreams streams) {
+        startMcpServer(new McpStdioSession(streams, this, window, to!string(DLANGIDE_VERSION)), null);
         _logPanel.logLine(trMsg("MSG_MCP_STARTED"));
     }
 
-    /// serves AI agents of this computer over HTTP. The log panel says where, or why it isn't possible
-    void startMcpServer(ushort port, McpAccess mostAllowed) {
-        import std.file : mkdirRecurse;
+    /// starts or stops serving AI agents over HTTP, as the command line and the preferences say
+    void updateMcpServer() {
+        immutable ushort port = mcpWantedPort;
+        if (startedByAgent || port == _mcpPort)
+            return;
+        if (_mcpPort)
+            stopMcpServer();
+        if (port)
+            startMcpServer(port);
+    }
+
+    /// the saved preferences; `known`: those of this window
+    private McpHttpFile savedMcpHttp(Setting known) {
+        Setting mcp = known.objectByPath("mcp", true);
+        return McpHttpFile(_settings.filename, mcp.getBoolean("http", false), mcp.getInteger("port", DEFAULT_MCP_PORT));
+    }
+
+    private static void setMcpHttp(Setting settings, ref McpHttpFile file) {
+        settings.objectByPath("mcp", true).setBoolean("http", file.on);
+        settings.objectByPath("mcp", true).setInteger("port", file.port);
+    }
+
+    /// the user has switched them off in another window: that counts for all that use the preferences
+    private bool switchedOffElsewhere() {
+        if (_mcpHttpNotSaved && _mcpPort && _mcpHttpFile.on && _mcpHttpFile.port == _mcpPort)
+            _mcpHttpNotSaved = false; // it was, with another change
+        return _mcpPort && !mcpFixedPort && !_mcpHttpNotSaved && !_mcpHttpFile.on;
+    }
+
+    /// the log panel says where agents can connect, or why they can't
+    private void startMcpServer(ushort port) {
         import std.socket : SocketException;
-        string portText = to!string(port);
-        // not in the folder of --settings-dir, which others may be able to read
-        string tokenFile = buildNormalizedPath(appDataPath(".dlangide"), TOKEN_FILE);
+        string file = mcpTokenFile;
         try {
-            mkdirRecurse(dirName(tokenFile));
-            auto session = new McpHttpSession(port, accessToken(tokenFile), this, window, to!string(DLANGIDE_VERSION));
-            startMcpServer(session, mostAllowed);
+            accessToken(file);
+            startMcpServer(new McpHttpSession(port, () => currentToken(file), this, window, to!string(DLANGIDE_VERSION)), mcpAddress(port));
         } catch (SocketException e) {
             Log.e("MCP: port ", port, " can't be used: ", e.msg);
-            _logPanel.logLine(trMsg("MSG_MCP_PORT_NOT_USABLE", "port", portText));
+            _logPanel.logLine(trMsg("MSG_MCP_PORT_NOT_USABLE", "port", to!string(port)));
             return;
         } catch (Exception e) { // e.g. the settings folder can't be written
             Log.e("MCP: no access token: ", e.msg);
             _logPanel.logLine(trMsg("MSG_MCP_NO_TOKEN", "error", validText(e.msg)));
             return;
         }
+        _mcpPort = port;
+        _mcpHttpFile = savedMcpHttp(_settings.setting);
         Log.i("MCP: port ", port);
-        _logPanel.logLine(trMsg("MSG_MCP_HTTP_STARTED", "port", portText, "path", MCP_PATH, "file", tokenFile));
+        _logPanel.logLine(trMsg("MSG_MCP_HTTP_STARTED", "address", mcpAddress(port), "file", file));
     }
 
-    private void startMcpServer(McpSession session, McpAccess mostAllowed) {
-        _mcpMostAllowed = mostAllowed;
+    /// `address`: see McpStatusPanel
+    private void startMcpServer(McpSession session, string address) {
         _mcpAllowFiles = [McpAllowFile(_settings.filename, mcpAllowValue(_settings.setting))];
         string own = buildNormalizedPath(appDataPath(".dlangide"), "settings.json");
         if (own != _settings.filename)
@@ -4982,15 +5049,33 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         _mcpSession = session;
         _mcpSession.start();
         _mcpAllowTimer = setTimer(2000);
-        _mcpStatus = new McpStatusPanel();
-        _statusLine.insertChild(_mcpStatus, _statusLine.childCount - 1); // before the caret's position
+        if (!_mcpStatus) {
+            _mcpStatus = new McpStatusPanel();
+            _statusLine.insertChild(_mcpStatus, _statusLine.childCount - 1); // before the caret's position
+        }
+        _mcpStatus.address = address;
+        _mcpStatus.setState(null, null, false);
+        _mcpStatus.visibility = Visibility.Visible;
+    }
+
+    /// running calls of agents are cancelled. A debug session goes on: the user sees it and can end it
+    private void stopMcpServer() {
+        if (_mcpAllowTimer)
+            cancelTimer(_mcpAllowTimer);
+        _mcpAllowTimer = 0;
+        _mcpSession.stop();
+        _mcpSession = null;
+        _mcpPort = 0;
+        _mcpStatus.visibility = Visibility.Gone;
+        Log.i("MCP: stopped");
+        _logPanel.logLine(trMsg("MSG_MCP_HTTP_STOPPED"));
     }
 
     /// the lowest one of the preferences and `--mcp-allow`: the options may come from a file that the agent can write. The
     /// preferences are read from their files, as the user can change them in another IDE
     @property McpAccess mcpAllowed() {
         import std.algorithm.comparison : min;
-        McpAccess res = min(_mcpMostAllowed, _mcpNotSaved);
+        McpAccess res = min(mcpMostAllowed, _mcpNotSaved);
         foreach (ref file; _mcpAllowFiles)
             res = min(res, file.access);
         return res;
@@ -5000,7 +5085,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     @property DCDInterface mcpDcd() { return dcdInterface; }
 
-    /// the folders of the projects and libraries that the user opened (#886)
+    /// The folders of the projects and libraries that the user opened (#886). Also without agents: when they can connect later, an
+    /// agent can have changed the projects already
     private KnownFolders _knownFolders;
 
     /// `project`: one that the user has added; null: all of the workspace
@@ -5008,7 +5094,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         import std.algorithm : canFind, map;
         import std.array : array;
         import std.path : dirName;
-        if (!servesAgents || !currentWorkspace)
+        if (!currentWorkspace)
             return;
         Project[] projects;
         void addProject(Project p) {
@@ -5023,7 +5109,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         else
             projects = currentWorkspace.projects;
         string[] files, importPaths;
-        workspaceSourceFiles(null, files, importPaths, projects);
+        workspaceSourceFiles(null, files, importPaths, projects, false); // allKnownFolders() adds the compilers'
         _knownFolders.add(projects.map!(p => p.dir).array ~ importPaths);
         foreach (p; projects)
             _knownFolders.add(pathDependencyFolders(p.packageFile));

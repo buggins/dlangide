@@ -64,8 +64,8 @@ StringListValue[] createIntValueList(int[] values, dstring suffix = ""d) {
     return res;
 }
 
-/// create DlangIDE settings pages tree; `shortcuts`: the shortcuts to edit
-SettingsPage createSettingsPages(ShortcutModel shortcuts, string shortcutPresetDir) {
+/// create DlangIDE settings pages tree; `shortcuts`: the shortcuts to edit; `mcpTokenFile`, `mcpFixedPort`: see McpPage
+SettingsPage createSettingsPages(ShortcutModel shortcuts, string shortcutPresetDir, string mcpTokenFile, ushort mcpFixedPort) {
     import std.conv : to;
     // Root page
     SettingsPage res = new SettingsPage("", UIString.fromRaw(""d));
@@ -170,11 +170,8 @@ SettingsPage createSettingsPages(ShortcutModel shortcuts, string shortcutPresetD
         MAX_CLOSED_FILES_COUNT, DEFAULT_CLOSED_FILES_COUNT);
 
     static if (BACKEND_GUI) { // the console version has no MCP server
-        SettingsPage mcp = res.addChild("mcp", UIString.fromId("OPTION_MCP"c));
-        mcp.addStringComboBox("mcp/allow", UIString.fromId("OPTION_MCP_ALLOW"c), [
-                StringListValue("read", "OPTION_MCP_ALLOW_READ"c),
-                StringListValue("build", "OPTION_MCP_ALLOW_BUILD"c),
-                StringListValue("edit", "OPTION_MCP_ALLOW_EDIT"c)]);
+        import dlangide.ui.mcppage : McpPage;
+        res.addChild(new McpPage("mcp", UIString.fromId("OPTION_MCP"c), mcpTokenFile, mcpFixedPort));
     }
 
     res.addChild(new ShortcutsPage("shortcuts", UIString.fromId("OPTION_SHORTCUTS"c), shortcuts, shortcutPresetDir));

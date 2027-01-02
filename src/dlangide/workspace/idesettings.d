@@ -18,6 +18,9 @@ enum DEFAULT_CLOSED_FILES_COUNT = 10;
 /// ditto
 enum MAX_CLOSED_FILES_COUNT = 30;
 
+/// where AI agents connect to the IDE (#807)
+enum ushort DEFAULT_MCP_PORT = 8765;
+
 /// a program of Debug > Debug another program (#891)
 struct DebuggedProgram {
     /// full path
@@ -46,6 +49,8 @@ class IDESettings : SharedSettingsFile {
         // not setStringDef(): something damaged must not become the default, which allows more. First, as the lines below replace
         // what isn't an object
         mcpAllow = unreadable ? "read" : _loaded ? mcpAllowValue(_setting) : "build";
+        _setting.objectByPath("mcp", true).setBooleanDef("http", false);
+        _setting.objectByPath("mcp", true).setIntegerDef("port", DEFAULT_MCP_PORT);
         Setting ed = editorSettings();
         ed.setBooleanDef("useSpacesForTabs", true);
         ed.setIntegerDef("tabSize", 4);
@@ -479,6 +484,26 @@ class IDESettings : SharedSettingsFile {
         forgetSaved("mcp", "allow");
     }
 
+    /// the user has chosen `mcp/http` or `mcp/port`, see mcpAllowChosen()
+    void mcpHttpChosen() {
+        forgetSaved("mcp", "http");
+        forgetSaved("mcp", "port");
+    }
+
+    /// another IDE has switched `mcp/http` off
+    void mcpHttpSwitchedOff() {
+        takeSaved("mcp", "http", false);
+    }
+
+    /// the port of localhost where AI agents can connect to an IDE that the user has started; 0: they can't
+    @property ushort mcpPort() {
+        Setting mcp = _setting.objectByPath("mcp", true);
+        if (!mcp.getBoolean("http", false))
+            return 0;
+        immutable long port = mcp.getInteger("port", DEFAULT_MCP_PORT);
+        return port > 0 && port <= ushort.max ? cast(ushort)port : DEFAULT_MCP_PORT;
+    }
+
     /// how many recently closed files File > Recently closed files keeps, 0 to 30; 0 turns it off (#331)
     @property int closedFilesCount() {
         return limitInt(_setting.objectByPath("common", true).getInteger("closedFilesCount", DEFAULT_CLOSED_FILES_COUNT),
@@ -567,6 +592,11 @@ unittest {
     assert(readText(fn ~ ".bak") == "{ broken" && new IDESettings(fn).loaded);
     // what an agent can do: the file couldn't be read, damaged, a newer version's
     assert(mcpAllowValue(new IDESettings(fn).setting) == "read");
+    foreach (text, port; [`{}`: 0, `{"mcp": {"port": 1}}`: 0, `{"mcp": {"http": true}}`: 8765, `{"mcp": {"http": true, "port": 99}}`: 99,
+            `{"mcp": {"http": true, "port": 65536}}`: 8765, `{"mcp": {"http": true, "port": "x"}}`: 8765, `{"mcp": "http"}`: 0]) {
+        write(fn, text);
+        assert(new IDESettings(fn).mcpPort == port, text);
+    }
     foreach (text, allowed; [`{}`: "build", `[]`: "read", `null`: "read", `{"mcp": "x"}`: "read", `{"mcp": {"allow": 1}}`: "read", `{"mcp": {"allow": "later"}}`: "later"]) {
         write(fn, text);
         start(fn);
@@ -582,6 +612,19 @@ unittest {
     fifth.mcpAllow = "build";
     fifth.mcpAllowChosen();
     assert(fifth.save() && mcpAllowValue(new IDESettings(fn).setting) == "build");
+    // switched off by another IDE, and on again later: what this one saves in between doesn't count
+    write(fn, `{"mcp": {"http": true}}`);
+    IDESettings sixth = start(fn);
+    write(fn, `{"mcp": {"http": false}}`);
+    sixth.mcpHttpSwitchedOff();
+    assert(!sixth.mcpPort);
+    write(fn, `{"mcp": {"http": true}}`);
+    assert(sixth.save() && new IDESettings(fn).mcpPort);
+    // chosen here, as it was before
+    write(fn, `{"mcp": {"http": false}}`);
+    sixth.setting.objectByPath("mcp", true).setBoolean("http", true);
+    sixth.mcpHttpChosen();
+    assert(sixth.save() && new IDESettings(fn).mcpPort);
 }
 
 // an empty field in the preferences means the program in PATH (#851)

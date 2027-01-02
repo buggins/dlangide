@@ -6,6 +6,7 @@ usage: mcptest.py <dlangide program>
 
 DlangIDE opens its window: on Linux without a display, run it with xvfb-run."""
 
+import atexit
 import glob
 import http.client
 import json
@@ -106,18 +107,24 @@ class Server:
             assert text not in log, text
 
 
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
 class HttpServer(Server):
     """the same over HTTP: an IDE of the user, which doesn't end when the agent goes away"""
 
-    def __init__(self, program, *args, home=None):
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            self.port = probe.getsockname()[1]
+    def __init__(self, program, *args, home=None, port=None):
+        """`port`: the one in the settings; None: it is on the command line"""
+        self.port = port or free_port()
         self.session = None
         self.token = None
         super().__init__(program, *["--mcp=localhost:%d" % self.port if a in ("--mcp", "--mcp=stdio") else a for a in args], home=home)
+        atexit.register(self.process.kill)  # after a failed test it would stay
         self.process.stdin.close()
-        file = os.path.join(home or self.home.name, ".dlangide", "mcp-token")
+        self.token_file = file = os.path.join(home or self.home.name, ".dlangide", "mcp-token")
         end = time.time() + TIMEOUT
         while True:
             try:
@@ -2167,6 +2174,66 @@ def test_http(program):
             probe.bind(("127.0.0.1", server.port))
 
 
+def test_http_settings(program):
+    """switched on in the preferences; a new token counts at once"""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        make_project(directory)
+        home = os.path.join(directory, "home")
+        os.makedirs(os.path.join(home, ".dlangide"))
+        port = free_port()
+        with open(os.path.join(home, ".dlangide", "settings.json"), "w") as f:
+            json.dump({"mcp": {"http": True, "port": port}}, f)
+
+        # an IDE that an agent has started doesn't use the port
+        agents = Server(program, "--mcp", directory, home=home)
+        initialize(agents)
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=2).close()
+            raise AssertionError("the agent's IDE listens at the port")
+        except OSError:
+            pass
+        agents.close()
+
+        server = HttpServer(program, directory, home=home, port=port)
+        initialize(server)
+        info = server.request("tools/call", {"name": "workspace_info"})["result"]["structuredContent"]
+        assert info["startupProject"] == "mcptest", info
+        # a file of the project can be read: its folders are known
+        result = server.request("tools/call", {"name": "file_outline", "arguments": {"file": os.path.join(directory, "source", "app.d")}})["result"]
+        assert not result["isError"], result
+
+        def status(token):
+            connection, response = server.http(body="{", headers={"Authorization": "Bearer " + token})
+            response.read()
+            connection.close()
+            return response.status
+
+        new = "0" * 64
+        assert status(server.token) == 400 and status(new) == 401
+        with open(server.token_file, "w") as f:
+            f.write(new)
+        assert status(server.token) == 401 and status(new) == 400
+        os.remove(server.token_file)
+        assert status(new) == 401
+
+        # switched off in the preferences of another window
+        file = os.path.join(home, ".dlangide", "settings.json")
+        with open(file) as f:
+            settings = json.load(f)
+        settings["mcp"]["http"] = False
+        with open(file, "w") as f:
+            json.dump(settings, f)
+        end = time.monotonic() + 15
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=2).close()
+            except OSError:
+                break
+            assert time.monotonic() < end, "the server goes on"
+            time.sleep(0.2)
+        server.close()
+
+
 def test_allowed(program):
     """the tools offered: the lower one of `--mcp-allow` and the settings"""
     def tools(server):
@@ -2431,7 +2498,7 @@ def main():
     program = os.path.abspath(sys.argv[1])
     for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_additional_parameters, \
             test_debug, test_debug_evaluate, test_check, test_lint, test_dependencies, test_imports, test_format, test_rename, test_rename_module, test_rename_open_files, test_symbols, test_call_tree, test_complete, test_run_tests, test_command_line, \
-            test_shared_settings, test_same_workspace, test_http, test_http_tools, test_http_debug:
+            test_shared_settings, test_same_workspace, test_http, test_http_settings, test_http_tools, test_http_debug:
         test(program)
         print(test.__name__, "ok", flush=True)
 

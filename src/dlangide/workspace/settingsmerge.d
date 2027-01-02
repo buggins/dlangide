@@ -82,6 +82,13 @@ class SharedSettingsFile : SettingsFile {
             _saved.objectByPath(path, true).remove(key);
     }
 
+    /// another IDE has changed `key`: save() doesn't write this value, which is the file's, as a change of this IDE
+    protected final void takeSaved(string path, string key, bool value) {
+        _setting.objectByPath(path, true).setBoolean(key, value);
+        if (_saved)
+            _saved.objectByPath(path, true).setBoolean(key, value);
+    }
+
     private void setSaved() {
         _saved = _setting.clone();
         _savedFilename = _filename;

@@ -58,6 +58,49 @@ struct McpAllowFile {
     }
 }
 
+/// If agents can connect over HTTP (`mcp/http`), and where (`mcp/port`), as it is in a settings file now: another IDE can change it at any time
+struct McpHttpFile {
+    private string _filename;
+    /// the file when it was read last
+    private FileState _state;
+    private bool _on;
+    private long _port;
+
+    /// `on`, `port`: what counts while the file can't be read
+    this(string filename, bool on, long port) {
+        _filename = filename;
+        _on = on;
+        _port = port;
+    }
+
+    bool on() {
+        read();
+        return _on;
+    }
+
+    long port() {
+        read();
+        return _port;
+    }
+
+    private void read() {
+        import dlangide.workspace.idesettings : DEFAULT_MCP_PORT;
+        FileState state = FileState.read(_filename, true); // with the content's checksum
+        // without a checksum: being replaced, or not readable
+        if (!state.exists || !state.hasChecksum || (_state.exists && _state.sameAs(state)))
+            return;
+        auto root = new Setting();
+        if (root.load(_filename)) {
+            Setting mcp = root.isObject ? root["mcp"] : null;
+            if (mcp && !mcp.isObject)
+                mcp = null;
+            _on = mcp && mcp.getBoolean("http", false);
+            _port = mcp ? mcp.getInteger("port", DEFAULT_MCP_PORT) : DEFAULT_MCP_PORT;
+        }
+        _state = state;
+    }
+}
+
 unittest {
     import std.conv : to;
     import std.file : mkdirRecurse, remove, rmdirRecurse, tempDir, write;
@@ -91,6 +134,19 @@ unittest {
     assert(file.access == McpAccess.read && file.value == "later");
     remove(fn);
     assert(file.access == McpAccess.read && McpAllowFile(fn).access == McpAccess.build);
+    auto http = McpHttpFile(fn, true, 99);
+    assert(http.on && http.port == 99 && !McpHttpFile(fn, false, 99).on); // no file
+    foreach (text, on; [`{"mcp": {"http": false}}`: false, `{"mcp": {"http": true}}`: true, `{}`: false, `[]`: false, `{"mcp": []}`: false]) {
+        write(fn, text);
+        assert(http.on == on, text);
+        assert(http.on == on && http.port == 8765, text); // not changed
+        write(fn, "{ broken");
+        assert(http.on == on, text);
+    }
+    write(fn, `{"mcp": {"port": 9000}}`);
+    assert(http.port == 9000 && !http.on);
+    remove(fn);
+
     file = McpAllowFile(fn, "read");
     assert(file.access == McpAccess.read);
     write(fn, `{"mcp": {"allow": "build"}}`);
