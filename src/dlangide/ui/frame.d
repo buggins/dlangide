@@ -74,11 +74,13 @@ import dlangide.mcp.buildoptions : BuildChoice, BuildOptions, CompilerInfo, reso
 import dlangide.mcp.debugsession : AgentDebugSession, BreakpointCommand, breakpointResult, DebugAction, DebugCommand,
     DebugExpression, DebugObserver, DebugRequest, DebugStateQuery, debugStateResult, expressionError, expressionResult;
 import dlangide.mcp.dependencies : changeDependency, changeFailedText, dependencyJson, DependencyArguments;
-import dlangide.mcp.server : emptyJsonObject, mcpAccessName, McpAccess, McpCall, readMcpAccess;
+import dlangide.mcp.http : MCP_PATH;
+import dlangide.mcp.server : emptyJsonObject, mcpAccessName, McpAccess, McpCall, readMcpAccess, validText;
 import dlangide.mcp.session;
 import dlangide.ui.mcpstatus : McpStatusPanel;
 import dlangide.workspace.mcpallow : McpAllowFile, mcpAllowValue;
 import dlangide.mcp.stdio : McpStreams, surviveTermination;
+import dlangide.mcp.token : accessToken, TOKEN_FILE;
 import dlangide.mcp.tools : buildResult, endOfLog, testResult;
 import std.json : JSONValue;
 import core.time : MonoTime, msecs, seconds;
@@ -3829,6 +3831,8 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /// the IDE was started by an AI agent (`--mcp`); set before a workspace is opened
     bool startedByAgent;
+    /// agents can use the IDE, also one of the user's own (`--mcp=localhost:<port>`); set before a workspace is opened
+    bool servesAgents;
 
     /// see lockOpenWorkspace()
     private imported!"std.stdio".File _workspaceLock;
@@ -4204,7 +4208,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
     /// `IDESettings.saveBeforeBuild`: saves all files; false if one couldn't be saved. If it was changed on disk too, its
     /// editor asks what to do, and `afterQuestion` runs after Overwrite and Reload
     private bool savedBeforeBuild(void delegate() afterQuestion) {
-        if (!_settings.saveBeforeBuild && !_mcpSession)
+        if (!_settings.saveBeforeBuild && !startedByAgent)
             return true;
         string failed = saveAllForBuild(delegate() {
             if (buildActionsEnabled) // the question can be answered while another task runs: two would write the same files
@@ -4941,17 +4945,45 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
 
     /// serves an AI agent on the program's stdin and stdout (#807); `mostAllowed`: also if the preferences allow more
     void startMcpServer(McpStreams streams, McpAccess mostAllowed) {
+        startMcpServer(new McpStdioSession(streams, this, window, to!string(DLANGIDE_VERSION)), mostAllowed);
+        _logPanel.logLine(trMsg("MSG_MCP_STARTED"));
+    }
+
+    /// serves AI agents of this computer over HTTP. The log panel says where, or why it isn't possible
+    void startMcpServer(ushort port, McpAccess mostAllowed) {
+        import std.file : mkdirRecurse;
+        import std.socket : SocketException;
+        string portText = to!string(port);
+        // not in the folder of --settings-dir, which others may be able to read
+        string tokenFile = buildNormalizedPath(appDataPath(".dlangide"), TOKEN_FILE);
+        try {
+            mkdirRecurse(dirName(tokenFile));
+            auto session = new McpHttpSession(port, accessToken(tokenFile), this, window, to!string(DLANGIDE_VERSION));
+            startMcpServer(session, mostAllowed);
+        } catch (SocketException e) {
+            Log.e("MCP: port ", port, " can't be used: ", e.msg);
+            _logPanel.logLine(trMsg("MSG_MCP_PORT_NOT_USABLE", "port", portText));
+            return;
+        } catch (Exception e) { // e.g. the settings folder can't be written
+            Log.e("MCP: no access token: ", e.msg);
+            _logPanel.logLine(trMsg("MSG_MCP_NO_TOKEN", "error", validText(e.msg)));
+            return;
+        }
+        Log.i("MCP: port ", port);
+        _logPanel.logLine(trMsg("MSG_MCP_HTTP_STARTED", "port", portText, "path", MCP_PATH, "file", tokenFile));
+    }
+
+    private void startMcpServer(McpSession session, McpAccess mostAllowed) {
         _mcpMostAllowed = mostAllowed;
         _mcpAllowFiles = [McpAllowFile(_settings.filename, mcpAllowValue(_settings.setting))];
         string own = buildNormalizedPath(appDataPath(".dlangide"), "settings.json");
         if (own != _settings.filename)
             _mcpAllowFiles ~= McpAllowFile(own);
-        _mcpSession = new McpSession(streams, this, window, to!string(DLANGIDE_VERSION));
+        _mcpSession = session;
         _mcpSession.start();
         _mcpAllowTimer = setTimer(2000);
         _mcpStatus = new McpStatusPanel();
         _statusLine.insertChild(_mcpStatus, _statusLine.childCount - 1); // before the caret's position
-        _logPanel.logLine(trMsg("MSG_MCP_STARTED"));
     }
 
     /// the lowest one of the preferences and `--mcp-allow`: the options may come from a file that the agent can write. The
@@ -4976,7 +5008,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         import std.algorithm : canFind, map;
         import std.array : array;
         import std.path : dirName;
-        if (!startedByAgent || !currentWorkspace)
+        if (!servesAgents || !currentWorkspace)
             return;
         Project[] projects;
         void addProject(Project p) {
@@ -5538,10 +5570,17 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
             _agentDebugTimer = setTimer(50);
     }
 
+    /// for an agent that has to wait for the session in `_agentDebug`
+    private @property string agentDebugsText() {
+        return startedByAgent ? "Your last debug session still runs. End it first: debug_control with the action stop."
+            : "A debug session that an agent has started still runs. If it is yours, end it first: debug_control with the action stop."
+            ~ " It can belong to another agent: then ask the user.";
+    }
+
     /// why no debug session can be started now, null if it can
     private string mcpCannotDebug() {
         if (_agentDebug && !_agentDebug.ended)
-            return "Not started: your last debug session still runs. End it first with debug_control and the action stop.";
+            return "Not started: " ~ agentDebugsText;
         if (isExecutionActive)
             return "Not started: the user runs or debugs a program in DlangIDE. It has to end first.";
         if (!_settings.debuggerExecutable.length || !toolPath(_settings.debuggerExecutable))
@@ -6095,7 +6134,7 @@ class IDEFrame : AppFrame, ProgramExecutionStatusListener, BreakpointListChangeL
         }
         if (_debugHandler) // a check would clear the log with the debugger's messages
             return (build.check ? "Not checked" : "Not built") ~ ": a program is being debugged in DlangIDE. " ~ (_agentDebug && !_agentDebug.ended
-                ? "End your debug session first: debug_control with the action stop." : "The user has to end the debug session first.");
+                ? agentDebugsText : "The user has to end the debug session first.");
         if (string file = saveAllForAgent()) {
             _logPanel.logLine(trMsg("MSG_BUILD_NOT_SAVED", "file", file));
             return (build.check ? "Not checked: " : "Not built: ") ~ file ~ " has unsaved changes in DlangIDE that couldn't be saved. If the file was changed on"

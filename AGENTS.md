@@ -340,9 +340,17 @@ window opens as usual. Not in the console version.
   the protocol. `McpStdio`: a reader and a writer thread; a client that is gone is a write error, not a `SIGPIPE` (a handler:
   child processes would inherit `SIG_IGN`). `leaveClientsStderr()`: the IDE can outlive the client, whose stderr pipe would then make
   each log line throw. `surviveTermination()`: while it stays open for unsaved changes, the client's SIGTERM is ignored.
+- `--mcp=localhost:<port>` (`http.d`, `httpclients.d`, `token.d`): agents use an IDE that the user has open. Our own small HTTP server, one request
+  per connection, a fixed number of threads (the stack of a thread that has ended stays until the GC finds it). Socket functions with a
+  time limit fail with `EINTR` when the GC stops the threads (`wasInterrupted`). `checkClient`: only localhost as the host, no `Origin`,
+  the token of the file `mcp-token` (in the user's own settings folder, also with `--settings-dir`). With handshake, clients have a session and an `McpServer` each; each message of 2026-07-28 has a server
+  of its own, and the client cancels by closing the connection. An answer that takes longer, or with progress, is an event stream, but not before `HttpExchange.started()`: until then it can be an
+  HTTP status or start a session.
+  `IDEFrame.servesAgents`: any agent can use the IDE; `startedByAgent`: only with stdio, what makes the IDE the agent's own (it closes with
+  the agent, saves before all builds, yields in shared settings).
 - `server.d`: the protocol without threads or IDE: 2026-07-28 (no handshake, version in each request's `_meta`) and
   2025-11-25/2025-06-18 (`initialize`). A tool gets an `McpCall` and answers it with `succeed` or `fail`, at once or
-  later; nothing is sent for a cancelled call. `progress` sends only if the client gave a progress token.
+  later; nothing is sent for a cancelled call, and a transport with a `reply` for each message gets a null line. `progress` sends only if the client gave a progress token.
 - `session.d`: messages are handled in the UI thread; the tools are added here. The IDE side is `McpHost` (`IDEFrame`).
 - What the user allows (`McpAccess`: `read`, `build` or `edit`): a tool names the one it needs, with `read` it's marked as read-only. The lowest one
   of the setting `mcp/allow`, `--mcp-allow` and, with `--settings-dir`, the user's own setting counts, for each request
@@ -375,7 +383,7 @@ window opens as usual. Not in the console version.
 - Several IDEs at the same time (#850): settings, workspace, workspace settings and project settings are `SharedSettingsFile`s
   (`settingsmerge.d`): `save()` merges the changes into the file, which another IDE can have written. Arrays are one value.
   `--settings-dir`: a folder of settings of its own. `IDEFrame.checkOpenedTwice()` tells the user about a second IDE.
-- Setting `common/saveBeforeBuild` (off; always on with `--mcp`): `savedBeforeBuild()` before builds and runs the user starts.
+- Setting `common/saveBeforeBuild` (off; always on with `--mcp`, not over HTTP): `savedBeforeBuild()` before builds and runs the user starts.
 - `symbols.d`: the tools for symbols, all through `DCDInterface` in the DCD thread. They read the files as saved, not the
   editors' text, and only files under the projects' folders and import paths. A symbol is given by file, line and name
   (`tools/d/symbollookup.d`): agents count columns badly. Links are followed before the folder check (`tools/realpath.d`).

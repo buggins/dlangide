@@ -9,11 +9,14 @@ import dlangide.mcp.debugsession;
 import dlangide.mcp.dependencies;
 import dlangide.mcp.lint;
 import dlangide.mcp.server;
+import dlangide.mcp.http : HttpExchange, HttpListener;
+import dlangide.mcp.httpclients : McpHttpClients;
 import dlangide.mcp.stdio;
 import dlangide.mcp.format : McpFormatTool;
 import dlangide.mcp.imports : McpImportTools;
 import dlangide.mcp.rename : McpRenameTool, ModuleRename;
 import dlangide.mcp.symbols : McpSymbolTools;
+import dlangide.mcp.token : randomText;
 import dlangide.mcp.tools;
 import dlangide.tools.d.dcdinterface : DCDInterface;
 import dlangide.tools.d.formatcode : FormatDefaults;
@@ -81,43 +84,31 @@ interface McpHost {
     void onMcpClientGone();
 }
 
-/// Messages are read in a thread of their own and handled in the UI thread
-final class McpSession {
+/// The tools for one or several clients. Messages are read in threads of their own and handled in the UI thread
+abstract class McpSession {
     private McpHost _host;
-    private McpServer _server;
-    private McpStdio _stdio;
+    private McpTool[] _tools;
+    private string _version;
     /// null when the window closes
     private CustomEventTarget _uiThread;
 
-    this(McpStreams streams, McpHost host, CustomEventTarget uiThread, string ideVersion) {
+    private this(McpHost host, CustomEventTarget uiThread, string ideVersion) {
         _host = host;
         _uiThread = uiThread;
-        _stdio = new McpStdio(streams, (string line) { post(() => _server.receive(line)); }, () {
-            leaveClientsStderr(); // at once, not when the UI thread has time
-            post(&onClientGone);
-        });
-        _server = new McpServer("DlangIDE", ideVersion, "DlangIDE is an IDE for the D programming language. The tools work on"
-            ~ " the workspace that is open in it. File names are absolute.", &_stdio.send);
-        _server.onChange = () { _host.mcpStateChanged(_server.clientName, _server.lastTool, _server.busy); };
-        _server.allowed = () => _host.mcpAllowed;
+        _version = ideVersion;
         addTools();
     }
 
-    void start() {
-        _stdio.start();
-    }
+    abstract void start();
 
     /// see McpServer.checkAllowed(); to be called in the UI thread
     void checkAllowed() {
-        _server.checkAllowed();
     }
 
     /// the window closes: to be called in the UI thread
     void stop() {
         synchronized (this)
             _uiThread = null;
-        _server.close();
-        _stdio.finish();
     }
 
     private void post(void delegate() dg) {
@@ -127,9 +118,18 @@ final class McpSession {
         }
     }
 
-    private void onClientGone() {
-        _server.close();
-        _host.onMcpClientGone();
+    /// for a client; `send`: see McpServer
+    private McpServer newServer(void delegate(string line) send) {
+        auto server = new McpServer("DlangIDE", _version, "DlangIDE is an IDE for the D programming language. The tools work on"
+            ~ " the workspace that is open in it. File names are absolute.", send);
+        server.allowed = () => _host.mcpAllowed;
+        foreach (tool; _tools)
+            server.addTool(tool);
+        return server;
+    }
+
+    private void addTool(McpTool tool) {
+        _tools ~= tool;
     }
 
     private void addTools() {
@@ -146,7 +146,7 @@ final class McpSession {
             _host.mcpReadConfigurations();
             call.succeed(workspaceInfo(_host.mcpWorkspace));
         };
-        _server.addTool(info);
+        addTool(info);
 
         McpTool build = {
             name: "build",
@@ -159,7 +159,7 @@ final class McpSession {
             access: McpAccess.build
         };
         build.run = &runBuild;
-        _server.addTool(build);
+        addTool(build);
 
         McpTool check = {
             name: "check",
@@ -173,7 +173,7 @@ final class McpSession {
             access: McpAccess.build
         };
         check.run = &runCheck;
-        _server.addTool(check);
+        addTool(check);
 
         McpTool lint = {
             name: "lint",
@@ -186,7 +186,7 @@ final class McpSession {
             access: McpAccess.build
         };
         lint.run = &runLint;
-        _server.addTool(lint);
+        addTool(lint);
 
         McpTool tests = {
             name: "run_tests",
@@ -199,7 +199,7 @@ final class McpSession {
             access: McpAccess.build
         };
         tests.run = &runTests;
-        _server.addTool(tests);
+        addTool(tests);
 
         McpTool debugStart = {
             name: "debug_start",
@@ -225,7 +225,7 @@ final class McpSession {
             request.project = project;
             _host.mcpDebugStart(call, request);
         };
-        _server.addTool(debugStart);
+        addTool(debugStart);
 
         McpTool debugControl = {
             name: "debug_control",
@@ -243,7 +243,7 @@ final class McpSession {
             else
                 _host.mcpDebugControl(call, command);
         };
-        _server.addTool(debugControl);
+        addTool(debugControl);
 
         McpTool debugBreakpoints = {
             name: "debug_breakpoints",
@@ -261,7 +261,7 @@ final class McpSession {
             else
                 _host.mcpDebugBreakpoints(call, command);
         };
-        _server.addTool(debugBreakpoints);
+        addTool(debugBreakpoints);
 
         McpTool debugState = {
             name: "debug_state",
@@ -279,7 +279,7 @@ final class McpSession {
             else
                 _host.mcpDebugState(call, query);
         };
-        _server.addTool(debugState);
+        addTool(debugState);
 
         McpTool debugEvaluate = {
             name: "debug_evaluate",
@@ -299,7 +299,7 @@ final class McpSession {
             else
                 _host.mcpDebugEvaluate(call, query);
         };
-        _server.addTool(debugEvaluate);
+        addTool(debugEvaluate);
 
         McpTool compilers = {
             name: "list_compilers",
@@ -310,7 +310,7 @@ final class McpSession {
             access: McpAccess.read
         };
         compilers.run = &listCompilers;
-        _server.addTool(compilers);
+        addTool(compilers);
 
         McpTool options = {
             name: "set_build_options",
@@ -322,7 +322,7 @@ final class McpSession {
             access: McpAccess.build
         };
         options.run = &setBuildOptions;
-        _server.addTool(options);
+        addTool(options);
 
         McpTool errors = {
             name: "get_errors",
@@ -333,7 +333,7 @@ final class McpSession {
             access: McpAccess.read
         };
         errors.run = (McpCall call) { call.succeed(_host.mcpLastBuild()); };
-        _server.addTool(errors);
+        addTool(errors);
 
         McpTool dependencies = {
             name: "list_dependencies",
@@ -349,7 +349,7 @@ final class McpSession {
             if (projectArgument(call, project))
                 _host.mcpListDependencies(call, project);
         };
-        _server.addTool(dependencies);
+        addTool(dependencies);
 
         McpTool dependency = {
             name: "set_dependency",
@@ -371,13 +371,13 @@ final class McpSession {
             else
                 _host.mcpSetDependency(call, project, arguments);
         };
-        _server.addTool(dependency);
+        addTool(dependency);
 
         auto symbols = new McpSymbolTools(_host, _uiThread);
         foreach (tool; symbols.tools ~ new McpImportTools(_host, _uiThread).tools ~ new McpFormatTool(_host).tools
                 ~ new McpRenameTool(_host, _uiThread, symbols).tools ~ new McpCallTreeTool(_host, _uiThread, symbols).tool
                 ~ new McpCompletionTool(_host, _uiThread, symbols).tool)
-            _server.addTool(tool);
+            addTool(tool);
     }
 
     /// the call's `project`, null if it is missing; false if the call was answered: it isn't a string
@@ -530,5 +530,78 @@ final class McpSession {
         if (!projectArgument(call, project) || !optionArguments(call, options) || !flagArgument(call, "rebuild", rebuild))
             return;
         _host.mcpBuild(call, project, rebuild, options);
+    }
+}
+
+/// The agent that has started the IDE, on stdin and stdout
+final class McpStdioSession : McpSession {
+    private McpServer _server;
+    private McpStdio _stdio;
+
+    this(McpStreams streams, McpHost host, CustomEventTarget uiThread, string ideVersion) {
+        super(host, uiThread, ideVersion);
+        _stdio = new McpStdio(streams, (string line) { post(() => _server.receive(line)); }, () {
+            leaveClientsStderr(); // at once, not when the UI thread has time
+            post(&onClientGone);
+        });
+        _server = newServer(&_stdio.send);
+        _server.onChange = () { _host.mcpStateChanged(_server.clientName, _server.lastTool, _server.busy); };
+    }
+
+    override void start() {
+        _stdio.start();
+    }
+
+    override void checkAllowed() {
+        _server.checkAllowed();
+    }
+
+    override void stop() {
+        super.stop();
+        _server.close();
+        _stdio.finish();
+    }
+
+    private void onClientGone() {
+        _server.close();
+        _host.onMcpClientGone();
+    }
+}
+
+/// Agents that connect to the open IDE over HTTP
+final class McpHttpSession : McpSession {
+    private HttpListener _listener;
+    private McpHttpClients _clients;
+    /// those with a running call
+    private bool[McpServer] _busy;
+
+    /// Throws if the port can't be used
+    this(ushort port, string token, McpHost host, CustomEventTarget uiThread, string ideVersion) {
+        super(host, uiThread, ideVersion);
+        _clients = new McpHttpClients(&newClient, () => randomText());
+        _listener = new HttpListener(port, token, (HttpExchange e) { post(() => _clients.receive(e)); },
+            (HttpExchange e) { post(() => _clients.gone(e)); });
+    }
+
+    override void start() {
+        _listener.start();
+    }
+
+    override void stop() {
+        super.stop();
+        _clients.close();
+        _listener.stop();
+    }
+
+    private McpServer newClient() {
+        McpServer server = newServer((string line) {}); // nothing comes without a message of the client, see McpServer.canNotify
+        server.onChange = () {
+            if (server.busy)
+                _busy[server] = true;
+            else
+                _busy.remove(server);
+            _host.mcpStateChanged(server.clientName, server.lastTool, _busy.length > 0);
+        };
+        return server;
     }
 }

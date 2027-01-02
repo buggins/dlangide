@@ -7,11 +7,14 @@ usage: mcptest.py <dlangide program>
 DlangIDE opens its window: on Linux without a display, run it with xvfb-run."""
 
 import glob
+import http.client
 import json
 import os
 import queue
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -101,6 +104,115 @@ class Server:
         log = self.log.read().decode(errors="replace")
         for text in "Resource leak", "instance count", "destroyed by the GC":
             assert text not in log, text
+
+
+class HttpServer(Server):
+    """the same over HTTP: an IDE of the user, which doesn't end when the agent goes away"""
+
+    def __init__(self, program, *args, home=None):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            self.port = probe.getsockname()[1]
+        self.session = None
+        self.token = None
+        super().__init__(program, *["--mcp=localhost:%d" % self.port if a in ("--mcp", "--mcp=stdio") else a for a in args], home=home)
+        self.process.stdin.close()
+        file = os.path.join(home or self.home.name, ".dlangide", "mcp-token")
+        end = time.time() + TIMEOUT
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=5).close()
+                break
+            except OSError:
+                assert self.process.poll() is None, self.how_it_ended()
+                assert time.time() < end, "nothing listens at the port"
+                time.sleep(0.1)
+        if os.name != "nt":
+            assert os.stat(file).st_mode & 0o77 == 0, oct(os.stat(file).st_mode)
+        with open(file) as f:
+            self.token = f.read()
+        assert len(self.token) == 64, len(self.token)
+
+    def headers(self, message):
+        headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
+                   "Authorization": "Bearer " + self.token}
+        params = message.get("params", {})
+        version = params.get("_meta", {}).get("io.modelcontextprotocol/protocolVersion")
+        if version:
+            headers.update({"MCP-Protocol-Version": version, "Mcp-Method": message["method"]})
+            if message["method"] == "tools/call":
+                headers["Mcp-Name"] = params["name"]
+        elif self.session and message["method"] != "initialize":
+            headers.update({"MCP-Protocol-Version": "2025-11-25", "Mcp-Session-Id": self.session})
+        return headers
+
+    def http(self, method="POST", body="", headers=None, path="/mcp", host="127.0.0.1"):
+        """an open connection and its response"""
+        connection = http.client.HTTPConnection(host, self.port, timeout=TIMEOUT)
+        connection.request(method, path, body, headers or {})
+        return connection, connection.getresponse()
+
+    def send(self, message):
+        if "id" not in message:
+            connection, response = self.http(body=json.dumps(message), headers=self.headers(message))
+            assert response.status == 202 and response.read() == b"", response.status
+            connection.close()
+            return
+        thread = threading.Thread(target=self.exchange, args=(message, self.headers(message)), daemon=True)
+        thread.start()
+        if message["method"] == "tools/call":
+            time.sleep(0.1)  # the next message has to arrive after this one
+
+    def exchange(self, message, headers):
+        try:
+            connection, response = self.http(body=json.dumps(message), headers=headers)
+            if message["method"] == "initialize":
+                self.session = response.headers["Mcp-Session-Id"]
+            if response.headers["Content-Type"] == "text/event-stream":
+                for line in response:
+                    if line.startswith(b"data: "):
+                        self.lines.put(line[len(b"data: "):])
+                    else:
+                        assert line in (b"\n", b":\n"), line
+            else:
+                assert response.headers["Content-Type"] == "application/json", response.headers
+                self.lines.put(response.read())
+            connection.close()
+        except Exception as e:
+            self.lines.put(json.dumps({"failed": repr(e)}).encode())
+
+    def close_window(self):
+        if os.name != "nt":
+            self.process.send_signal(signal.SIGTERM)
+            return
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.WinDLL("user32")
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def found(window, _):
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(wintypes.HWND(window), ctypes.byref(pid))
+            if pid.value == self.process.pid and user32.IsWindowVisible(wintypes.HWND(window)):
+                user32.PostMessageW(wintypes.HWND(window), 0x10, 0, 0)  # WM_CLOSE
+            return True
+
+        user32.EnumWindows(found, 0)
+
+    def close(self):
+        time.sleep(0.5)
+        assert self.process.poll() is None, "it closed with the agent: " + self.how_it_ended()
+        self.close_window()
+        code = self.process.wait(timeout=TIMEOUT)
+        assert code == 0, self.how_it_ended()
+        self.log.seek(0)
+        log = self.log.read().decode(errors="replace")
+        for file in self.log_files:
+            if os.path.exists(file):
+                with open(file, errors="replace") as f:
+                    log += f.read()
+        for text in "Resource leak", "instance count", "destroyed by the GC", self.token:
+            assert text not in log, "a token in the log" if text == self.token else text
 
 
 def make_project(directory):
@@ -1896,6 +2008,165 @@ def test_modern(program):
     server.close()
 
 
+def over_http(test, program):
+    global Server
+    stdio = Server
+    Server = HttpServer
+    try:
+        test(program)
+    finally:
+        Server = stdio
+
+
+def test_http_tools(program):
+    for test in test_handshake, test_modern, test_build:
+        over_http(test, program)
+
+
+def test_http_debug(program):
+    over_http(test_debug, program)
+
+
+def test_http(program):
+    """who may connect, several agents at once, and agents that leave"""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+        make_project(directory)
+        settings = os.path.join(directory, "settings")
+        server = HttpServer(program, "--mcp", "--mcp-allow=build", "--settings-dir=" + settings, directory)
+        assert os.path.exists(os.path.join(settings, "settings.json")) and not os.path.exists(os.path.join(settings, "mcp-token"))
+        meta = {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}}
+
+        def call(name, /, **arguments):
+            return {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments, "_meta": meta}}
+
+        info = call("workspace_info")
+        good = server.headers(info)
+
+        def status(headers=None, remove=None, body=None, **more):
+            sent = {k: v for k, v in {**good, **(headers or {})}.items() if k != remove}
+            connection, response = server.http(body=json.dumps(info) if body is None else body, headers=sent, **more)
+            text = response.read().decode()
+            connection.close()
+            assert server.token not in text
+            return response.status, text
+
+        code, text = status()
+        assert code == 200 and "mcptest" in text, text
+        assert status({"Host": "localhost:%d" % server.port})[0] == 200
+        for host in "example.com", "localhost.example.com:%d" % server.port:
+            assert status({"Host": host})[0] == 403, host
+        for origin in "http://localhost:%d" % server.port, "null":
+            assert status({"Origin": origin})[0] == 403, origin
+        for token in "", "Bearer", "Bearer " + "0" * 64, "Basic " + server.token:
+            assert status({"Authorization": token})[0] == 401, token
+        assert status(remove="Authorization")[0] == 401
+        assert status(path="/")[0] == 404 and status(path="/.well-known/oauth-protected-resource", method="GET")[0] == 404
+        assert status(method="GET")[0] == 405 and status(method="OPTIONS")[0] == 405
+        code, text = status(remove="Mcp-Name")
+        assert code == 400 and json.loads(text)["error"]["code"] == -32020, text
+        code, text = status(body="{")
+        assert code == 400 and json.loads(text)["error"]["code"] == -32700, text
+        assert status(body="x" * 5_000_000)[0] == 413
+        nonsense = {"jsonrpc": "2.0", "id": 1, "method": "nonsense", "params": {"_meta": meta}}
+        code, text = status({"Mcp-Method": "nonsense"}, body=json.dumps(nonsense))
+        assert code == 404 and json.loads(text)["error"]["code"] == -32601, text
+        refused = call("set_dependency", name="a", reset=True)
+        code, text = status({"Mcp-Name": "set_dependency"}, body=json.dumps(refused))
+        assert code == 200 and "change no files" in text, text
+        # not at the other addresses of this computer
+        for address in {a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}:
+            if not address.startswith("127."):
+                try:
+                    socket.create_connection((address, server.port), timeout=2).close()
+                    raise AssertionError("reachable from the network")
+                except OSError:
+                    pass
+
+        # connections that say nothing don't block the others
+        silent = [socket.create_connection(("127.0.0.1", server.port)) for _ in range(5)]
+        silent[0].sendall(b"POST /mcp HTTP/1.1\r\nHo")
+        assert status()[0] == 200
+
+        # an agent with a session, and another one with the same ids
+        initialize(server)
+        first = server.session
+        initialize(server)
+        assert first and first != server.session
+        assert len(server.request("tools/list")["result"]["tools"]) > 10
+
+        def session_status(method="POST", session=first):
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) if method == "POST" else ""
+            connection, response = server.http(method, body, {"Authorization": "Bearer " + server.token, "Mcp-Session-Id": session})
+            response.read()
+            connection.close()
+            return response.status
+
+        assert session_status() == 200 and session_status("DELETE") == 204 and session_status() == 404
+        assert session_status(session=server.session) == 200 and session_status(session="x") == 404
+
+        # two agents build at the same time
+        results = []
+
+        def build():
+            message = call("build", rebuild=True)
+            connection, response = server.http(body=json.dumps(message), headers=server.headers(message))
+            results.append(response.read().decode())
+            connection.close()
+
+        threads = [threading.Thread(target=build) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(TIMEOUT)
+        assert len(results) == 2 and all('"success":true' in r for r in results), results
+
+        # an agent leaves while a test hangs: that is ended, and the next build doesn't wait for its time limit
+        started = os.path.join(directory, "started")
+        with open(os.path.join(directory, "source", "hangs.d"), "w") as f:  # `dub test` leaves app.d out
+            f.write("module hangs;\nunittest {\n    import std.file : write;\n    write(`%s`, `x`);\n    for (;;) {\n    }\n}\n" % started)
+        message = call("run_tests")
+        message["params"]["_meta"] = dict(meta, progressToken="p")
+        connection, response = server.http(body=json.dumps(message), headers=server.headers(message))
+        assert response.headers["Content-Type"] == "text/event-stream" and response.readline().startswith(b"data: ")
+        deadline = time.time() + TIMEOUT
+        while not os.path.exists(started):
+            assert time.time() < deadline, "the test doesn't run"
+            time.sleep(0.1)
+        response.close()
+        connection.close()
+        deadline = time.time() + 30
+        while json.loads(status({"Mcp-Name": "get_errors"}, body=json.dumps(call("get_errors")))[1])["result"]["structuredContent"]["building"]:
+            assert time.time() < deadline, "the test wasn't ended"
+            time.sleep(0.2)
+        results.clear()
+        build()
+        assert '"success":true' in results[0], results
+
+        # a second IDE can't use the port, and opens all the same
+        log = os.path.join(directory, "second.log")
+        second = subprocess.Popen([program, "--mcp=localhost:%d" % server.port, "--log-level=info", "--log-file=" + log],
+                                  env=dict(os.environ, HOME=server.home.name, APPDATA=server.home.name, LOCALAPPDATA=server.home.name),
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.time() + TIMEOUT
+            while not (os.path.exists(log) and "can't be used" in open(log, errors="replace").read()):
+                assert time.time() < deadline and second.poll() is None, "the second IDE doesn't say that the port is taken"
+                time.sleep(0.2)
+        finally:
+            second.kill()
+            second.wait(timeout=TIMEOUT)
+        assert status()[0] == 200
+
+        # the port is free again at once, and the token stays
+        for s in silent:
+            s.close()
+        server.close()
+        with socket.socket() as probe:
+            if os.name != "nt":
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind(("127.0.0.1", server.port))
+
+
 def test_allowed(program):
     """the tools offered: the lower one of `--mcp-allow` and the settings"""
     def tools(server):
@@ -2160,7 +2431,7 @@ def main():
     program = os.path.abspath(sys.argv[1])
     for test in test_refused, test_allowed, test_handshake, test_modern, test_build, test_build_options, test_additional_parameters, \
             test_debug, test_debug_evaluate, test_check, test_lint, test_dependencies, test_imports, test_format, test_rename, test_rename_module, test_rename_open_files, test_symbols, test_call_tree, test_complete, test_run_tests, test_command_line, \
-            test_shared_settings, test_same_workspace:
+            test_shared_settings, test_same_workspace, test_http, test_http_tools, test_http_debug:
         test(program)
         print(test.__name__, "ok", flush=True)
 

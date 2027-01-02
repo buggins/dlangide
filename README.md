@@ -258,6 +258,7 @@ Command line
 | Option | |
 |---|---|
 | `--mcp` | serves an AI agent, see below |
+| `--mcp=localhost:<port>` | AI agents can use this window over HTTP, see below |
 | `--mcp-allow=read` | with `--mcp`: the agent can't build or run anything, whatever the preferences say; `build`: it can't change files |
 | `--settings-dir=<folder>` | uses the settings in this folder instead of yours; a folder without settings gets a copy of them |
 | `--log-file=<file>` | writes the log to this file |
@@ -300,6 +301,20 @@ Other programs have a configuration file, often in this form:
   }
 }
 ```
+
+Agents can also use a DlangIDE window that you have open yourself, over HTTP. Start it with a port of your choice:
+
+    dlangide --mcp=localhost:8765 /path/to/project
+
+Each agent needs the access token, which DlangIDE creates in the file `mcp-token` of your settings folder (`~/.dlangide`, on Windows
+`%APPDATA%\.dlangide`; the Compiler Log shows the full path). Who has it can build projects, and a build runs the commands in their
+`dub.json`: don't share it. Delete the file to get a new one at the next start. For Claude Code:
+
+    claude mcp add --transport http dlangide http://localhost:8765/mcp --header "Authorization: Bearer $(cat ~/.dlangide/mcp-token)"
+
+Only programs on the same computer can connect, and no web pages. Several agents can be connected at once. This window doesn't close
+when they leave, and a program that an agent debugs goes on then. An agent can only read the folders that belonged to your projects when you opened the
+workspace: after adding a dependency, open it again.
 
 | Tool | What it does |
 |---|---|
